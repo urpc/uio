@@ -29,6 +29,17 @@ import (
 // read-hold pauses the socket, and TCP flow control backpressures the sender.
 const streamWindow = 256 << 10
 
+// handlerTask runs one async handler invocation on the configured Executor.
+// key is the connection's shard key, so one connection's handlers stay on one
+// shard (and CPU) of the executor's pool.
+type handlerTask struct {
+	run func()
+	key uint32
+}
+
+func (t *handlerTask) RunTask()        { t.run() }
+func (t *handlerTask) ShardKey() uint32 { return t.key }
+
 // streamBody bridges the connection turn (producer) and an async handler
 // (consumer). The turn copies inbound body bytes in via produce; the handler
 // reads them out via Read, blocking when empty. Consuming frees window space

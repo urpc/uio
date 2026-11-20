@@ -20,6 +20,8 @@ import (
 	"context"
 	"net"
 	"time"
+
+	"github.com/urpc/uio"
 )
 
 // Handler is the native zero-allocation request handler. It runs on the
@@ -39,10 +41,14 @@ func (f HandlerFunc) ServeHTTP(w ResponseWriter, r *Request) { f(w, r) }
 type Options struct {
 	Handler Handler // request handler; adapt a net/http.Handler with AdaptHandler
 
-	// AsyncHandlers runs each request's handler off the connection turn on a
-	// worker, so a handler may block (e.g. streaming a large body). Responses
-	// stay in request order per connection. Default false (sync fast path).
-	AsyncHandlers bool
+	// Executor schedules handlers off the connection turn. When set, each
+	// request's handler runs as a task on it (async), so a handler may block and
+	// a large body streams to it through a bounded, backpressured window;
+	// responses stay in request order per connection. When nil, handlers run
+	// inline on the turn (the sync fast path, which buffers a bounded body whole
+	// before dispatch). Use uio.NewExecutor for uio's own elastic, affinity-aware
+	// scheduling. Chunked requests stay inline regardless.
+	Executor uio.Executor
 
 	// Limits (zero uses the default).
 	MaxHeaderBytes int   // head section size cap; default 64 KiB

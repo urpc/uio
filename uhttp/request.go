@@ -81,7 +81,7 @@ func (emptyBody) Close() error             { return nil }
 var noBody io.ReadCloser = emptyBody{}
 
 // ReceiveFile receives the request body into dst zero-copy (splice on Linux),
-// for large uploads. It must be called from an async handler (AsyncHandlers)
+// for large uploads. It must be called from an async handler (Options.Executor)
 // before reading Body, and only for content-length bodies. It takes over the
 // connection's reads (pull mode); the connection closes after the response, so
 // keep-alive does not apply to a spliced request. On a sync handler it falls

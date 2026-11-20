@@ -35,6 +35,8 @@ type Server struct {
 	stats counters
 	conns sync.Map // uio.Conn -> *httpConn
 
+	nextKey atomic.Uint32 // assigns each connection a stable executor shard key
+
 	mu           sync.Mutex
 	listeners    []uio.Listener
 	shuttingDown atomic.Bool

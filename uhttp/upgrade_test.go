@@ -291,7 +291,7 @@ func TestSyncUpgradeEarlyFrame(t *testing.T) {
 func TestAsyncWebSocketUpgrade(t *testing.T) {
 	ws := wsEchoServer(t)
 	addr := startServer(t, wsHandoffHandler(ws), Options{
-		AsyncHandlers: true,
+		Executor: testExec,
 		HeaderTimeout: 200 * time.Millisecond,
 		WriteTimeout:  200 * time.Millisecond,
 	})

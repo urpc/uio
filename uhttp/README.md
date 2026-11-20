@@ -28,8 +28,8 @@ headers reach you straight from the read buffer without a copy.
   with `splice(2)` on the way in.
 - **Two handler forms.** A native zero-allocation `Handler` for the fast path;
   `AdaptHandler` converts a `net/http.Handler` to reuse the existing ecosystem.
-- **Async dispatch.** `AsyncHandlers` runs a handler off the turn so it may
-  block, streaming the request body to it through a bounded, backpressured
+- **Async dispatch.** An optional `Executor` runs a handler off the turn so it
+  may block, streaming the request body to it through a bounded, backpressured
   window and sending `100 Continue` lazily on the first body read.
 - **Protocol handoff.** `Hijack`, `SwitchProtocols` and `RawHead` hand a
   connection to another protocol — [uws](../uws) takes a WebSocket upgrade with
@@ -82,9 +82,9 @@ finished. The zero `Options` is a usable server with safe defaults; with no
 2. **Parse and frame.** The request line and headers are parsed zero-copy into
    `Request`, aliasing the head buffer. `Content-Length` / `Transfer-Encoding`
    are resolved and ambiguous framing is rejected before the handler runs.
-3. **Dispatch.** A complete request runs the handler — on the connection's turn
-   by default, or on a worker goroutine with `AsyncHandlers`. The handler reads
-   `Request.Body` and writes the response through `ResponseWriter`.
+3. **Dispatch.** A complete request runs the handler — inline on the connection's
+   turn by default, or as a task on the `Executor` when one is set. The handler
+   reads `Request.Body` and writes the response through `ResponseWriter`.
 4. **Frame the reply.** The status line and headers are serialized once; the
    body is framed by `Content-Length`, chunked, or close-delimited as
    appropriate, and the head leaves with the first body write. `HEAD` and
@@ -101,7 +101,7 @@ read when the server starts.
 | Field | Default | What it does |
 | --- | --- | --- |
 | `Handler` | nil | The request handler. nil answers 404. Convert a `net/http.Handler` with `AdaptHandler`. |
-| `AsyncHandlers` | off | Runs each request's handler off the turn so it may block; the body is streamed to it with backpressure. |
+| `Executor` | nil | Runs each handler as a task off the turn (async), streaming the body with backpressure; nil runs handlers inline. Use `uio.NewExecutor`. |
 | `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers); larger is answered 431. |
 | `MaxHeaderCount` | 100 | Header field count cap; more is answered 431. |
 | `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared or chunked body is answered 413. |
@@ -143,13 +143,14 @@ the request authority comes from the URI, not the `Host` field (RFC 9112 §3.3).
 
 ## Async handlers
 
-A native handler runs on the connection's turn and must return promptly — a
-slow one holds up that connection's turns. `AsyncHandlers` runs the handler on a
-worker goroutine instead, so it may block on I/O:
+By default a handler runs inline on the connection's turn — the zero-alloc fast
+path, which buffers a bounded body whole before dispatch. Set `Executor` to run
+each handler as a task off the turn instead, so it may block and a large body
+streams to it:
 
 ```go
 srv := uhttp.NewServer(uhttp.Options{
-	AsyncHandlers: true,
+	Executor: uio.NewExecutor(0), // uio's elastic, affinity-aware scheduler
 	Handler: uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
 		body, _ := io.ReadAll(r.Body) // streamed from the turn, backpressured
 		_, _ = w.Write(body)
@@ -157,12 +158,16 @@ srv := uhttp.NewServer(uhttp.Options{
 })
 ```
 
-The turn streams the request body into a bounded window; when the window fills,
-the socket read is held and TCP flow control slows the sender. Responses stay in
-request order per connection. With `Expect: 100-continue`, the `100 Continue`
+`Executor` is any `uio.Executor`; `uio.NewExecutor` provides uio's own sharded
+worker pool (a stable per-connection ShardKey keeps one connection's handlers on
+one CPU). A nil Executor — the default — runs handlers inline. The turn streams
+the request body into a bounded window; when the window fills, the socket read is
+held and TCP flow control slows the sender, so memory stays bounded regardless of
+body size — which the inline path (full-buffer, capped at `MaxBodyBytes`) cannot
+do for a large upload. Responses stay in request order per connection, inline or
+async (HTTP/1.1 requires it). With `Expect: 100-continue`, the `100 Continue`
 interim is sent lazily on the handler's first body read, so a handler can reject
-(401/413/417) before the client transmits the body. Chunked requests stay on the
-sync path.
+(401/413/417) before the client transmits the body. Chunked requests stay inline.
 
 For a large upload, `Request.ReceiveFile` / `Request.SpliceTo` receive the body
 zero-copy (`splice(2)` on Linux) into a file or another writer. They must be
@@ -275,7 +280,7 @@ inject a field.
   valid for the handler call. Copy anything you retain beyond it or hand to
   another goroutine.
 - **A sync handler must return promptly.** It runs on the connection's turn; a
-  blocking one holds up that connection. Use `AsyncHandlers` for slow I/O.
+  blocking one holds up that connection. Set an `Executor` for slow I/O.
 - **Accepted is not delivered.** A nil error from `Write` / `WriteString` means
   the bytes were queued in order, not that the peer has them.
 - **State without locks.** The turns of one connection never overlap, so state

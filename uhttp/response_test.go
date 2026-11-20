@@ -327,7 +327,7 @@ func TestAsyncBodyReadPastEOF(t *testing.T) {
 		}
 		w.Write([]byte("ok"))
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true})
+	addr := startServer(t, h, Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc")
 	resp := readResp(t, br, "POST")

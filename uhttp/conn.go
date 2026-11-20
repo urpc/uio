@@ -77,6 +77,7 @@ type httpConn struct {
 	lim        limits
 	maxBody    int64
 	remote     netip.AddrPort
+	key        uint32 // executor shard key, stable for the connection's life
 	closed     bool
 	lingering  bool        // error reply sent; draining inbound before close (avoid RST)
 	idle       atomic.Bool // keep-alive waiting (no request in flight)
@@ -92,6 +93,7 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 		conn:    c,
 		lim:     srv.opts.limits(),
 		maxBody: srv.opts.maxBodyBytes(),
+		key:     srv.nextKey.Add(1),
 		head:    make([]byte, 0, 1024),
 		respBuf: make([]byte, 0, 512),
 	}
@@ -273,7 +275,7 @@ func (hc *httpConn) startRequest() error {
 
 	// 100-continue (RFC 9110 §10.1.1).
 	if hc.req.ExpectContinue && hc.req.hasBody() {
-		if hc.srv.opts.AsyncHandlers && !hc.req.Chunked {
+		if hc.srv.opts.Executor != nil && !hc.req.Chunked {
 			// Async: dispatch now and send 100 lazily on the handler's first
 			// body read, so the handler can reject (401/413/417) before the
 			// client transmits the body.
@@ -362,7 +364,7 @@ func (hc *httpConn) dispatch() error {
 	}
 	// Async dispatch: run the handler off-turn so it may block (streaming a
 	// large body, slow I/O). Chunked requests stay on the sync path (P1).
-	if hc.srv.opts.AsyncHandlers && !hc.req.Chunked {
+	if hc.srv.opts.Executor != nil && !hc.req.Chunked {
 		return hc.dispatchAsync()
 	}
 	// Body reader over inbound.
@@ -553,8 +555,9 @@ func (hc *httpConn) onClose() {
 	}
 }
 
-// dispatchAsync runs the handler on a worker goroutine; the turn streams the
-// request body to it via a bounded window (backpressure) and finalizes on done.
+// dispatchAsync runs the handler as a task on the configured Executor; the turn
+// streams the request body to it via a bounded window (backpressure) and
+// finalizes on done.
 func (hc *httpConn) dispatchAsync() error {
 	a := &asyncState{
 		body:        newStreamBody(func() { _ = hc.conn.Wake() }),
@@ -586,7 +589,7 @@ func (hc *httpConn) dispatchAsync() error {
 		_ = hc.conn.SetWriteDeadline(time.Now().Add(d))
 	}
 	handler := hc.srv.handler()
-	go func() {
+	run := func() {
 		if a.req.hasBody() {
 			ab := &asyncBody{src: a.body, remaining: a.req.ContentLength, consumed: &a.consumed}
 			if a.req.ExpectContinue {
@@ -617,7 +620,14 @@ func (hc *httpConn) dispatchAsync() error {
 		// would otherwise miss the completion and stall until the next byte.
 		close(a.done)
 		_ = hc.conn.Wake()
-	}()
+	}
+	if !hc.srv.opts.Executor.Submit(&handlerTask{run: run, key: hc.key}) {
+		// The executor refused the handler: release the async state and answer
+		// 503, like uio closing a connection whose turn was refused.
+		hc.async = nil
+		hc.replyError(StatusServiceUnavailable)
+		return ErrUnsupported
+	}
 	return nil
 }
 

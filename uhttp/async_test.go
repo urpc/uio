@@ -25,10 +25,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/urpc/uio"
 )
 
+// testExec schedules async handlers in tests; one shared pool serves them all.
+var testExec = uio.NewExecutor(0)
+
 func TestAsyncGet(t *testing.T) {
-	addr := startServer(t, echoHandler(), Options{AsyncHandlers: true})
+	addr := startServer(t, echoHandler(), Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "GET /a HTTP/1.1\r\nHost: x\r\n\r\n")
 	resp := readResp(t, br, "GET")
@@ -39,7 +44,7 @@ func TestAsyncGet(t *testing.T) {
 }
 
 func TestAsyncKeepAlive(t *testing.T) {
-	addr := startServer(t, echoHandler(), Options{AsyncHandlers: true})
+	addr := startServer(t, echoHandler(), Options{Executor: testExec})
 	c, br := dial(t, addr)
 	for i := 0; i < 5; i++ {
 		fmt.Fprintf(c, "GET /%d HTTP/1.1\r\nHost: x\r\n\r\n", i)
@@ -58,7 +63,7 @@ func TestAsyncStreamingBody(t *testing.T) {
 		n, _ := io.Copy(io.Discard, r.Body)
 		fmt.Fprintf(w, "%d", n)
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true, MaxBodyBytes: 4 << 20})
+	addr := startServer(t, h, Options{Executor: testExec, MaxBodyBytes: 4 << 20})
 	c, err := net.Dial("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +102,7 @@ func TestAsyncSlowHandlerDoesNotBlockOthers(t *testing.T) {
 			w.Write([]byte("fast"))
 		}
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true})
+	addr := startServer(t, h, Options{Executor: testExec})
 	// Start a slow request.
 	slow, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -163,7 +168,7 @@ func TestAsyncReceiveFile(t *testing.T) {
 		}
 		fmt.Fprintf(w, "%d", n)
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true, MaxBodyBytes: 4 << 20})
+	addr := startServer(t, h, Options{Executor: testExec, MaxBodyBytes: 4 << 20})
 	c, br := dial(t, addr)
 	payload := bytes.Repeat(pattern, 512) // 512 KiB > 256 KiB window
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", len(payload))
@@ -180,7 +185,7 @@ func TestAsyncReceiveFile(t *testing.T) {
 // Async 100-continue happy path: the handler reads the body, which lazily sends
 // the 100 Continue interim, then the client transmits and the body echoes.
 func TestExpectAsyncContinue(t *testing.T) {
-	addr := startServer(t, echoHandler(), Options{AsyncHandlers: true})
+	addr := startServer(t, echoHandler(), Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n")
 	interim := readResp(t, br, "POST")
@@ -202,7 +207,7 @@ func TestAsyncUnreadBodyNotSmuggled(t *testing.T) {
 		w.WriteHeader(401) // reject without reading Body
 		_, _ = w.WriteString("denied")
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true})
+	addr := startServer(t, h, Options{Executor: testExec})
 	c, br := dial(t, addr)
 	// Body larger than the stream window, with a smuggled request at the tail.
 	body := append(bytes.Repeat([]byte("a"), 300000), []byte("GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n")...)
@@ -226,7 +231,7 @@ func TestAsyncSlowHandlerNo408(t *testing.T) {
 		time.Sleep(400 * time.Millisecond)
 		_, _ = w.WriteString("ok")
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true, HeaderTimeout: 200 * time.Millisecond})
+	addr := startServer(t, h, Options{Executor: testExec, HeaderTimeout: 200 * time.Millisecond})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 	resp := readResp(t, br, "GET")
@@ -244,7 +249,7 @@ func TestAsyncBodyReadUnblocksOnClose(t *testing.T) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		returned.Add(1)
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true})
+	addr := startServer(t, h, Options{Executor: testExec})
 	const n = 5
 	for i := 0; i < n; i++ {
 		c, _ := dial(t, addr)
@@ -265,7 +270,7 @@ func TestAsyncBodyReadUnblocksOnClose(t *testing.T) {
 // Pipelined requests on one async connection both get responses (finalize must
 // parse the next request already inbound, not stall until another byte arrives).
 func TestAsyncPipeline(t *testing.T) {
-	addr := startServer(t, echoHandler(), Options{AsyncHandlers: true})
+	addr := startServer(t, echoHandler(), Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n")
 	r1 := readResp(t, br, "GET")
@@ -289,7 +294,7 @@ func TestAsyncBodyReadAfterEOF(t *testing.T) {
 		w.Header().Set("Content-Length", "2")
 		_, _ = w.WriteString("ok")
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true})
+	addr := startServer(t, h, Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\ndata")
 	resp := readResp(t, br, "POST")
@@ -311,7 +316,7 @@ func TestAsyncSpliceSurvivesBodyTimeout(t *testing.T) {
 		}
 		fmt.Fprintf(w, "%d", n)
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true, MaxBodyBytes: 8 << 20, BodyTimeout: 50 * time.Millisecond})
+	addr := startServer(t, h, Options{Executor: testExec, MaxBodyBytes: 8 << 20, BodyTimeout: 50 * time.Millisecond})
 	c, br := dial(t, addr)
 	payload := bytes.Repeat([]byte("x"), 4<<20)
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", len(payload))

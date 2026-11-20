@@ -184,7 +184,7 @@ func TestChunkedOversize(t *testing.T) {
 
 // Async handler with Connection: close ends the connection after the response.
 func TestAsyncConnectionClose(t *testing.T) {
-	addr := startServer(t, echoHandler(), Options{AsyncHandlers: true})
+	addr := startServer(t, echoHandler(), Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
 	resp := readResp(t, br, "GET")
@@ -208,7 +208,7 @@ func TestAsyncHijack(t *testing.T) {
 		conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nasync"))
 		conn.Close()
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true})
+	addr := startServer(t, h, Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 	resp := readResp(t, br, "GET")
@@ -220,7 +220,7 @@ func TestAsyncHijack(t *testing.T) {
 
 // Async dispatch with no handler answers 501.
 func TestAsyncNoHandler(t *testing.T) {
-	addr := startServer(t, nil, Options{AsyncHandlers: true})
+	addr := startServer(t, nil, Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 	resp := readResp(t, br, "GET")
@@ -303,7 +303,7 @@ func TestExpectAsyncEarlyReject(t *testing.T) {
 		w.WriteHeader(StatusUnauthorized) // reject without reading Body
 		_, _ = w.WriteString("denied")
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true})
+	addr := startServer(t, h, Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\nExpect: 100-continue\r\n\r\n")
 	// The first response must be the final 401, not a 100 interim.

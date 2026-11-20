@@ -36,7 +36,7 @@ func TestReceiveFileSyncFallback(t *testing.T) {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", n))
 		w.Write(buf.Bytes())
 	})
-	addr := startServer(t, h, Options{}) // sync (no AsyncHandlers)
+	addr := startServer(t, h, Options{}) // sync (no Executor)
 	c, br := dial(t, addr)
 	payload := "sync-fallback-body"
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload)
@@ -114,7 +114,7 @@ func TestReceiveFileDoubleClaim(t *testing.T) {
 		}
 		w.Write([]byte("ok"))
 	})
-	addr := startServer(t, h, Options{AsyncHandlers: true})
+	addr := startServer(t, h, Options{Executor: testExec})
 	c, br := dial(t, addr)
 	payload := "claim-body"
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", len(payload), payload)

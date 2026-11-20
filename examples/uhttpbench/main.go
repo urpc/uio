@@ -33,6 +33,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/urpc/uio"
 	"github.com/urpc/uio/uhttp"
 )
 
@@ -52,7 +53,11 @@ func main() {
 		w.Write(payload)
 	})
 
-	srv := uhttp.NewServer(uhttp.Options{Handler: h, AsyncHandlers: *async})
+	var exec uio.Executor
+	if *async {
+		exec = uio.NewExecutor(0)
+	}
+	srv := uhttp.NewServer(uhttp.Options{Handler: h, Executor: exec})
 	if *pollers > 0 {
 		srv.Events().Pollers = *pollers
 	}
