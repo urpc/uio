@@ -78,22 +78,24 @@ func (s *Server) Ready() <-chan struct{} { return s.readyCh }
 
 // Serve starts the event loops and listens on each supplied address. Calling
 // Serve without an address prepares the Server for use as an http.Handler.
+// A Server used only through UpgradeConn needs no Serve at all: the handoff
+// resolves the configuration on demand and drives connections on the owning
+// server's loops, not these.
 func (s *Server) Serve(addrs ...string) error {
-	opts, err := s.Options.resolve()
-	if err != nil {
-		return err
-	}
 	s.closeMu.Lock()
 	if s.closed {
 		s.closeMu.Unlock()
 		return ErrClosed
 	}
+	if _, err := s.resolveConfigLocked(); err != nil {
+		s.closeMu.Unlock()
+		return err
+	}
 	if !s.started.CompareAndSwap(false, true) {
 		s.closeMu.Unlock()
 		return ErrServerStarted
 	}
-	s.opts = opts
-	s.config = newServerConnConfig(opts, s.CheckOrigin, s.Authorize)
+	opts := s.opts
 	events := opts.transportEvents()
 	s.events = events
 	// One listener per address, each carrying the TLS chain when a TLSConfig
@@ -159,7 +161,7 @@ func (s *Server) Serve(addrs ...string) error {
 	events.Observer, events.Hooks = handler, handler
 	s.closeMu.Unlock()
 
-	err = events.Serve()
+	err := events.Serve()
 	s.ready.Store(false)
 	_ = s.Close(err)
 	if listenErr != nil {
@@ -188,6 +190,23 @@ func (s *Server) Close(err error) error {
 	return events.Close(err)
 }
 
+// resolveConfigLocked resolves the connection configuration once, under
+// closeMu. Serve and the UpgradeConn handoff share it: the handoff needs only
+// the configuration, not the event loops Serve starts, so it can prepare a
+// Server that was never served.
+func (s *Server) resolveConfigLocked() (*connConfig, error) {
+	if s.config != nil {
+		return s.config, nil
+	}
+	opts, err := s.Options.resolve()
+	if err != nil {
+		return nil, err
+	}
+	s.opts = opts
+	s.config = newServerConnConfig(opts, s.CheckOrigin, s.Authorize)
+	return s.config, nil
+}
+
 func (c *Conn) expireHeartbeat() {
 	if c.closed.Load() || c.closing.Load() {
 		return
@@ -201,7 +220,7 @@ func (s *Server) onOpen(raw uio.Conn) {
 	if conn, ok := raw.Userdata().(*Conn); ok && conn != nil {
 		if state := conn.handshake.Load(); state != nil && state.upgrade != nil {
 			conn.setRaw(raw)
-			s.openHTTPConnection(conn, state)
+			_ = s.openHTTPConnection(conn, state)
 			return
 		}
 	}
@@ -275,6 +294,13 @@ func (s *Server) onClose(raw uio.Conn, err error) {
 	if !ok || conn == nil {
 		return
 	}
+	s.closeConn(conn, err)
+}
+
+// closeConn releases a connection's protocol state and publishes its terminal
+// callback. onClose calls it for the Server's own accepts; an UpgradeConn
+// driver calls it for a connection another server's loops drive.
+func (s *Server) closeConn(conn *Conn, err error) {
 	conn.releaseReadState()
 	if !conn.opened.Load() {
 		conn.stopHandshakeTimer()
