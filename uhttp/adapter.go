@@ -1,0 +1,157 @@
+/*
+ * Copyright 2024 the urpc project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package uhttp
+
+import (
+	"io"
+	"net/http"
+	"net/url"
+)
+
+// httpAdapter runs a net/http.Handler on the native engine. This is the
+// compatibility path: it allocates (http.Header map, url.URL, string copies)
+// to reuse the net/http ecosystem. The native Handler is the zero-alloc fast
+// path; prefer it for hot routes.
+type httpAdapter struct {
+	h http.Handler
+}
+
+// AdaptHandler converts a net/http.Handler into a native Handler, for reusing
+// the net/http ecosystem (a http.ServeMux, an existing framework) on uhttp:
+//
+//	srv := uhttp.NewServer(uhttp.Options{Handler: uhttp.AdaptHandler(mux)})
+//
+// The adapter rebuilds a net/http.Request and adapts the ResponseWriter, so it
+// allocates per request; prefer a native Handler for hot routes. A nil h yields
+// a Handler that answers 404.
+func AdaptHandler(h http.Handler) Handler {
+	if h == nil {
+		return nil
+	}
+	return &httpAdapter{h: h}
+}
+
+func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
+	hr := &http.Request{
+		Method:        r.Method,
+		URL:           adapterURL(r),
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    r.ProtoMajor,
+		ProtoMinor:    r.ProtoMinor,
+		Header:        make(http.Header),
+		Body:          io.NopCloser(r.Body),
+		ContentLength: r.ContentLength,
+		Host:          adapterHost(r),
+		RequestURI:    string(r.URI.Raw),
+		RemoteAddr:    r.RemoteAddr.String(),
+	}
+	r.Header.Range(func(key, value []byte) bool {
+		hr.Header.Add(string(key), string(value))
+		return true
+	})
+	if r.Chunked {
+		hr.TransferEncoding = []string{"chunked"}
+	}
+	hw := &httpRWAdapter{w: w, header: make(http.Header)}
+	a.h.ServeHTTP(hw, hr)
+	hw.flushHeader()
+}
+
+func adapterURL(r *Request) *url.URL {
+	u := &url.URL{
+		Path:     string(r.URI.Path),
+		RawQuery: string(r.URI.RawQuery),
+	}
+	if len(r.URI.Scheme) > 0 {
+		u.Scheme = string(r.URI.Scheme)
+		u.Host = string(r.URI.Host)
+	}
+	return u
+}
+
+// adapterHost resolves the request host: for absolute-form the target-URI
+// authority wins over the Host field (RFC 9112 §3.3); otherwise the Host field.
+func adapterHost(r *Request) string {
+	if len(r.URI.Scheme) > 0 {
+		return string(r.URI.Host)
+	}
+	if h := r.Header.Get("Host"); h != "" {
+		return h
+	}
+	return string(r.URI.Host)
+}
+
+// httpRWAdapter adapts the native ResponseWriter to http.ResponseWriter.
+type httpRWAdapter struct {
+	w           ResponseWriter
+	header      http.Header
+	wroteHeader bool
+	status      int
+}
+
+func (a *httpRWAdapter) Header() http.Header { return a.header }
+
+func (a *httpRWAdapter) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		// An interim 1xx: snapshot the current headers, send it, then clear the
+		// native header so the final response starts fresh. The adapter stays
+		// open for the final status.
+		a.copyHeaders()
+		a.w.WriteHeader(code)
+		a.w.Header().reset()
+		return
+	}
+	if a.wroteHeader {
+		return
+	}
+	a.wroteHeader = true
+	a.status = code
+	a.flushHeader()
+	a.w.WriteHeader(code)
+}
+
+func (a *httpRWAdapter) Write(p []byte) (int, error) {
+	if !a.wroteHeader {
+		a.WriteHeader(http.StatusOK)
+	}
+	return a.w.Write(p)
+}
+
+func (a *httpRWAdapter) Flush() {
+	if !a.wroteHeader {
+		a.WriteHeader(http.StatusOK)
+	}
+	_ = a.w.Flush()
+}
+
+// copyHeaders adds the accumulated http.Header into the native writer.
+func (a *httpRWAdapter) copyHeaders() {
+	for k, vs := range a.header {
+		for _, v := range vs {
+			a.w.Header().Add(k, v)
+		}
+	}
+}
+
+// flushHeader copies the accumulated http.Header into the native writer once.
+func (a *httpRWAdapter) flushHeader() {
+	if a.header == nil {
+		return
+	}
+	a.copyHeaders()
+	a.header = nil
+}

@@ -1,0 +1,837 @@
+/*
+ * Copyright 2024 the urpc project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package uhttp
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/urpc/uio"
+)
+
+type connState int
+
+const (
+	stateHead  connState = iota // accumulating the request head
+	stateBody                   // waiting for the body to be fully inbound
+	stateAsync                  // async handler running; turn streams its body
+)
+
+// asyncState carries one off-turn handler invocation. It owns its own Request
+// and responseWriter so the handler goroutine and the connection turn do not
+// share them.
+type asyncState struct {
+	body      *streamBody
+	remaining int64 // content-length bytes left to produce
+	finished  bool  // body fully produced
+	done      chan struct{}
+	req       Request
+	rw        responseWriter
+	respBuf   []byte
+
+	// zero-copy receive (Request.ReceiveFile/SpliceTo) coordination: the
+	// handler claims the body, the turn stops streaming, then the handler
+	// splices the rest straight from the connection (pull mode, close after).
+	conn        uio.Conn
+	wake        func()
+	spliceClaim atomic.Bool
+	spliceReady chan struct{}
+	spliceOnce  sync.Once
+	spliced     atomic.Bool
+	consumed    atomic.Bool // handler read the whole body (keep-alive is safe)
+}
+
+// httpConn is one connection's HTTP state machine, reused across keep-alive
+// requests. It runs entirely on the connection's turns (no goroutine).
+type httpConn struct {
+	srv  *Server
+	conn uio.Conn
+
+	state      connState
+	head       []byte // pooled head accumulation buffer
+	req        Request
+	rw         responseWriter
+	respBuf    []byte // pooled response head buffer
+	body       bodyReader
+	lim        limits
+	maxBody    int64
+	remote     netip.AddrPort
+	closed     bool
+	lingering  bool        // error reply sent; draining inbound before close (avoid RST)
+	idle       atomic.Bool // keep-alive waiting (no request in flight)
+	async      *asyncState // non-nil while an async handler runs
+
+	lastActive atomic.Int64 // unix nano of the last request; idle timer reads it
+	idleArmed  bool         // an idle wake timer is pending (refreshed on fire)
+}
+
+func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
+	hc := &httpConn{
+		srv:     srv,
+		conn:    c,
+		lim:     srv.opts.limits(),
+		maxBody: srv.opts.maxBodyBytes(),
+		head:    make([]byte, 0, 1024),
+		respBuf: make([]byte, 0, 512),
+	}
+	if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+		hc.remote = ta.AddrPort()
+	}
+	hc.armHeaderDeadline()
+	hc.idle.Store(true)
+	hc.lastActive.Store(time.Now().UnixNano())
+	return hc
+}
+
+func (hc *httpConn) armHeaderDeadline() {
+	hc.idleArmed = false
+	if d := hc.srv.opts.headerTimeout(); d > 0 {
+		_ = hc.conn.SetWakeDeadline(time.Now().Add(d))
+	}
+}
+
+// armIdleDeadline arms the idle wake timer once; while it is pending, further
+// requests only refresh lastActive and the timer re-arms itself when it fires
+// (onTimer). This avoids a timewheel re-arm on every keep-alive request.
+func (hc *httpConn) armIdleDeadline() {
+	d := hc.srv.opts.idleTimeout()
+	if d <= 0 {
+		hc.idleArmed = false
+		_ = hc.conn.SetWakeDeadline(time.Time{})
+		return
+	}
+	if hc.idleArmed {
+		return
+	}
+	_ = hc.conn.SetWakeDeadline(time.Now().Add(d))
+	hc.idleArmed = true
+}
+
+// onRead drives the state machine while inbound data is available. Every
+// protocol error is answered by replyError (which enters lingering); onRead
+// then returns nil so uio does not close the connection out from under the
+// lingering drain.
+func (hc *httpConn) onRead() error {
+	if hc.lingering {
+		return hc.linger()
+	}
+	for !hc.closed && !hc.lingering {
+		switch hc.state {
+		case stateHead:
+			done, err := hc.accumulateHead()
+			if err != nil || !done {
+				return nil // errored (lingering) or need more head bytes
+			}
+			if err := hc.startRequest(); err != nil {
+				return nil
+			}
+		case stateBody:
+			ready, err := hc.bodyReady()
+			if err != nil || !ready {
+				return nil // errored (lingering) or need more body bytes
+			}
+			if err := hc.dispatch(); err != nil {
+				return nil
+			}
+		case stateAsync:
+			if err := hc.onAsyncRead(); err != nil {
+				return nil
+			}
+			if hc.state == stateAsync {
+				return nil // handler still in flight; wait for the next turn
+			}
+			if hc.lingering {
+				return hc.linger()
+			}
+			// Finalized to stateHead: loop to parse a pipelined request that
+			// is already inbound (otherwise it stalls until the next byte).
+		}
+	}
+	return nil
+}
+
+// accumulateHead copies inbound head bytes into hc.head until CRLFCRLF,
+// discarding only the head bytes from inbound (body bytes that share a chunk
+// stay). It scans each chunk for the terminator before copying, so a large read
+// chunk full of pipelined requests is not re-appended per request and a small
+// head sharing a big chunk is not spuriously rejected as oversize.
+func (hc *httpConn) accumulateHead() (bool, error) {
+	for {
+		chunk := hc.conn.PeekChunk()
+		if len(chunk) == 0 {
+			return false, nil
+		}
+		// The prior head holds no terminator; its last <=3 bytes may complete a
+		// CRLFCRLF that spans into this chunk.
+		overlap := hc.head
+		if len(overlap) > 3 {
+			overlap = overlap[len(overlap)-3:]
+		}
+		if n := indexHeadEnd(overlap, chunk); n >= 0 {
+			if len(hc.head)+n > hc.lim.maxHeaderBytes {
+				hc.replyError(StatusHeaderTooLarge)
+				return false, ErrHeaderTooLarge
+			}
+			hc.head = append(hc.head, chunk[:n]...)
+			_, _ = hc.conn.Discard(n)
+			return true, nil
+		}
+		// No terminator yet: accumulate the whole chunk, bounded by the cap.
+		if len(hc.head)+len(chunk) > hc.lim.maxHeaderBytes {
+			hc.replyError(StatusHeaderTooLarge)
+			return false, ErrHeaderTooLarge
+		}
+		hc.head = append(hc.head, chunk...)
+		_, _ = hc.conn.Discard(len(chunk))
+	}
+}
+
+// indexHeadEnd returns the number of chunk bytes through the first CRLFCRLF in
+// overlap+chunk (overlap is the prior head's last <=3 bytes, itself terminator
+// free), or -1 when no terminator completes in this chunk.
+func indexHeadEnd(overlap, chunk []byte) int {
+	for k := 1; k <= 3 && k <= len(overlap); k++ {
+		need := 4 - k
+		if len(chunk) < need {
+			continue
+		}
+		if bytes.Equal(overlap[len(overlap)-k:], crlf2[:k]) && bytes.Equal(chunk[:need], crlf2[k:]) {
+			return need
+		}
+	}
+	if idx := bytes.Index(chunk, crlf2); idx >= 0 {
+		return idx + 4
+	}
+	return -1
+}
+
+var crlf2 = []byte("\r\n\r\n")
+var respContinue = []byte("HTTP/1.1 100 Continue\r\n\r\n")
+
+// startRequest parses the completed head and transitions to body wait or
+// dispatch.
+func (hc *httpConn) startRequest() error {
+	// Reuse the Header/Trailer backing arrays across requests (parseHead resets
+	// them to [:0]); a fresh Request would drop the capacity and re-allocate.
+	hc.req = Request{
+		ctx:        context.Background(),
+		Header:     hc.req.Header,
+		Trailer:    hc.req.Trailer,
+		RemoteAddr: hc.remote,
+	}
+	if err := parseHead(hc.head, &hc.req, hc.lim); err != nil {
+		hc.srv.stats.protocolErrors.Add(1)
+		status := StatusBadRequest
+		switch err {
+		case ErrHeaderTooLarge, ErrTooManyHeaders:
+			status = StatusHeaderTooLarge
+			hc.srv.stats.rejected.Add(1)
+		case ErrURITooLong:
+			status = StatusURITooLong
+		case ErrBodyTooLarge:
+			status = StatusContentTooLarge
+			hc.srv.stats.rejected.Add(1)
+		case ErrExpectationFailed:
+			status = StatusExpectationFailed
+		case ErrUnsupported:
+			status = StatusNotImplemented
+		}
+		hc.replyError(status)
+		return err
+	}
+	hc.req.head = hc.head // zero-copy raw head for a protocol handoff
+	hc.srv.stats.totalRequests.Add(1)
+
+	// Reject an oversized declared body before acknowledging 100-continue, so a
+	// known 413 is not preceded by a wasted 100 Continue.
+	if !hc.req.Chunked && hc.req.ContentLength > hc.maxBody {
+		hc.srv.stats.rejected.Add(1)
+		hc.replyError(StatusContentTooLarge)
+		return ErrBodyTooLarge
+	}
+
+	// 100-continue (RFC 9110 §10.1.1).
+	if hc.req.ExpectContinue && hc.req.hasBody() {
+		if hc.srv.opts.AsyncHandlers && !hc.req.Chunked {
+			// Async: dispatch now and send 100 lazily on the handler's first
+			// body read, so the handler can reject (401/413/417) before the
+			// client transmits the body.
+			return hc.dispatch()
+		}
+		// Sync: acknowledge before waiting for the body so the client sends it.
+		_, _ = hc.conn.Write(respContinue)
+	}
+
+	if hc.req.Chunked {
+		hc.state = stateBody
+		hc.armBodyDeadline()
+		return nil
+	}
+	if hc.req.ContentLength > 0 {
+		hc.state = stateBody
+		hc.armBodyDeadline()
+		return nil
+	}
+	// No body: dispatch directly.
+	return hc.dispatch()
+}
+
+func (hc *httpConn) armBodyDeadline() {
+	hc.idleArmed = false
+	if d := hc.srv.opts.bodyTimeout(); d > 0 {
+		_ = hc.conn.SetWakeDeadline(time.Now().Add(d))
+	}
+}
+
+// releaseDeadlines clears uhttp's write deadline when a connection is hijacked:
+// a sticky write deadline left armed would force-close the hijacked connection
+// at WriteTimeout (e.g. a WebSocket dropped after 30s under default options).
+// The wake deadline is left alone: the driver may already have armed its own
+// (uws heartbeat) by replacing it, and clearing it here would cancel that timer.
+// A leftover uhttp wake timer fires at most once into the driver's OnTimer (a
+// no-op), since the connection's userdata is now the driver.
+func (hc *httpConn) releaseDeadlines() {
+	hc.idleArmed = false
+	_ = hc.conn.SetWriteDeadline(time.Time{})
+}
+
+// bodyReady reports whether the full body is inbound.
+func (hc *httpConn) bodyReady() (bool, error) {
+	if hc.req.Chunked {
+		n := hc.conn.InboundBuffered()
+		if n == 0 {
+			return false, nil
+		}
+		if int64(n) > hc.maxBody {
+			hc.srv.stats.rejected.Add(1)
+			hc.replyError(StatusContentTooLarge)
+			return false, ErrBodyTooLarge
+		}
+		if err := hc.conn.ReserveInbound(n); err != nil {
+			return false, nil // wait for room
+		}
+		buf := hc.conn.PeekChunk()
+		if _, ok := chunkedComplete(buf); !ok {
+			return false, nil
+		}
+		if !validChunkedTrailers(buf) {
+			hc.replyError(StatusBadRequest)
+			return false, ErrBadRequest
+		}
+		return true, nil
+	}
+	if int64(hc.conn.InboundBuffered()) >= hc.req.ContentLength {
+		return true, nil
+	}
+	return false, nil
+}
+
+// dispatch runs the handler for a complete request, finishes the response,
+// drains any unread body, and resets for keep-alive or closes.
+func (hc *httpConn) dispatch() error {
+	hc.idle.Store(false)
+	hc.lastActive.Store(time.Now().UnixNano())
+	// CONNECT establishes a tunnel rather than a request/response exchange.
+	if hc.req.Method == MethodConnect {
+		if hc.req.hasBody() {
+			hc.replyError(StatusBadRequest) // CONNECT content has no defined semantics
+			return ErrBadRequest
+		}
+		return hc.handleConnect()
+	}
+	// Async dispatch: run the handler off-turn so it may block (streaming a
+	// large body, slow I/O). Chunked requests stay on the sync path (P1).
+	if hc.srv.opts.AsyncHandlers && !hc.req.Chunked {
+		return hc.dispatchAsync()
+	}
+	// Body reader over inbound.
+	hc.body = bodyReader{
+		conn:      hc.conn,
+		remaining: hc.req.ContentLength,
+		chunked:   hc.req.Chunked,
+		trailer:   &hc.req.Trailer,
+		maxBody:   hc.maxBody,
+	}
+	if hc.req.hasBody() {
+		hc.req.Body = &hc.body
+	} else {
+		hc.req.Body = noBody
+	}
+
+	hc.rw.reset(hc.conn, &hc.req, hc.respBuf)
+	if d := hc.srv.opts.writeTimeout(); d > 0 {
+		_ = hc.conn.SetWriteDeadline(time.Now().Add(d))
+	}
+
+	handler := hc.srv.handler()
+	if handler == nil {
+		hc.rw.WriteHeader(StatusNotFound)
+		_, _ = hc.rw.WriteString("not found\n")
+	} else {
+		handler.ServeHTTP(&hc.rw, &hc.req)
+	}
+	finishErr := hc.rw.finish()
+	hc.respBuf = hc.rw.buf
+	hc.srv.stats.totalResponses.Add(1)
+
+	// Drain unread body so the next request parses cleanly (bounded).
+	drainErr := hc.drainBody()
+
+	hijacked := hc.rw.hijacked
+	closeConn := hc.req.Close || hc.rw.req.Close || finishErr != nil || drainErr != nil || hijacked || hc.srv.shuttingDown.Load()
+
+	if hijacked {
+		hc.closed = true
+		hc.releaseDeadlines() // the handoff driver owns the connection's timers
+		_ = hc.conn.Wake()    // drain bytes buffered after the handoff
+		return nil            // handoff owns the connection now
+	}
+	if closeConn {
+		hc.closed = true
+		_ = hc.conn.Close()
+		return nil
+	}
+	// Keep-alive: reset for the next request. The write deadline bounded the
+	// response flush; idle time belongs to the idle wake timer, so clear the
+	// write deadline (left sticky it would kill the pooled connection early).
+	hc.state = stateHead
+	hc.head = hc.head[:0]
+	hc.req.Trailer.reset()
+	_ = hc.conn.SetWriteDeadline(time.Time{})
+	hc.armIdleDeadline()
+	// Idle only when no pipelined request is already waiting.
+	hc.idle.Store(hc.conn.InboundBuffered() == 0)
+	return nil
+}
+
+// drainBody consumes any body the handler left unread, bounded by maxBody.
+func (hc *httpConn) drainBody() error {
+	if !hc.req.hasBody() {
+		return nil
+	}
+	if hc.body.done {
+		return nil
+	}
+	if hc.req.Chunked {
+		_, err := io.Copy(io.Discard, &hc.body)
+		return err
+	}
+	// Fixed length: discard the remainder directly.
+	rem := hc.body.remaining
+	if rem > 0 {
+		if rem > hc.maxBody {
+			return ErrBodyTooLarge
+		}
+		_, _ = hc.conn.Discard(int(rem))
+		hc.body.remaining = 0
+		hc.body.done = true
+	}
+	return nil
+}
+
+// replyError writes a minimal Content-Length error response in a single write
+// and closes the connection.
+func (hc *httpConn) replyError(status int) {
+	reason := statusText(status)
+	buf := hc.respBuf[:0]
+	buf = append(buf, "HTTP/1.1 "...)
+	buf = strconv.AppendInt(buf, int64(status), 10)
+	buf = append(buf, ' ')
+	buf = append(buf, reason...)
+	buf = append(buf, "\r\nConnection: close\r\nContent-Length: "...)
+	buf = strconv.AppendInt(buf, int64(len(reason)+1), 10)
+	buf = append(buf, "\r\n\r\n"...)
+	buf = append(buf, reason...)
+	buf = append(buf, '\n')
+	_, _ = hc.conn.Write(buf)
+	hc.respBuf = buf
+	// Linger: half-close so the reply is delivered (FIN after the response),
+	// then drain inbound until the peer closes. Closing with unread inbound
+	// would RST and the peer would discard the reply it already received.
+	_ = hc.conn.CloseWrite()
+	hc.lingering = true
+	hc.drainInbound()
+	if hc.conn.State()&uio.StateReadEnded != 0 {
+		hc.finishClose()
+	} else {
+		hc.idleArmed = false
+		_ = hc.conn.SetWakeDeadline(time.Now().Add(lingerTimeout))
+	}
+}
+
+const lingerTimeout = 2 * time.Second
+
+// linger drains inbound after an error reply until the peer closes or the
+// linger deadline fires, so the final close does not RST away the reply.
+func (hc *httpConn) linger() error {
+	hc.drainInbound()
+	if hc.conn.State()&uio.StateReadEnded != 0 {
+		hc.finishClose()
+	}
+	return nil
+}
+
+func (hc *httpConn) drainInbound() {
+	if n := hc.conn.InboundBuffered(); n > 0 {
+		_, _ = hc.conn.Discard(n)
+	}
+}
+
+func (hc *httpConn) finishClose() {
+	hc.closed = true
+	hc.lingering = false
+	_ = hc.conn.Close()
+}
+
+// onTimer cuts a stalled head/body/idle phase, or ends a linger.
+func (hc *httpConn) onTimer() error {
+	if hc.closed {
+		return nil
+	}
+	if hc.lingering {
+		hc.finishClose()
+		return nil
+	}
+	if hc.state == stateAsync {
+		// The handler runs off-turn; its timing is bounded by the write
+		// deadline, not the inbound-phase wake timer (cleared at dispatch).
+		return nil
+	}
+	if hc.state == stateHead && hc.lenHead() == 0 {
+		// Idle keep-alive: the timer fires once per idle period. If the
+		// connection was active since it was armed, refresh it to lastActivity
+		// + idleTimeout instead of re-arming on every request.
+		if d := hc.srv.opts.idleTimeout(); d > 0 {
+			last := time.Unix(0, hc.lastActive.Load())
+			if time.Since(last) < d {
+				_ = hc.conn.SetWakeDeadline(last.Add(d))
+				return nil
+			}
+		}
+		hc.srv.stats.timeouts.Add(1)
+		hc.closed = true
+		_ = hc.conn.Close()
+		return nil
+	}
+	hc.srv.stats.timeouts.Add(1)
+	hc.replyError(StatusRequestTimeout)
+	return nil
+}
+
+func (hc *httpConn) lenHead() int { return len(hc.head) }
+
+func (hc *httpConn) onClose() {
+	hc.closed = true
+	hc.srv.stats.activeConns.Add(-1)
+	// Unblock an async handler parked on the body or a splice claim: the turn
+	// will not run again, so neither would otherwise ever be released (a
+	// goroutine + window-buffer leak, triggerable by any client that hangs up).
+	if a := hc.async; a != nil {
+		a.body.close()
+		a.spliceOnce.Do(func() { close(a.spliceReady) })
+	}
+}
+
+// dispatchAsync runs the handler on a worker goroutine; the turn streams the
+// request body to it via a bounded window (backpressure) and finalizes on done.
+func (hc *httpConn) dispatchAsync() error {
+	a := &asyncState{
+		body:        newStreamBody(func() { _ = hc.conn.Wake() }),
+		remaining:   hc.req.ContentLength,
+		done:        make(chan struct{}),
+		req:         hc.req,
+		respBuf:     make([]byte, 0, 512),
+		conn:        hc.conn,
+		wake:        func() { _ = hc.conn.Wake() },
+		spliceReady: make(chan struct{}),
+	}
+	if a.remaining < 0 {
+		a.remaining = 0
+	}
+	a.req.async = a
+	hc.async = a
+	hc.state = stateAsync
+	// The inbound-phase (header/body) wake deadline must not fire while the
+	// handler runs off-turn: the request head is received, and the handler's
+	// timing is bounded by the write deadline, not the inbound deadline. A
+	// stale wake timer firing here would inject a 408 into the response.
+	hc.idleArmed = false
+	_ = hc.conn.SetWakeDeadline(time.Time{})
+	if a.remaining == 0 {
+		a.body.finish()
+		a.finished = true
+	}
+	if d := hc.srv.opts.writeTimeout(); d > 0 {
+		_ = hc.conn.SetWriteDeadline(time.Now().Add(d))
+	}
+	handler := hc.srv.handler()
+	go func() {
+		if a.req.hasBody() {
+			ab := &asyncBody{src: a.body, remaining: a.req.ContentLength, consumed: &a.consumed}
+			if a.req.ExpectContinue {
+				ab.send100 = func() { _, _ = hc.conn.Write(respContinue) }
+			}
+			a.req.Body = ab
+		} else {
+			a.req.Body = noBody
+		}
+		a.rw.reset(hc.conn, &a.req, a.respBuf)
+		if handler == nil {
+			a.rw.WriteHeader(StatusNotFound)
+			_, _ = a.rw.WriteString("not found\n")
+		} else {
+			handler.ServeHTTP(&a.rw, &a.req)
+		}
+		_ = a.rw.finish()
+		hc.srv.stats.totalResponses.Add(1)
+		if a.spliced.Load() {
+			// Pull mode took over the reads; the turn will not finalize. Close
+			// here so the connection (and its stats) release cleanly. hc.closed
+			// is set on-turn by onClose, not here (off-turn write would race).
+			_ = hc.conn.Close()
+			close(a.done)
+			return
+		}
+		// Signal done BEFORE Wake: a turn that runs between Wake and close(done)
+		// would otherwise miss the completion and stall until the next byte.
+		close(a.done)
+		_ = hc.conn.Wake()
+	}()
+	return nil
+}
+
+// onAsyncRead runs on the turn while an async handler is in flight: it feeds
+// body bytes into the window and finalizes once the handler signals done.
+func (hc *httpConn) onAsyncRead() error {
+	a := hc.async
+	if a == nil {
+		return nil
+	}
+	if a.spliceClaim.Load() {
+		// Handler is receiving zero-copy; stop streaming and let it splice.
+		a.spliceOnce.Do(func() { close(a.spliceReady) })
+		return nil
+	}
+	if !a.finished {
+		for a.remaining > 0 {
+			chunk := hc.conn.PeekChunk()
+			if len(chunk) == 0 {
+				break
+			}
+			if int64(len(chunk)) > a.remaining {
+				chunk = chunk[:a.remaining]
+			}
+			n := a.body.produce(chunk)
+			if n == 0 {
+				break // window full: leave inbound, read-hold backpressures
+			}
+			_, _ = hc.conn.Discard(n)
+			a.remaining -= int64(n)
+		}
+		if a.remaining == 0 {
+			a.body.finish()
+			a.finished = true
+		}
+	}
+	select {
+	case <-a.done:
+		return hc.finalizeAsync()
+	default:
+		return nil
+	}
+}
+
+// finalizeAsync completes an async request after its handler finished.
+func (hc *httpConn) finalizeAsync() error {
+	a := hc.async
+	hc.async = nil
+	if a.rw.hijacked {
+		hc.closed = true
+		hc.releaseDeadlines()
+		_ = hc.conn.Wake() // drain bytes buffered after the handoff
+		return nil
+	}
+	// An unread request body must not be left to be parsed as the next request
+	// (request smuggling). Half-close so the response is delivered, then
+	// linger-drain inbound until the peer closes, like replyError.
+	if a.req.hasBody() && !a.consumed.Load() {
+		_ = hc.conn.SetWriteDeadline(time.Time{})
+		_ = hc.conn.CloseWrite()
+		hc.lingering = true
+		hc.drainInbound()
+		if hc.conn.State()&uio.StateReadEnded != 0 {
+			hc.finishClose()
+		} else {
+			hc.idleArmed = false
+			_ = hc.conn.SetWakeDeadline(time.Now().Add(lingerTimeout))
+		}
+		return nil
+	}
+	if a.req.Close || a.rw.req.Close || hc.srv.shuttingDown.Load() {
+		hc.closed = true
+		_ = hc.conn.Close()
+		return nil
+	}
+	hc.state = stateHead
+	hc.head = hc.head[:0]
+	_ = hc.conn.SetWriteDeadline(time.Time{})
+	hc.armIdleDeadline()
+	hc.idle.Store(hc.conn.InboundBuffered() == 0)
+	return nil
+}
+
+// handleConnect answers a CONNECT request (RFC 9110 §9.3.6): dial the requested
+// authority, reply 200, then relay the two legs bidirectionally. The connection
+// is hijacked for the tunnel's lifetime (no keep-alive afterwards).
+func (hc *httpConn) handleConnect() error {
+	dial := hc.srv.opts.ConnectDial
+	if dial == nil {
+		hc.rw.reset(hc.conn, &hc.req, hc.respBuf)
+		hc.rw.WriteHeader(StatusNotImplemented)
+		_, _ = hc.rw.WriteString("CONNECT not supported\n")
+		_ = hc.rw.finish()
+		hc.closed = true
+		_ = hc.conn.Close()
+		return nil
+	}
+	target := string(hc.req.URI.Host)
+	if !validConnectAuthority(target) {
+		hc.rw.reset(hc.conn, &hc.req, hc.respBuf)
+		hc.rw.WriteHeader(StatusBadRequest)
+		_, _ = hc.rw.WriteString("invalid CONNECT authority\n")
+		_ = hc.rw.finish()
+		hc.closed = true
+		_ = hc.conn.Close()
+		return nil
+	}
+	conn := hc.conn
+	timeout := hc.srv.opts.ConnectTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	hc.closed = true // hijacked: the tunnel goroutines own the connection
+	hc.releaseDeadlines()
+	hc.srv.stats.totalResponses.Add(1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		targetConn, err := dial(ctx, target)
+		cancel()
+		if err != nil {
+			_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+			_ = conn.Close()
+			return
+		}
+		if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			_ = targetConn.Close()
+			_ = conn.Close()
+			return
+		}
+		bw, err := uio.NewBlockingWriter(conn)
+		if err != nil {
+			_ = targetConn.Close()
+			_ = conn.Close()
+			return
+		}
+		closeBoth := func() { _ = targetConn.Close(); _ = conn.Close() }
+
+		// Idle watchdog: close the tunnel after ConnectIdleTimeout without bytes
+		// in either direction, so a silent peer cannot leak the relay goroutines
+		// and both connections.
+		var last atomic.Int64
+		last.Store(time.Now().UnixNano())
+		touch := func() { last.Store(time.Now().UnixNano()) }
+		watchDone := make(chan struct{})
+		if idle := hc.srv.opts.connectIdleTimeout(); idle > 0 {
+			go func() {
+				t := time.NewTicker(idle / 2)
+				defer t.Stop()
+				for {
+					select {
+					case <-watchDone:
+						return
+					case <-t.C:
+						if time.Since(time.Unix(0, last.Load())) >= idle {
+							closeBoth()
+							return
+						}
+					}
+				}
+			}()
+		}
+
+		done := make(chan struct{})
+		go func() {
+			// client -> target: zero-copy splice in chunks so the watchdog sees
+			// progress; the BlockingReader backpressures the client read.
+			for {
+				n, err := uio.Splice(context.Background(), targetConn, conn, 1<<20)
+				if n > 0 {
+					touch()
+				}
+				if err != nil || n == 0 {
+					break
+				}
+			}
+			closeBoth()
+			close(done)
+		}()
+		// target -> client: BlockingWriter suspends while the outbound window is
+		// full, so a client that stops reading cannot balloon server memory.
+		buf := make([]byte, 32<<10)
+		for {
+			n, rerr := targetConn.Read(buf)
+			if n > 0 {
+				touch()
+				if _, werr := bw.Write(buf[:n]); werr != nil {
+					break
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		closeBoth()
+		<-done
+		close(watchDone)
+	}()
+	return nil
+}
+
+// validConnectAuthority reports a CONNECT authority-form target: host:port with
+// a numeric port and no userinfo (RFC 9112 §3.2.1).
+func validConnectAuthority(target string) bool {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || host == "" || port == "" {
+		return false
+	}
+	if bytes.IndexByte(s2b(host), '@') >= 0 {
+		return false
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	return true
+}

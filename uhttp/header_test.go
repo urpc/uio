@@ -1,0 +1,176 @@
+/*
+ * Copyright 2024 the urpc project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package uhttp
+
+import (
+	"fmt"
+	"io"
+	"testing"
+)
+
+func TestHeaderSetGetDel(t *testing.T) {
+	var h Header
+	h.Set("Content-Type", "text/plain")
+	h.Add("X-Multi", "a")
+	h.Add("X-Multi", "b")
+	if h.Len() != 3 {
+		t.Fatalf("Len = %d", h.Len())
+	}
+	if h.Get("content-type") != "text/plain" {
+		t.Fatalf("case-insensitive Get = %q", h.Get("content-type"))
+	}
+	vals := h.Values("x-multi")
+	if len(vals) != 2 || vals[0] != "a" || vals[1] != "b" {
+		t.Fatalf("Values = %v", vals)
+	}
+	if v, ok := h.Lookup("X-MULTI"); !ok || string(v) != "a" {
+		t.Fatalf("Lookup = %q %v", v, ok)
+	}
+	if _, ok := h.Lookup("absent"); ok {
+		t.Fatal("Lookup absent should be false")
+	}
+	if h.Get("absent") != "" {
+		t.Fatal("Get absent should be empty")
+	}
+	h.Set("X-Multi", "c") // replaces both
+	if h.Values("X-Multi")[0] != "c" || len(h.Values("X-Multi")) != 1 {
+		t.Fatalf("Set replace = %v", h.Values("X-Multi"))
+	}
+	h.Del("x-multi")
+	if h.Len() != 1 {
+		t.Fatalf("after Del Len = %d", h.Len())
+	}
+	count := 0
+	h.Range(func(k, v []byte) bool { count++; return true })
+	if count != 1 {
+		t.Fatalf("Range count = %d", count)
+	}
+	h.Range(func(k, v []byte) bool { return false }) // early stop
+	h.reset()
+	if h.Len() != 0 {
+		t.Fatalf("reset Len = %d", h.Len())
+	}
+}
+
+func TestEqualFold(t *testing.T) {
+	cases := []struct {
+		b    string
+		s    string
+		want bool
+	}{
+		{"Content-Length", "content-length", true},
+		{"ABC", "abc", true},
+		{"abc", "abd", false},
+		{"ab", "abc", false},
+		{"", "", true},
+	}
+	for _, c := range cases {
+		if got := equalFold([]byte(c.b), c.s); got != c.want {
+			t.Errorf("equalFold(%q,%q)=%v", c.b, c.s, got)
+		}
+	}
+}
+
+func TestParseURIForms(t *testing.T) {
+	cases := []struct {
+		method, target, path, host, scheme, query string
+	}{
+		{"GET", "/a/b?x=1", "/a/b", "", "", "x=1"},
+		{"GET", "/plain", "/plain", "", "", ""},
+		{"GET", "http://host/a?x=1", "/a", "host", "http", "x=1"},
+		{"GET", "https://host:8443/", "/", "host:8443", "https", ""},
+		{"GET", "http://host", "/", "host", "http", ""},
+		{"CONNECT", "host:443", "", "host:443", "", ""},
+		{"OPTIONS", "*", "*", "", "", ""},
+	}
+	for _, c := range cases {
+		u := parseURI([]byte(c.target), c.method)
+		if string(u.Path) != c.path || string(u.Host) != c.host || string(u.Scheme) != c.scheme || string(u.RawQuery) != c.query {
+			t.Errorf("%s %s: path=%q host=%q scheme=%q query=%q", c.method, c.target, u.Path, u.Host, u.Scheme, u.RawQuery)
+		}
+	}
+}
+
+// Header methods exercised on a real parsed request via the handler.
+func TestRequestHeaderMethods(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		if r.Header.Len() != 3 {
+			t.Errorf("Len = %d", r.Header.Len())
+		}
+		if got := r.Header.Get("X-Multi"); got != "a" {
+			t.Errorf("Get first = %q", got)
+		}
+		vals := r.Header.Values("X-Multi")
+		if len(vals) != 2 || vals[0] != "a" || vals[1] != "b" {
+			t.Errorf("Values = %v", vals)
+		}
+		if _, ok := r.Header.Lookup("x-multi"); !ok {
+			t.Error("case-insensitive Lookup failed")
+		}
+		if r.Context() == nil {
+			t.Error("Context nil")
+		}
+		count := 0
+		r.Header.Range(func(k, v []byte) bool { count++; return true })
+		if count != 3 {
+			t.Errorf("Range count = %d", count)
+		}
+		w.WriteHeader(200)
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\nX-Multi: a\r\nX-Multi: b\r\n\r\n")
+	resp := readResp(t, br, "GET")
+	io.ReadAll(resp.Body)
+}
+
+func TestZeroCopyConversions(t *testing.T) {
+	if b2s(nil) != "" || b2s([]byte{}) != "" {
+		t.Fatal("b2s empty should be empty string")
+	}
+	if b2s([]byte("abc")) != "abc" {
+		t.Fatal("b2s round-trip")
+	}
+	if len(s2b("")) != 0 {
+		t.Fatal("s2b empty should be empty slice")
+	}
+	if string(s2b("abc")) != "abc" {
+		t.Fatal("s2b round-trip")
+	}
+}
+
+// An empty header value parses and round-trips (zero-copy empty branches).
+func TestEmptyHeaderValue(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		if v, ok := r.Header.Lookup("X-Empty"); !ok || len(v) != 0 {
+			t.Errorf("X-Empty = %q ok=%v", v, ok)
+		}
+		if r.Header.Get("X-Empty") != "" {
+			t.Error("Get empty")
+		}
+		w.Header().Set("X-Empty-Out", "")
+		w.WriteHeader(200)
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\nX-Empty:\r\n\r\n")
+	resp := readResp(t, br, "GET")
+	io.ReadAll(resp.Body)
+	if _, ok := resp.Header["X-Empty-Out"]; !ok {
+		t.Fatal("empty response header missing")
+	}
+}

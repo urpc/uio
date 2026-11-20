@@ -1,0 +1,345 @@
+/*
+ * Copyright 2024 the urpc project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package uhttp
+
+import (
+	"bufio"
+	"crypto/sha1"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/urpc/uio/uws"
+)
+
+// wsEchoServer builds a uws engine for UpgradeConn handoffs. No Serve is needed:
+// UpgradeConn resolves the configuration on demand and drives connections on
+// uhttp's loops.
+func wsEchoServer(t *testing.T) *uws.Server {
+	t.Helper()
+	ws := uws.NewServer(uws.Options{Handler: wsEchoHandler{}})
+	t.Cleanup(func() { _ = ws.Close(nil) })
+	return ws
+}
+
+type wsEchoHandler struct{}
+
+func (wsEchoHandler) OnOpen(*uws.Conn) {}
+func (wsEchoHandler) OnMessage(c *uws.Conn, m uws.Message) {
+	_ = c.Send(m.Type, m.Payload)
+}
+func (wsEchoHandler) OnClose(*uws.Conn, uws.CloseEvent) {}
+
+// wsHandoffHandler serves plain HTTP and hands WebSocket upgrades to ws.
+func wsHandoffHandler(ws *uws.Server) Handler {
+	return HandlerFunc(func(w ResponseWriter, r *Request) {
+		if r.Upgrade && strings.EqualFold(r.UpgradeProtocol, "websocket") {
+			conn, err := w.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = ws.UpgradeConn(conn, r.RawHead())
+			return
+		}
+		_, _ = w.WriteString("plain")
+	})
+}
+
+const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+func wsAcceptKey(key string) string {
+	sum := sha1.Sum([]byte(key + wsGUID))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+// wsUpgrade sends a WebSocket upgrade request and reads the 101 response.
+func wsUpgrade(t *testing.T, c net.Conn, br *bufio.Reader, key string) *http.Response {
+	t.Helper()
+	fmt.Fprintf(c, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", key)
+	req, _ := http.NewRequest("GET", "http://x/ws", nil)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatalf("read upgrade response: %v", err)
+	}
+	return resp
+}
+
+// wsWriteText sends one masked client text frame.
+func wsWriteText(t *testing.T, c net.Conn, payload string) {
+	t.Helper()
+	mask := []byte{0x12, 0x34, 0x56, 0x78}
+	frame := []byte{0x81, byte(0x80 | len(payload))}
+	frame = append(frame, mask...)
+	for i := 0; i < len(payload); i++ {
+		frame = append(frame, payload[i]^mask[i%4])
+	}
+	if _, err := c.Write(frame); err != nil {
+		t.Fatalf("write frame: %v", err)
+	}
+}
+
+// wsReadText reads one unmasked server text frame.
+func wsReadText(t *testing.T, br *bufio.Reader) string {
+	t.Helper()
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(br, hdr); err != nil {
+		t.Fatalf("read frame header: %v", err)
+	}
+	if hdr[0] != 0x81 {
+		t.Fatalf("frame opcode = %#x, want text FIN", hdr[0])
+	}
+	if hdr[1]&0x80 != 0 {
+		t.Fatal("server frame must not be masked")
+	}
+	n := int(hdr[1] & 0x7f)
+	payload := make([]byte, n)
+	if _, err := io.ReadFull(br, payload); err != nil {
+		t.Fatalf("read frame payload: %v", err)
+	}
+	return string(payload)
+}
+
+// A WebSocket upgrade is handed to uws, which answers 101 and echoes frames,
+// while plain HTTP keeps working on the same listener.
+func TestWebSocketUpgradeEcho(t *testing.T) {
+	ws := wsEchoServer(t)
+	addr := startServer(t, wsHandoffHandler(ws), Options{})
+
+	c, br := dial(t, addr)
+	key := "dGhlIHNhbXBsZSBub25jZQ=="
+	resp := wsUpgrade(t, c, br, key)
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Sec-WebSocket-Accept"); got != wsAcceptKey(key) {
+		t.Fatalf("accept = %q, want %q", got, wsAcceptKey(key))
+	}
+	if !strings.EqualFold(resp.Header.Get("Upgrade"), "websocket") {
+		t.Fatalf("Upgrade = %q", resp.Header.Get("Upgrade"))
+	}
+
+	for _, msg := range []string{"hello", "websocket over uhttp", ""} {
+		wsWriteText(t, c, msg)
+		if got := wsReadText(t, br); got != msg {
+			t.Fatalf("echo = %q, want %q", got, msg)
+		}
+	}
+
+	// A separate plain-HTTP connection on the same port still works.
+	c2, br2 := dial(t, addr)
+	fmt.Fprintf(c2, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	r2 := readResp(t, br2, "GET")
+	body, _ := io.ReadAll(r2.Body)
+	if r2.StatusCode != 200 || string(body) != "plain" {
+		t.Fatalf("plain http: status=%d body=%q", r2.StatusCode, body)
+	}
+}
+
+// An upgrade missing Sec-WebSocket-Key is refused with 400 and the connection
+// closes (uws answers the rejection on the hijacked connection).
+func TestWebSocketUpgradeReject(t *testing.T) {
+	ws := wsEchoServer(t)
+	addr := startServer(t, wsHandoffHandler(ws), Options{})
+
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	resp := readResp(t, br, "GET")
+	io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := br.ReadByte(); err == nil {
+		t.Fatal("rejected connection not closed")
+	}
+}
+
+// Many sequential upgrades on one server each echo independently.
+func TestWebSocketMultipleConns(t *testing.T) {
+	ws := wsEchoServer(t)
+	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	for i := 0; i < 8; i++ {
+		c, br := dial(t, addr)
+		resp := wsUpgrade(t, c, br, "dGhlIHNhbXBsZSBub25jZQ==")
+		if resp.StatusCode != 101 {
+			t.Fatalf("conn %d: status = %d", i, resp.StatusCode)
+		}
+		msg := fmt.Sprintf("msg-%d", i)
+		wsWriteText(t, c, msg)
+		if got := wsReadText(t, br); got != msg {
+			t.Fatalf("conn %d: echo = %q, want %q", i, got, msg)
+		}
+		_ = c.Close()
+	}
+}
+
+// With a heartbeat configured, the uws driver's timer fires through uhttp's
+// loops and pings the client; the connection stays usable after the pong.
+func TestWebSocketHeartbeat(t *testing.T) {
+	ws := uws.NewServer(uws.Options{
+		Handler:           wsEchoHandler{},
+		HeartbeatInterval: 150 * time.Millisecond,
+	})
+	t.Cleanup(func() { _ = ws.Close(nil) })
+	addr := startServer(t, wsHandoffHandler(ws), Options{})
+
+	c, br := dial(t, addr)
+	resp := wsUpgrade(t, c, br, "dGhlIHNhbXBsZSBub25jZQ==")
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	// The server pings once the connection is idle for HeartbeatInterval.
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	hdr := make([]byte, 2)
+	if _, err := io.ReadFull(br, hdr); err != nil {
+		t.Fatalf("read ping: %v", err)
+	}
+	if hdr[0]&0x0f != 0x9 {
+		t.Fatalf("opcode = %#x, want ping (0x9)", hdr[0])
+	}
+	n := int(hdr[1] & 0x7f)
+	payload := make([]byte, n)
+	if _, err := io.ReadFull(br, payload); err != nil {
+		t.Fatalf("read ping payload: %v", err)
+	}
+	// Answer with a masked pong.
+	mask := []byte{1, 2, 3, 4}
+	pong := []byte{0x8a, byte(0x80 | n)}
+	pong = append(pong, mask...)
+	for i := 0; i < n; i++ {
+		pong = append(pong, payload[i]^mask[i%4])
+	}
+	if _, err := c.Write(pong); err != nil {
+		t.Fatalf("write pong: %v", err)
+	}
+	// Still alive: an echo round-trips after the heartbeat.
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	wsWriteText(t, c, "after-ping")
+	if got := wsReadText(t, br); got != "after-ping" {
+		t.Fatalf("echo after ping = %q", got)
+	}
+}
+
+// A hijacked WebSocket must not inherit uhttp's per-request write deadline:
+// the connection outlives WriteTimeout and keeps echoing.
+func TestHijackSurvivesWriteTimeout(t *testing.T) {
+	ws := wsEchoServer(t)
+	addr := startServer(t, wsHandoffHandler(ws), Options{WriteTimeout: 200 * time.Millisecond})
+	c, br := dial(t, addr)
+	resp := wsUpgrade(t, c, br, "dGhlIHNhbXBsZSBub25jZQ==")
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	time.Sleep(350 * time.Millisecond) // > WriteTimeout
+	wsWriteText(t, c, "still-alive")
+	if got := wsReadText(t, br); got != "still-alive" {
+		t.Fatalf("echo = %q (hijacked connection killed by write deadline)", got)
+	}
+}
+
+// A sync upgrade whose first WebSocket frame shares the upgrade request's TCP
+// segment must echo without the client sending anything more (the handoff must
+// wake a turn to drain bytes buffered after the handshake).
+func TestSyncUpgradeEarlyFrame(t *testing.T) {
+	ws := wsEchoServer(t)
+	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	c, br := dial(t, addr)
+	key := "dGhlIHNhbXBsZSBub25jZQ=="
+	req := fmt.Sprintf("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", key)
+	msg := "early"
+	mask := []byte{1, 2, 3, 4}
+	frame := []byte{0x81, byte(0x80 | len(msg))}
+	frame = append(frame, mask...)
+	for i := 0; i < len(msg); i++ {
+		frame = append(frame, msg[i]^mask[i%4])
+	}
+	if _, err := c.Write(append([]byte(req), frame...)); err != nil {
+		t.Fatal(err)
+	}
+	resp := readResp(t, br, "GET")
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	if got := wsReadText(t, br); got != msg {
+		t.Fatalf("early frame echo = %q (lost wakeup after handoff)", got)
+	}
+}
+
+// An async WebSocket upgrade survives a short header timeout (the inbound wake
+// deadline is cleared at async dispatch) and keeps echoing past WriteTimeout.
+func TestAsyncWebSocketUpgrade(t *testing.T) {
+	ws := wsEchoServer(t)
+	addr := startServer(t, wsHandoffHandler(ws), Options{
+		AsyncHandlers: true,
+		HeaderTimeout: 200 * time.Millisecond,
+		WriteTimeout:  200 * time.Millisecond,
+	})
+	c, br := dial(t, addr)
+	resp := wsUpgrade(t, c, br, "dGhlIHNhbXBsZSBub25jZQ==")
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d, want 101 (async upgrade cut by 408?)", resp.StatusCode)
+	}
+	time.Sleep(350 * time.Millisecond) // > both timeouts
+	wsWriteText(t, c, "async-alive")
+	if got := wsReadText(t, br); got != "async-alive" {
+		t.Fatalf("echo = %q (async hijacked connection killed)", got)
+	}
+}
+
+// UpgradeConn runs Authorize (building a net/http request lazily from the raw
+// head): a valid token upgrades, a missing one is rejected with 403.
+func TestWebSocketUpgradeAuthorize(t *testing.T) {
+	ws := uws.NewServer(uws.Options{Handler: wsEchoHandler{}})
+	ws.Authorize = func(r *http.Request) (any, error) {
+		if r.Header.Get("X-Token") != "secret" {
+			return nil, &uws.RejectError{Status: 403, Reason: "bad token"}
+		}
+		return "user-data", nil
+	}
+	t.Cleanup(func() { _ = ws.Close(nil) })
+	addr := startServer(t, wsHandoffHandler(ws), Options{})
+
+	const key = "dGhlIHNhbXBsZSBub25jZQ=="
+	// Rejected: no token.
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", key)
+	resp := readResp(t, br, "GET")
+	io.ReadAll(resp.Body)
+	if resp.StatusCode != 403 {
+		t.Fatalf("reject status = %d, want 403", resp.StatusCode)
+	}
+	// Accepted: valid token.
+	c2, br2 := dial(t, addr)
+	fmt.Fprintf(c2, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nX-Token: secret\r\n\r\n", key)
+	resp2 := readResp(t, br2, "GET")
+	if resp2.StatusCode != 101 {
+		t.Fatalf("accept status = %d, want 101", resp2.StatusCode)
+	}
+	wsWriteText(t, c2, "authorized")
+	if got := wsReadText(t, br2); got != "authorized" {
+		t.Fatalf("echo = %q", got)
+	}
+}
