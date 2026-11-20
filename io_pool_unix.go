@@ -81,8 +81,13 @@ func newIOTaskPool(executor Executor) *ioTaskPool {
 		// same CPUs without the keyed queue's scan between turns. The pool
 		// adds a worker for a backlog and splits its shards as connections
 		// grow; see its package comment.
+		// The turn mark is the caller's policy, not the scheduler's: the pools
+		// mark their workers on-turn via the generic worker hook, once per
+		// worker (amortized over its tasks), so the pool stays blockio-free.
 		pool.turns = shardpool.New(procs, turnShardCapacity, turnKey, (*fdConn).runIOTask)
+		pool.turns.SetWorkerHooks(blockio.EnterTurn, blockio.LeaveTurn)
 		pool.writes = shardpool.New(procs, writeShardCapacity, turnKey, (*fdConn).runWriteTurn)
+		pool.writes.SetWorkerHooks(blockio.EnterTurn, blockio.LeaveTurn)
 	}
 	return pool
 }
