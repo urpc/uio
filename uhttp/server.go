@@ -190,4 +190,21 @@ func (s *Server) onBytesWritten(c uio.Conn, n int) {
 	if o, ok := c.Userdata().(uio.TrafficObserver); ok {
 		o.OnBytesWritten(c, n)
 	}
+	// The write deadline bounds a response's flush, and a flush that leaves
+	// bytes behind is the only state it can save: arm it here — after the
+	// flush, when the stall is visible — and clear it on the flush that drains
+	// the last byte, so a pooled idle connection carries no deadline and the
+	// request path never touches the timer at all.
+	if hc, ok := c.Userdata().(*httpConn); ok {
+		if c.OutboundBuffered() > 0 {
+			if !hc.wdArmed.Load() {
+				if d := hc.srv.opts.writeTimeout(); d > 0 {
+					_ = c.SetWriteDeadline(time.Now().Add(d))
+					hc.wdArmed.Store(true)
+				}
+			}
+		} else if hc.wdArmed.Swap(false) {
+			_ = c.SetWriteDeadline(time.Time{})
+		}
+	}
 }

@@ -37,7 +37,7 @@ type handlerTask struct {
 	key uint32
 }
 
-func (t *handlerTask) RunTask()        { t.run() }
+func (t *handlerTask) RunTask()         { t.run() }
 func (t *handlerTask) ShardKey() uint32 { return t.key }
 
 // streamBody bridges the connection turn (producer) and an async handler
@@ -125,7 +125,7 @@ type asyncBody struct {
 	src       *streamBody
 	remaining int64
 	done      bool
-	send100   func()      // lazy 100-continue, fired on the first read
+	send100   func() // lazy 100-continue, fired on the first read
 	once      sync.Once
 	consumed  *atomic.Bool // set when the whole body is read (keep-alive safe)
 }

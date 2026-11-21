@@ -42,6 +42,10 @@ type ResponseWriter interface {
 	SendFile(file *os.File, offset, count int64) (int64, error)
 	// WriteShared writes a shared read-only buffer zero-copy.
 	WriteShared(sb *uio.SharedBuffer) (int, error)
+	// Defer parks this request's response and returns the resume func; see
+	// the responseWriter implementation. nil when the request cannot be
+	// parked.
+	Defer() func()
 	// Hijack takes over the raw connection (Upgrade / CONNECT handoff); the
 	// server stops driving it afterwards.
 	Hijack() (uio.Conn, error)
@@ -52,21 +56,24 @@ type ResponseWriter interface {
 }
 
 type responseWriter struct {
-	conn        uio.Conn
-	req         *Request
-	header      Header
-	status      int
-	wroteHeader bool
-	chunked     bool
-	hasCL       bool
-	contentLen  int64
-	wrote       int64
-	noBody      bool
-	hijacked    bool
-	interimSent bool      // a 1xx interim response was sent; final still pending
-	headPending bool      // head serialized but not yet sent (coalesce with body)
-	buf         []byte    // pooled head serialization buffer
-	vec         [4][]byte // chunk write vector (header, body, CRLF), reused
+	conn          uio.Conn
+	req           *Request
+	hc            *httpConn // owning connection; Defer parks through it
+	asyncDispatch bool      // true on the Executor path, where Defer is refused
+	deferred      bool      // Defer was called; dispatch parks instead of finishing
+	header        Header
+	status        int
+	wroteHeader   bool
+	chunked       bool
+	hasCL         bool
+	contentLen    int64
+	wrote         int64
+	noBody        bool
+	hijacked      bool
+	interimSent   bool      // a 1xx interim response was sent; final still pending
+	headPending   bool      // head serialized but not yet sent (coalesce with body)
+	buf           []byte    // pooled head serialization buffer
+	vec           [4][]byte // chunk write vector (header, body, CRLF), reused
 }
 
 // flushHead sends the serialized head if it is still pending.
@@ -84,6 +91,7 @@ func (w *responseWriter) reset(conn uio.Conn, req *Request, buf []byte) {
 	w.req = req
 	w.header.reset()
 	w.status = 0
+	w.deferred = false
 	w.wroteHeader = false
 	w.chunked = false
 	w.hasCL = false
@@ -453,4 +461,26 @@ func cachedDate() string {
 	text := now.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
 	dateCache.Store(&cachedDateValue{sec: sec, text: text})
 	return text
+}
+
+// Defer parks this request's response: the handler returns at once, the
+// connection's turn ends, and no execution context is held for the pending
+// request — the state to finish it later is all that remains. The handler (or
+// whatever completes on its behalf — a timer, a database callback) later
+// writes the response through w from any goroutine — the writes queue on the
+// connection, they do not need the turn — and then calls the returned resume
+// func exactly once; keep-alive continues after the response flushes, and the
+// write deadline bounds the flush as for any response.
+//
+// Defer returns nil when the request cannot be parked: after the first write,
+// on a hijacked connection, on a chunked request, or on an async-dispatched
+// handler (Options.Executor); a handler must check and fall back to writing
+// inline. Only one Defer per request.
+func (w *responseWriter) Defer() func() {
+	if w.wroteHeader || w.hijacked || w.deferred || w.asyncDispatch || w.hc == nil ||
+		w.req == nil || w.req.Chunked {
+		return nil
+	}
+	w.deferred = true
+	return w.hc.deferResume
 }
