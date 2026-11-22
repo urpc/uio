@@ -69,9 +69,10 @@ type unixUDPState struct {
 
 	// Datagrams are sent on whichever goroutine writes them, and the bytes
 	// they report wait in outboundPending for whoever holds outboundClaim; see
-	// reportOutbound.
+	// reportOutbound. outboundRetired ends the reports before OnClose.
 	outboundPending atomic.Int64
 	outboundClaim   atomic.Bool
+	outboundRetired atomic.Bool
 
 	// A server's socket closes on whichever goroutine gets there first —
 	// Listener.Close's caller, so the address is free when it returns, or the

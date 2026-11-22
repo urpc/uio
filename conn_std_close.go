@@ -336,6 +336,12 @@ func (fc *fdConn) deliverCloseCallback(err error) {
 		fc.lifecycle = false
 		defer fc.events().callbackWG.Done()
 	}
+	if fc.udp != nil {
+		// A datagram's sender reports on its own goroutine; no report may
+		// follow OnClose. A stream's writer reports under writeMu, which the
+		// close took before it got here.
+		fc.retireOutboundReports()
+	}
 	if callback := fc.callbacks().onClose; callback != nil && !fc.internal {
 		fc.inbound.Reset()
 		fc.inboundTail = nil

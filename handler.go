@@ -47,6 +47,9 @@ type Handler interface {
 
 	// OnClose is the final callback for a connection and never overlaps its
 	// OnOpen or OnRead callback; only a connection that got OnOpen gets it.
+	// Nothing of the connection runs once it has started, the
+	// TrafficObserver's callbacks included, so state they share may be
+	// released or reused from here.
 	// Close only requests the close: the connection is released, and OnClose
 	// runs, once the callback that closed it has returned.
 	//
@@ -75,14 +78,16 @@ type TrafficObserver interface {
 
 	// OnBytesWritten reports bytes successfully written to the socket. It may
 	// run on a backend writer goroutine or a native write turn, concurrently
-	// with the connection's other callbacks, and does not grant inbound-buffer
-	// access. The final flush of a closing native connection reports from the
-	// goroutine that releases it, which during shutdown is the one returning
-	// from Serve. Calls for one connection never overlap each other: on the
-	// native backend a Write made inside OnBytesWritten is queued and sent
-	// after it returns. A UDP connection's datagrams leave on the goroutines
-	// that write them, and OnBytesWritten may report several of them, on any
-	// one of those goroutines, after its send. With layers installed it may run
+	// with the connection's other callbacks — but never with or after
+	// OnClose — and does not grant inbound-buffer access. The final flush of
+	// a closing native connection reports from the goroutine that releases it,
+	// which during shutdown is the one returning from Serve. Calls for one
+	// connection never overlap each other: on the native backend a Write made
+	// inside OnBytesWritten is queued and sent after it returns. A UDP
+	// connection's datagrams leave on the goroutines that write them, and
+	// OnBytesWritten may report several of them, on any one of those
+	// goroutines, after its send; a datagram sent concurrently with the
+	// connection's close may go unreported. With layers installed it may run
 	// inside a layer's write below, so it must not write to or close the
 	// connection.
 	OnBytesWritten(c Conn, n int)

@@ -21,7 +21,9 @@ package uio
 import (
 	"io"
 	"net"
+	"runtime"
 	"syscall"
+	"time"
 
 	"github.com/urpc/uio/internal/socket"
 )
@@ -152,13 +154,15 @@ func (conn *fdConn) finishDatagram(data []byte, written int, err error) (int, er
 // reports until nothing is pending, so the calls never overlap and a send made
 // inside OnBytesWritten is reported once that call returns. Nobody waits for the
 // claim, so OnBytesWritten callbacks that write to each other cannot deadlock.
+// Reports end before OnClose (see retireOutboundReports): a datagram sent
+// concurrently with the close may go unreported.
 func (conn *fdConn) reportOutbound(n int) {
 	if n <= 0 || (conn.callbacks().onBytesWritten == nil && !conn.hasWriteControl()) {
 		return
 	}
 	udp := conn.udp
 	udp.outboundPending.Add(int64(n))
-	for udp.outboundClaim.CompareAndSwap(false, true) {
+	for !udp.outboundRetired.Load() && udp.outboundClaim.CompareAndSwap(false, true) {
 		conn.drainOutbound()
 		// Bytes added between the last drain and the release found the
 		// claim taken; look again.
@@ -173,12 +177,27 @@ func (conn *fdConn) reportOutbound(n int) {
 func (conn *fdConn) drainOutbound() {
 	udp := conn.udp
 	defer udp.outboundClaim.Store(false)
-	for {
+	for !udp.outboundRetired.Load() {
 		pending := udp.outboundPending.Swap(0)
 		if pending == 0 {
 			return
 		}
 		conn.events().reportBytesWritten(conn, int(pending))
+	}
+}
+
+// retireOutboundReports ends a datagram connection's reports before its
+// OnClose: once it returns no report is running, and none starts. A sender
+// that took the claim before the retirement finishes its report first.
+func (conn *fdConn) retireOutboundReports() {
+	udp := conn.udp
+	udp.outboundRetired.Store(true)
+	for spins := 0; udp.outboundClaim.Load(); spins++ {
+		if spins < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(50 * time.Microsecond)
+		}
 	}
 }
 

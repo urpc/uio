@@ -643,10 +643,7 @@ func (fc *fdConn) flushOnLoop() (int, error) { return 0, nil }
 func (fc *fdConn) writeLoop() {
 	defer fc.events().callbackWG.Done()
 	for range fc.writeSig {
-		written, err := fc.drainOutbound()
-		if written > 0 {
-			fc.events().onSocketBytesWrite(fc, written)
-		}
+		err := fc.drainOutbound()
 		if err == nil {
 			err = fc.shutWriteIfDrained()
 		}

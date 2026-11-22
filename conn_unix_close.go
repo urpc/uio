@@ -625,6 +625,12 @@ func (conn *fdConn) fireCloseCallback() {
 		conn.statOpened = false
 		conn.loop.stats.noteConnClosed()
 	}
+	if conn.udp != nil {
+		// A datagram's sender reports on its own goroutine; no report may
+		// follow OnClose. A stream's reports all ran under the write claim,
+		// which its teardown holds for good.
+		conn.retireOutboundReports()
+	}
 	if callback := conn.callbacks().onClose; callback != nil && !conn.internal {
 		started := conn.beginInboundCallback()
 		callback(conn, err)

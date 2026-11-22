@@ -25,6 +25,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
+	"time"
 	"unsafe"
 
 	"github.com/urpc/uio/internal/bytebuf"
@@ -116,14 +118,16 @@ func (fc *fdConn) writeNonBlocking(p []byte) (n int, err error) {
 // claim, and otherwise leaves them to the holder, which reports until nothing
 // is pending, so the calls never overlap and a send made inside OnBytesWritten is
 // reported once that call returns. Nobody waits for the claim, so OnBytesWritten
-// callbacks that write to each other cannot deadlock.
+// callbacks that write to each other cannot deadlock. Reports end before
+// OnClose (see retireOutboundReports): a datagram sent concurrently with the
+// close may go unreported.
 func (fc *fdConn) reportOutbound(n int) {
 	if fc.callbacks().onBytesWritten == nil && !fc.hasWriteControl() {
 		return
 	}
 	udp := fc.udp
 	udp.outboundPending.Add(int64(n))
-	for udp.outboundClaim.CompareAndSwap(false, true) {
+	for !udp.outboundRetired.Load() && udp.outboundClaim.CompareAndSwap(false, true) {
 		fc.drainOutboundReports()
 		// Bytes added between the last drain and the release found the
 		// claim taken; look again.
@@ -138,12 +142,27 @@ func (fc *fdConn) reportOutbound(n int) {
 func (fc *fdConn) drainOutboundReports() {
 	udp := fc.udp
 	defer udp.outboundClaim.Store(false)
-	for {
+	for !udp.outboundRetired.Load() {
 		pending := udp.outboundPending.Swap(0)
 		if pending == 0 {
 			return
 		}
 		fc.events().reportBytesWritten(fc, int(pending))
+	}
+}
+
+// retireOutboundReports ends a datagram connection's reports before its
+// OnClose: once it returns no report is running, and none starts. A sender
+// that took the claim before the retirement finishes its report first.
+func (fc *fdConn) retireOutboundReports() {
+	udp := fc.udp
+	udp.outboundRetired.Store(true)
+	for spins := 0; udp.outboundClaim.Load(); spins++ {
+		if spins < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(50 * time.Microsecond)
+		}
 	}
 }
 
@@ -317,7 +336,10 @@ type stdWriteScratch struct {
 // drainOutbound swaps the producer buffer into writeBatch before blocking on
 // the network. Producers immediately continue on a fresh CompositeBuffer;
 // writeMu prevents close cleanup from returning in-flight blocks to the pool.
-func (fc *fdConn) drainOutbound() (int, error) {
+// What it sent is reported before writeMu is released: the close takes
+// writeMu before it releases the connection, so no OnBytesWritten can follow
+// OnClose.
+func (fc *fdConn) drainOutbound() error {
 	scratch := stdWriteScratchPool.Get().(*stdWriteScratch)
 	defer func() {
 		clear(scratch.vec[:])
@@ -330,7 +352,7 @@ func (fc *fdConn) drainOutbound() (int, error) {
 	fc.mux.Lock()
 	if fc.isClosing() {
 		fc.mux.Unlock()
-		return 0, net.ErrClosed
+		return net.ErrClosed
 	}
 	fc.writeBytes = fc.outbound.Len()
 	if fc.writeBytes == 0 {
@@ -340,7 +362,7 @@ func (fc *fdConn) drainOutbound() (int, error) {
 			// found one, or drained the last of it elsewhere.
 			fc.finishDrain()
 		}
-		return 0, nil
+		return nil
 	}
 	// The detached batch is immutable while producers append to a fresh buffer.
 	fc.outbound, fc.writeBatch = fc.writeBatch, fc.outbound
@@ -380,10 +402,13 @@ func (fc *fdConn) drainOutbound() (int, error) {
 	fc.writeBytes = 0
 	empty := fc.draining.Load() && fc.outbound.Len() == 0
 	fc.mux.Unlock()
+	if totalWritten > 0 {
+		fc.events().onSocketBytesWrite(fc, totalWritten)
+	}
 	if empty {
 		// The writer drained everything queued: a graceful close's wait is
 		// over. Producers are refused while draining, so nothing follows.
 		fc.finishDrain()
 	}
-	return totalWritten, writeErr
+	return writeErr
 }

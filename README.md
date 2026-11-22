@@ -610,7 +610,9 @@ space; elsewhere it copies through pooled buffers.
   queue is empty or `LingerTimeout` passes without progress, reporting
   leftover output as `UnflushedError`. `Abort(cause)` cuts the wait short at
   once and reports `cause` to `OnClose`.
-- `OnBytesWritten` can run concurrently with the connection's other callbacks.
+- `OnBytesWritten` can run concurrently with the connection's other callbacks,
+  but never with or after `OnClose`: nothing of a connection runs once its
+  `OnClose` has started.
 - `OnClose` means the connection is released, not that its socket is closed.
   With `GOMAXPROCS` of 33 or more, or `Pollers` above 8, an accepted
   connection's socket is closed on a goroutine of its event loop, so the peer

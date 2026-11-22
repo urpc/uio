@@ -37,7 +37,7 @@ func TestStdDrainOutboundAllocatesNothing(t *testing.T) {
 		if _, err := conn.Write(payload); err != nil {
 			panic(err)
 		}
-		if _, err := conn.drainOutbound(); err != nil {
+		if err := conn.drainOutbound(); err != nil {
 			panic(err)
 		}
 		select {

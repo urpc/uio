@@ -390,6 +390,9 @@ func (ev *Events) onSocketBytesWrite(fdc *fdConn, writeBytes int) {
 }
 
 func (ev *Events) reportBytesWritten(fdc *fdConn, writeBytes int) {
+	if hook := testHookReportBytesWritten.Load(); hook != nil {
+		(*hook)(fdc)
+	}
 	if out := fdc.currentWriteControl(); out != nil {
 		out.Notify(writeBytes)
 	}
@@ -397,6 +400,11 @@ func (ev *Events) reportBytesWritten(fdc *fdConn, writeBytes int) {
 		onBytesWritten(fdc, writeBytes)
 	}
 }
+
+// testHookReportBytesWritten runs on the goroutine about to report bytes
+// written, before it does. Tests use it to hold a report against a close;
+// it is nil outside tests.
+var testHookReportBytesWritten atomic.Pointer[func(Conn)]
 
 // closeCounter counts closes Serve waits for. Unlike a sync.WaitGroup, a close
 // may begin while Serve is already waiting — a Listener.Close beside
