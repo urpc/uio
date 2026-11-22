@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -54,7 +55,9 @@ type asyncState struct {
 }
 
 // httpConn is one connection's HTTP state machine, reused across keep-alive
-// requests. It runs entirely on the connection's turns (no goroutine).
+// requests. It runs entirely on the connection's turns (no goroutine). Once
+// the connection closes it goes back to connPool, buffers and header arrays
+// included, unless it is retained.
 type httpConn struct {
 	srv  *Server
 	conn uio.Conn
@@ -94,18 +97,37 @@ type httpConn struct {
 	// Atomic: an async handler's writes flush off-turn and report through
 	// onBytesWritten there, beside the turn's own bookkeeping.
 	wdArmed atomic.Bool
+
+	// retained marks state that code outliving the connection may still
+	// reach — a Defer resume func, an async handler, the driver of a hijacked
+	// or tunneled connection — so its close leaves it to the garbage
+	// collector rather than to connPool.
+	retained bool
+
+	// prev, next and registered place the connection in its shard of the
+	// server's registry while it serves HTTP; see connRegistry.
+	prev, next *httpConn
+	registered bool
 }
 
+// connPool recycles connection state between connections. OnClose is a
+// connection's final callback — uio runs nothing of it afterwards, its
+// observer's reports included — so the state its close releases is free.
+var connPool = sync.Pool{New: func() any {
+	return &httpConn{head: make([]byte, 0, 1024), respBuf: make([]byte, 0, 512)}
+}}
+
+// maxPooledBuffer bounds the head and response buffers a recycled connection
+// keeps: one that grew past it for a large head goes, so the pool does not
+// hold onto its peak.
+const maxPooledBuffer = 64 << 10
+
 func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
-	hc := &httpConn{
-		srv:     srv,
-		conn:    c,
-		lim:     srv.opts.limits(),
-		maxBody: srv.opts.maxBodyBytes(),
-		key:     srv.nextKey.Add(1),
-		head:    make([]byte, 0, 1024),
-		respBuf: make([]byte, 0, 512),
-	}
+	hc := connPool.Get().(*httpConn)
+	hc.srv, hc.conn = srv, c
+	hc.lim = srv.opts.limits()
+	hc.maxBody = srv.opts.maxBodyBytes()
+	hc.key = srv.nextKey.Add(1)
 	if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
 		hc.remote = ta.AddrPort()
 	}
@@ -468,10 +490,9 @@ func (hc *httpConn) dispatch() error {
 	closeConn := hc.req.Close || hc.rw.req.Close || finishErr != nil || drainErr != nil || hijacked || hc.srv.shuttingDown.Load()
 
 	if hijacked {
-		hc.closed = true
-		hc.releaseDeadlines() // the handoff driver owns the connection's timers
-		_ = hc.conn.Wake()    // drain bytes buffered after the handoff
-		return nil            // handoff owns the connection now
+		hc.handOver()      // the handoff driver owns the connection and its timers
+		_ = hc.conn.Wake() // drain bytes buffered after the handoff
+		return nil
 	}
 	if closeConn {
 		hc.closed = true
@@ -609,6 +630,40 @@ func (hc *httpConn) onTimer() error {
 
 func (hc *httpConn) lenHead() int { return len(hc.head) }
 
+// recycle returns a closed connection's state to connPool. It keeps what a
+// connection otherwise allocates to open — the head and response buffers and
+// the header arrays — and drops every reference to the connection itself.
+func (hc *httpConn) recycle() {
+	head, resp := hc.head[:0], hc.respBuf[:0]
+	if cap(head) > maxPooledBuffer {
+		head = make([]byte, 0, 1024)
+	}
+	if cap(resp) > maxPooledBuffer {
+		resp = make([]byte, 0, 512)
+	}
+	header, trailer, respHeader := hc.req.Header, hc.req.Trailer, hc.rw.header
+	header.release()
+	trailer.release()
+	respHeader.release()
+	*hc = httpConn{
+		head:    head,
+		respBuf: resp,
+		req:     Request{Header: header, Trailer: trailer},
+		rw:      responseWriter{header: respHeader},
+	}
+	connPool.Put(hc)
+}
+
+// handOver ends HTTP on a connection a handler hijacked or a CONNECT tunnels:
+// the new driver ends the connection from now on, not Shutdown, and may still
+// hold the request when it closes, so the state is retained.
+func (hc *httpConn) handOver() {
+	hc.closed = true
+	hc.retained = true
+	hc.srv.registry.remove(hc)
+	hc.releaseDeadlines()
+}
+
 func (hc *httpConn) onClose() {
 	hc.closed = true
 	hc.srv.stats.activeConns.Add(-1)
@@ -624,6 +679,9 @@ func (hc *httpConn) onClose() {
 // streams the request body to it via a bounded window (backpressure) and
 // finalizes on done.
 func (hc *httpConn) dispatchAsync() error {
+	// The handler's task, its body window and its 100-continue reach hc from
+	// the Executor, possibly after the connection closed.
+	hc.retained = true
 	a := &asyncState{
 		body:      newStreamBody(func() { _ = hc.conn.Wake() }),
 		remaining: hc.req.ContentLength,
@@ -724,8 +782,7 @@ func (hc *httpConn) finalizeAsync() error {
 	a := hc.async
 	hc.async = nil
 	if a.rw.hijacked {
-		hc.closed = true
-		hc.releaseDeadlines()
+		hc.handOver()
 		_ = hc.conn.Wake() // drain bytes buffered after the handoff
 		return nil
 	}
@@ -768,8 +825,7 @@ func (hc *httpConn) finalizeDeferred() error {
 	hc.srv.stats.totalResponses.Add(1)
 	drainErr := hc.drainBody()
 	if hc.rw.hijacked {
-		hc.closed = true
-		hc.releaseDeadlines()
+		hc.handOver()
 		_ = hc.conn.Wake()
 		return nil
 	}
@@ -829,8 +885,7 @@ func (hc *httpConn) handleConnect() error {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	hc.closed = true // hijacked: the tunnel goroutines own the connection
-	hc.releaseDeadlines()
+	hc.handOver() // the tunnel goroutines own the connection
 	hc.srv.stats.totalResponses.Add(1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)

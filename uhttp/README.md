@@ -92,6 +92,7 @@ finished. The zero `Options` is a usable server with safe defaults; with no
 5. **Keep-alive or close.** Any unread body is drained, the buffers are reused,
    and the connection waits for the next request under the idle timeout — or
    closes. An error reply half-closes and lingers so the peer reads it whole.
+   A closed connection's state, buffers included, serves the next connection.
 
 ## Configuration
 
@@ -120,6 +121,11 @@ The request-target is limited to 8 KiB (longer is answered 414). Timeouts accept
 a negative value to disable them. The underlying transport is reached through
 `Server.Events()` for advanced tuning (`Pollers`, `Executor`, layers); ordinary
 serving needs only `Serve` / `Listen`.
+
+Under connection churn on a multi-core host, set `srv.Events().ReusePort = true`
+before `Serve`. Each event loop then accepts on a listening socket of its own;
+one shared listener accepts every connection on a single goroutine, which caps
+the rate new connections are taken at however many cores serve them.
 
 ## Behind `net/http`
 
@@ -189,7 +195,13 @@ _, _ = w.SendFile(f, 0, fi.Size()) // sendfile(2) on a plain socket
 
 `SendFile` sends a file region, `WriteShared` writes a shared read-only
 `uio.SharedBuffer`, and small writes coalesce into the connection's outbound
-batch. These zero-copy paths need `Content-Length` or close-delimited framing:
+batch. A short body formatted per request — a number, a small message — goes
+into `AvailableBuffer`, which allocates nothing:
+
+```go
+_, _ = w.Write(strconv.AppendInt(w.AvailableBuffer(), sum, 10))
+```
+ These zero-copy paths need `Content-Length` or close-delimited framing:
 they refuse a chunked response with `ErrUnsupported`, because a zero-copy send
 cannot be chunk-framed — set `Content-Length` for a file. A write past the
 declared `Content-Length` is refused, so excess bytes never desync an
@@ -279,6 +291,9 @@ inject a field.
   `Request.RawHead` and the body alias the head buffer and inbound; they are
   valid for the handler call. Copy anything you retain beyond it or hand to
   another goroutine.
+- **The Request and ResponseWriter are reused.** They serve the connection's
+  next request and, once it closes, another connection. Keep neither past the
+  handler call except through `Defer`, a hijack or the `Executor` path.
 - **A sync handler must return promptly.** It runs on the connection's turn; a
   blocking one holds up that connection. Set an `Executor` for slow I/O.
 - **Accepted is not delivered.** A nil error from `Write` / `WriteString` means

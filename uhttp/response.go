@@ -36,6 +36,11 @@ type ResponseWriter interface {
 	WriteHeader(status int)
 	Write([]byte) (int, error)
 	WriteString(string) (int, error)
+	// AvailableBuffer returns an empty buffer with room for a short body — a
+	// number, a small message — to append to and pass to Write without
+	// allocating, as bufio.Writer's does. It is valid until the next call on
+	// the ResponseWriter.
+	AvailableBuffer() []byte
 	Flush() error
 	Status() int
 	// SendFile writes a file region zero-copy (sendfile on a plain socket).
@@ -74,7 +79,13 @@ type responseWriter struct {
 	headPending   bool      // head serialized but not yet sent (coalesce with body)
 	buf           []byte    // pooled head serialization buffer
 	vec           [4][]byte // chunk write vector (header, body, CRLF), reused
+	avail         [64]byte  // AvailableBuffer's room
 }
+
+// AvailableBuffer hands out room inside the writer: a stack array formatted
+// into instead would escape through the interface call that passes it to
+// Write, an allocation per response.
+func (w *responseWriter) AvailableBuffer() []byte { return w.avail[:0] }
 
 // flushHead sends the serialized head if it is still pending.
 func (w *responseWriter) flushHead() error {
@@ -482,5 +493,7 @@ func (w *responseWriter) Defer() func() {
 		return nil
 	}
 	w.deferred = true
+	// The resume func may run after the connection closed.
+	w.hc.retained = true
 	return w.hc.deferResume
 }

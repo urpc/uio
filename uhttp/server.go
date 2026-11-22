@@ -29,11 +29,11 @@ import (
 // sockets; each runs an httpConn state machine on its own turns with no
 // goroutine per request. The zero Options is usable (no Handler answers 501).
 type Server struct {
-	opts  Options
-	h     Handler // resolved once: native handler, net/http adapter, or nil
-	ev    *uio.Events
-	stats counters
-	conns sync.Map // uio.Conn -> *httpConn
+	opts     Options
+	h        Handler // resolved once: native handler, net/http adapter, or nil
+	ev       *uio.Events
+	stats    counters
+	registry connRegistry // the connections serving HTTP, for Shutdown
 
 	nextKey atomic.Uint32 // assigns each connection a stable executor shard key
 
@@ -97,12 +97,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for _, ln := range lns {
 		_ = ln.Close()
 	}
-	s.conns.Range(func(k, v any) bool {
-		if hc := v.(*httpConn); hc.idle.Load() {
-			_ = hc.conn.Close()
-		}
-		return true
-	})
+	for _, c := range s.registry.idle() {
+		_ = c.Close()
+	}
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for s.stats.activeConns.Load() > 0 {
@@ -131,8 +128,7 @@ func resolveHandler(opts Options) Handler { return opts.Handler }
 func (s *Server) onOpen(c uio.Conn) {
 	// A connection adopted already handed to a driver (a CONNECT tunnel leg):
 	// its userdata is the driver, not an HTTP conn. Count it; onClose releases it.
-	if h, ok := c.Userdata().(uio.Handler); ok {
-		s.conns.Store(c, h)
+	if _, ok := c.Userdata().(uio.Handler); ok {
 		s.stats.activeConns.Add(1)
 		return
 	}
@@ -143,7 +139,7 @@ func (s *Server) onOpen(c uio.Conn) {
 	}
 	hc := newHTTPConn(s, c)
 	c.SetUserdata(hc)
-	s.conns.Store(c, hc)
+	s.registry.add(hc)
 	s.stats.activeConns.Add(1)
 }
 
@@ -173,11 +169,16 @@ func (s *Server) onClose(c uio.Conn, err error) {
 	switch v := c.Userdata().(type) {
 	case *httpConn:
 		v.onClose()
-		s.conns.Delete(c)
+		s.registry.remove(v)
+		if !v.retained {
+			// OnClose is the connection's final callback: nothing of it
+			// reaches v again, so v serves the next connection.
+			c.SetUserdata(nil)
+			v.recycle()
+		}
 	case uio.Handler:
-		// Hijacked to a driver: counted at open, so release the tracking here,
+		// Hijacked to a driver: counted at open, so release the count here,
 		// then let the driver finish.
-		s.conns.Delete(c)
 		s.stats.activeConns.Add(-1)
 		v.OnClose(c, err)
 	}
@@ -214,4 +215,73 @@ func (s *Server) onBytesWritten(c uio.Conn, n int) {
 			_ = c.SetWriteDeadline(time.Time{})
 		}
 	}
+}
+
+// connRegistry holds the connections serving HTTP, for Shutdown to close the
+// idle ones. It is intrusive — a connection carries its own links — and
+// sharded by the connection's key, so registering allocates nothing and
+// connections opening on different CPUs rarely share a lock.
+type connRegistry struct {
+	shards [registryShards]registryShard
+}
+
+const registryShards = 64
+
+type registryShard struct {
+	mu   sync.Mutex
+	head *httpConn
+	_    [64 - 16]byte // a cache line of its own
+}
+
+func (r *connRegistry) shard(hc *httpConn) *registryShard {
+	return &r.shards[hc.key%registryShards]
+}
+
+func (r *connRegistry) add(hc *httpConn) {
+	sh := r.shard(hc)
+	sh.mu.Lock()
+	hc.prev, hc.next = nil, sh.head
+	if sh.head != nil {
+		sh.head.prev = hc
+	}
+	sh.head = hc
+	hc.registered = true
+	sh.mu.Unlock()
+}
+
+// remove takes hc out, if it is in: a hijacked connection leaves at the
+// handoff and closes later.
+func (r *connRegistry) remove(hc *httpConn) {
+	sh := r.shard(hc)
+	sh.mu.Lock()
+	if hc.registered {
+		if hc.prev != nil {
+			hc.prev.next = hc.next
+		} else {
+			sh.head = hc.next
+		}
+		if hc.next != nil {
+			hc.next.prev = hc.prev
+		}
+		hc.prev, hc.next, hc.registered = nil, nil, false
+	}
+	sh.mu.Unlock()
+}
+
+// idle lists the connections waiting between requests. The caller closes
+// them after the shard locks are released: a close whose turn cannot be
+// scheduled runs OnClose on the closing goroutine, which removes it here.
+func (r *connRegistry) idle() []uio.Conn {
+	var conns []uio.Conn
+	for i := range r.shards {
+		sh := &r.shards[i]
+		sh.mu.Lock()
+		for hc := sh.head; hc != nil; hc = hc.next {
+			if hc.idle.Load() {
+				conns = append(conns, hc.conn)
+			}
+		}
+		sh.mu.Unlock()
+	}
+	return conns
 }

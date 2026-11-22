@@ -39,6 +39,13 @@ type Header struct {
 
 func (h *Header) reset() { h.kv = h.kv[:0] }
 
+// release empties the header and drops every entry's strings, which may view
+// a closed connection's buffers, so a recycled array holds nothing of it.
+func (h *Header) release() {
+	clear(h.kv[:cap(h.kv)])
+	h.kv = h.kv[:0]
+}
+
 // Len reports the number of header fields.
 func (h *Header) Len() int { return len(h.kv) }
 
