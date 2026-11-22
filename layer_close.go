@@ -61,11 +61,6 @@ func (l *layerNode) endClose(cause error, graceful, fromAbove bool) error {
 			}
 			return nil
 		}
-		if fromAbove {
-			if st := c.block.Load(); st != nil {
-				st.OnClose(true, cause)
-			}
-		}
 		c.closePlan.Swap(nil)
 		err := c.endAtSocket(cause, false, false)
 		if !fromAbove && errors.Is(err, net.ErrClosed) && !c.closedStack() {
@@ -74,11 +69,6 @@ func (l *layerNode) endClose(cause error, graceful, fromAbove bool) error {
 		return err
 	}
 	c.recordCloseCause(cause)
-	if fromAbove {
-		if st := c.block.Load(); st != nil {
-			st.OnClose(true, cause)
-		}
-	}
 	l.closing.Store(true)
 	from := int32(l.index)
 	if fromAbove {

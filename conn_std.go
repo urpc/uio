@@ -27,7 +27,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/bytebuf"
 	"github.com/urpc/uio/internal/readcontrol"
 	"github.com/urpc/uio/internal/writecontrol"
@@ -41,11 +40,8 @@ const stdWriteVecLimit = 16
 type fdConn struct {
 	readControlAccess
 	writeControlAccess
-	blockControlAccess
 	readControl  atomic.Pointer[readcontrol.Control]  // optional read control, independent of readHeld
 	writeControl atomic.Pointer[writecontrol.Control] // optional write control
-	blockControl atomic.Pointer[blockio.State]        // optional blocking I/O state
-	pullRead     atomic.Bool
 	localClosed  atomic.Bool
 	driver       atomic.Pointer[any] // optional endpoint driver state
 	commonConn
@@ -86,6 +82,11 @@ type fdConn struct {
 	wakesAfterOpen int
 	wakesPending   atomic.Int32
 	cbOwner        atomic.Int64
+	// readLoopOwner is the goroutine running this connection's read loop (the
+	// UDP server's readUDPLoop for a packet listener), zero before it starts. A
+	// packet child's callbacks run on its server's read loop, so the server's
+	// dial refusal tests this identity, not cbOwner.
+	readLoopOwner atomic.Int64
 
 	// readHeld stops the read goroutine once callbacks leave
 	// MaxInboundBuffered bytes unconsumed; it waits on readResume until a Wake
@@ -158,8 +159,6 @@ func (fc *fdConn) OutboundBuffered() int {
 func (fc *fdConn) isClosing() bool { return fc.closing.Load() || fc.IsClosed() }
 
 func (fc *fdConn) isDatagram() bool { return fc.udp != nil }
-
-func (fc *fdConn) isClosedOnLoop() bool { return fc.IsClosed() }
 
 // afterRegister starts the connection's read goroutine, which runs OnOpen and
 // then starts the writer; see openOnReader. OnOpen stays off the event loop,
@@ -599,8 +598,6 @@ func (fc *fdConn) runWakeTask() error {
 }
 
 func (fc *fdConn) deliverWake() {
-	blockio.EnterTurn()
-	defer blockio.LeaveTurn()
 	defer fc.events().callbackWG.Done()
 	if fc.isClosing() {
 		fc.wakesPending.Add(-1)
@@ -644,8 +641,6 @@ func (fc *fdConn) flushOnLoop() (int, error) { return 0, nil }
 // connection closes: a close wakes it through the same notification channel,
 // and the drain then reports the closed transport.
 func (fc *fdConn) writeLoop() {
-	blockio.EnterTurn()
-	defer blockio.LeaveTurn()
 	defer fc.events().callbackWG.Done()
 	for range fc.writeSig {
 		written, err := fc.drainOutbound()
@@ -731,6 +726,7 @@ func (fc *fdConn) ReserveInbound(n int) error {
 // io.Reader. callbackMu protects both the borrowed slice and retained inbound
 // storage for the full callback lifetime.
 func (fc *fdConn) readLoop() {
+	fc.readLoopOwner.Store(currentGoroutineID())
 	defer fc.events().callbackWG.Done()
 
 	holder := fc.events().readPool.Get()
@@ -862,8 +858,6 @@ func (fc *fdConn) fireWriteEvent() error {
 func (fc *fdConn) fireReadEvent() error {
 	fc.events().callbackWG.Add(1)
 	go func() {
-		blockio.EnterTurn()
-		defer blockio.LeaveTurn()
 		if !fc.openOnReader() {
 			fc.events().callbackWG.Done()
 			return

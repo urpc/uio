@@ -80,7 +80,6 @@ const (
 type fdConn struct {
 	readControlAccess
 	writeControlAccess
-	blockControlAccess
 	relayAccess
 	fd int32
 	// taskState coalesces readiness and synthetic events in its low bits and

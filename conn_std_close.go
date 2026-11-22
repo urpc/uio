@@ -27,8 +27,6 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
-
-	"github.com/urpc/uio/internal/blockio"
 )
 
 func (fc *fdConn) closeUnregistered() {
@@ -91,7 +89,6 @@ func (fc *fdConn) closeGracefully(cause error) error {
 		fc.drainTimer = time.AfterFunc(fc.drainWait, fc.finishDrain)
 	}
 	fc.mux.Unlock()
-	fc.notifyBlockClose(cause)
 	if queued > 0 {
 		select {
 		case fc.writeSig <- struct{}{}:
@@ -136,7 +133,6 @@ func (fc *fdConn) Abort(cause error) error {
 		cause = net.ErrClosed
 	}
 	fc.localClosed.Store(true)
-	fc.notifyBlockClose(cause)
 	return fc.enqueueClose(cause)
 }
 
@@ -252,7 +248,6 @@ func (fc *fdConn) finishClose(err error) {
 	if hook := testHookStdCloseReleased.Load(); hook != nil {
 		(*hook)(fc)
 	}
-	fc.notifyBlockClose(err)
 	fc.scheduleCloseCallback(err)
 }
 
@@ -322,8 +317,6 @@ func (fc *fdConn) scheduleCloseCallback(err error) {
 // deliverCloseCallback runs one connection's OnClose under its callback
 // mutex, exactly once per connection.
 func (fc *fdConn) deliverCloseCallback(err error) {
-	blockio.EnterTurn()
-	defer blockio.LeaveTurn()
 	fc.callbackMu.Lock()
 	defer fc.callbackMu.Unlock()
 	if !fc.internal && !fc.opened {
@@ -376,7 +369,7 @@ func (fc *fdConn) CloseWrite() error {
 	}
 	fc.writeShut = true
 	fc.mux.Unlock()
-	fc.notifyBlockWriteSpace()
+	fc.notifyWriteSpace()
 	select {
 	case fc.writeSig <- struct{}{}:
 	default:

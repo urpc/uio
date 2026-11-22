@@ -21,8 +21,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/urpc/uio/internal/blockio"
 )
 
 type funcTask struct {
@@ -30,21 +28,57 @@ type funcTask struct {
 	key uint32
 }
 
-func (t *funcTask) RunTask()        { t.run() }
+func (t *funcTask) RunTask()         { t.run() }
 func (t *funcTask) ShardKey() uint32 { return t.key }
 
-// NewExecutor runs application tasks off-turn, so they may use the blocking
-// endpoints (the turn mark is a connection turn's concern, not the scheduler's).
+// serveOneConn starts a server and returns one accepted connection's Conn.
+func serveOneConn(t *testing.T) (Conn, func()) {
+	t.Helper()
+	connCh := make(chan Conn, 1)
+	ev := &Events{Handler: FuncHandler{
+		Open: func(c Conn) { connCh <- c },
+		Read: func(c Conn) error { _, _ = c.Discard(-1); return nil },
+	}}
+	go func() { _ = ev.Serve() }()
+	var addr string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ln, err := ev.Listen("tcp://127.0.0.1:0")
+		if err == nil {
+			addr = ln.Addr().String()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sc := <-connCh:
+		return sc, func() { _ = c.Close(); _ = ev.Close(nil); _ = ev.Wait() }
+	case <-time.After(5 * time.Second):
+		t.Fatal("no connection")
+		return nil, nil
+	}
+}
+
+// NewExecutor runs application tasks off the connection's turn.
 func TestNewExecutorRunsOffTurn(t *testing.T) {
+	conn, cleanup := serveOneConn(t)
+	defer cleanup()
 	exec := NewExecutor(2)
 	onTurn := make(chan bool, 1)
-	if !exec.Submit(&funcTask{run: func() { onTurn <- blockio.OnTurn() }}) {
+	if !exec.Submit(&funcTask{run: func() { onTurn <- connInOwnTurn(conn) }}) {
 		t.Fatal("Submit refused")
 	}
 	select {
 	case got := <-onTurn:
 		if got {
-			t.Fatal("NewExecutor task ran on-turn; blocking I/O would be refused")
+			t.Fatal("NewExecutor task ran on the connection's turn")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("task did not run")
@@ -71,14 +105,13 @@ func TestNewExecutorSubmitBatch(t *testing.T) {
 	}
 }
 
-// A connection turn still runs on-turn: the default scheduler marks its workers
-// via the worker hooks (the pool itself no longer knows about the turn mark).
+// A connection's Read callback runs on its own turn.
 func TestConnectionTurnStaysOnTurn(t *testing.T) {
 	var checked atomic.Bool
 	ev := &Events{Handler: FuncHandler{
 		Read: func(c Conn) error {
-			if !blockio.OnTurn() {
-				t.Error("connection turn ran off-turn; the worker hook did not mark it")
+			if !connInOwnTurn(c) {
+				t.Error("connection turn ran off its own turn")
 			}
 			checked.Store(true)
 			_ = c.Close()
@@ -113,4 +146,8 @@ func TestConnectionTurnStaysOnTurn(t *testing.T) {
 	if !checked.Load() {
 		t.Fatal("connection turn did not run")
 	}
+}
+func connInOwnTurn(c Conn) bool {
+	ot, ok := c.(interface{ InOwnTurn() bool })
+	return ok && ot.InOwnTurn()
 }

@@ -29,7 +29,6 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/socket"
 )
 
@@ -299,9 +298,9 @@ func unlockUDPGroup(group []*fdConn) {
 // top opened, through the same probe a dial settles.
 func (server *fdConn) dialPeerContext(ctx context.Context, addr netip.AddrPort, userdata any) (Conn, error) {
 	layered := server.entry != nil && !server.entry.directConsumer
-	if layered && blockio.OnTurn() {
+	if layered && server.InOwnTurn() {
 		// Opening the stack waits for a turn of this server; running on one
-		// would wait for itself. The blocking write APIs refuse the same way.
+		// would wait for itself.
 		return nil, ErrDialOnEventLoop
 	}
 	udp := server.udp

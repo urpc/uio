@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/urpc/uio"
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/bytebuf"
 	"github.com/urpc/uio/internal/readcontrol"
 	"github.com/urpc/uio/internal/writecontrol"
@@ -158,13 +157,10 @@ func (b *inbound) drop() {
 type Stream struct {
 	streamReadAccess
 	streamWriteAccess
-	streamBlockAccess
 	sess         *Session
 	id           uint32
 	readControl  atomic.Pointer[readcontrol.Control]
 	writeControl atomic.Pointer[writecontrol.Control]
-	blockControl atomic.Pointer[blockio.State]
-	pullRead     atomic.Bool
 	localClosed  atomic.Bool
 
 	mu sync.Mutex
@@ -343,7 +339,6 @@ func (st *Stream) deliverClose(err error) {
 	}
 	st.closeDelivered = true
 	st.mu.Unlock()
-	st.notifyBlockClose(err)
 	if st.sess.cfg.Handler != nil {
 		st.sess.queueClose(st, err)
 	}
@@ -408,9 +403,8 @@ func (st *Stream) Peek(p []byte) []byte {
 
 // PeekChunk borrows the current unread chunk during this stream's Handler
 // callback. The slice expires when the callback returns or a Read, Discard or
-// WriteTo consumes data. Copy bytes that must survive either event. Pull-mode
-// readers use Read or WriteTo instead: arrivals can replace borrowed storage
-// between calls outside the transport's callback.
+// WriteTo consumes data. Copy bytes that must survive either event: arrivals
+// can replace borrowed storage between calls outside the transport's callback.
 func (st *Stream) PeekChunk() []byte {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -556,9 +550,6 @@ func (st *Stream) WriteTo(w io.Writer) (int64, error) {
 // window is exhausted it returns ErrOutboundOverflow; writers retry once the
 // peer's WindowUpdate wakes the stream.
 func (st *Stream) Write(p []byte) (int, error) {
-	if st.sess.cfg.BlockingWrite && !blockio.OnTurn() {
-		return st.ensureBlockWriter().Write(p)
-	}
 	return st.writeNonBlocking(p)
 }
 
@@ -648,9 +639,6 @@ func (st *Stream) WriteByte(c byte) error {
 
 // Writev writes the buffers as one stream segment.
 func (st *Stream) Writev(vec [][]byte) (int, error) {
-	if st.sess.cfg.BlockingWrite && !blockio.OnTurn() {
-		return st.ensureBlockWriter().Writev(vec)
-	}
 	return st.writevNonBlocking(vec)
 }
 
@@ -670,9 +658,6 @@ func (st *Stream) writevNonBlocking(vec [][]byte) (int, error) {
 }
 
 func (st *Stream) WriteOwned(buffer *uio.Buffer) (int, error) {
-	if buffer != nil && st.sess.cfg.BlockingWrite && !blockio.OnTurn() {
-		return st.ensureBlockWriter().WriteOwned(buffer)
-	}
 	return st.writeOwnedNonBlocking(buffer)
 }
 
@@ -787,7 +772,6 @@ func (st *Stream) Close() error {
 	}
 	st.closedErr = nil
 	st.mu.Unlock()
-	st.notifyBlockClose(net.ErrClosed)
 	return st.CloseWrite()
 }
 
@@ -848,11 +832,10 @@ func (st *Stream) SetWakeInterval(interval time.Duration) error {
 	return nil
 }
 
-// Wake schedules an empty read turn for the stream. A stream in pull mode
-// has no read callback to run.
+// Wake schedules an empty read turn for the stream.
 func (st *Stream) Wake() error {
 	s := st.sess
-	if s.cfg.Handler == nil && !st.pullRead.Load() {
+	if s.cfg.Handler == nil {
 		return nil
 	}
 	s.mu.Lock()

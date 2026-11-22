@@ -10,79 +10,9 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/urpc/uio/internal/socket"
 )
-
-func queuedSegment(owner uint64, remain, sending int64, trailing string) fileSegment {
-	seg := fileSegment{fd: -1, remain: remain, owner: owner, sending: sending}
-	_, _ = seg.trailing.Write([]byte(trailing))
-	return seg
-}
-
-func trailingOf(seg *fileSegment) string {
-	var b bytes.Buffer
-	vec, _ := seg.trailing.PeekVec(nil)
-	for _, chunk := range vec {
-		b.Write(chunk)
-	}
-	return b.String()
-}
-
-// Withdrawing one owner's ranges keeps everyone else's, and the bytes written
-// after a withdrawn range move to what precedes it, so the stream keeps its
-// order. Of the range a sendfile(2) is reading, the part the call reads stays:
-// it may be on the wire already.
-func TestWithdrawingRangesKeepsOtherOwnersInOrder(t *testing.T) {
-	var c fdConn
-	zc := c.zeroCopyState()
-	for _, seg := range []fileSegment{
-		queuedSegment(1, 100, 30, "a"),
-		queuedSegment(2, 100, 0, "b"),
-		queuedSegment(1, 100, 0, "c"),
-		queuedSegment(2, 100, 0, "d"),
-	} {
-		zc.files.pushBack(seg)
-	}
-	c.writeState.Or(writeFileTailFlag)
-	c.pending.Store(404)
-
-	if got := c.cancelQueuedFiles(1); got != 170 {
-		t.Fatalf("withdrew %d bytes of owner 1, want 170: the 70 past the part being sent and the 100 of its other range", got)
-	}
-	head := zc.files.front()
-	if zc.files.len() != 3 || head.remain != 30 || head.sending != 30 || head.owner != 0 {
-		t.Fatalf("after withdrawing owner 1: %d ranges, head remain %d sending %d owner %d",
-			zc.files.len(), head.remain, head.sending, head.owner)
-	}
-	if got := trailingOf(&zc.files.segs[zc.files.head+1]); got != "bc" {
-		t.Fatalf("bytes after the withdrawn range = %q, want them after the range before it: %q", got, "bc")
-	}
-	if c.pending.Load() != 234 {
-		t.Fatalf("pending = %d, want 234", c.pending.Load())
-	}
-	if got := c.cancelQueuedFiles(1); got != 0 {
-		t.Fatalf("a second withdrawal of owner 1 took %d bytes of the part being sent", got)
-	}
-
-	if got := c.cancelQueuedFiles(2); got != 200 {
-		t.Fatalf("withdrew %d bytes of owner 2, want 200", got)
-	}
-	if zc.files.len() != 1 || trailingOf(zc.files.front()) != "abcd" {
-		t.Fatalf("after withdrawing owner 2: %d ranges, head trailing %q", zc.files.len(), trailingOf(zc.files.front()))
-	}
-
-	// Once nothing reads it, a withdrawn head's bytes go to outbound.
-	zc.files.front().sending = 0
-	zc.files.front().owner = 3
-	if got := c.cancelQueuedFiles(3); got != 30 || zc.files.len() != 0 || c.out.bytes.Len() != 4 {
-		t.Fatalf("withdrawal of an idle head = %d, %d ranges, %d bytes in outbound", got, zc.files.len(), c.out.bytes.Len())
-	}
-	if c.writeState.Load()&writeFileTailFlag != 0 {
-		t.Fatal("writeFileTailFlag outlived the last queued range")
-	}
-}
 
 // The queue pops its front without moving the rest, reuses that room before
 // it grows, and takes a range at its front.
@@ -234,56 +164,4 @@ func TestSendQueuedFilesFailsAtATruncatedFile(t *testing.T) {
 		t.Fatalf("flush after the failure = (%d, %v), want nothing sent", n, err)
 	}
 	c.clearFilesLocked()
-}
-
-// A withdrawal while a sendfile(2) reads the front range leaves the part that
-// call reads queued, so what reaches the peer is exactly what the withdrawal
-// did not count: a caller resuming at its count sends nothing twice.
-func TestWithdrawingARangeBeingSentCountsWhatItSends(t *testing.T) {
-	sender, receiver := socketPairForFiles(t)
-	got := drainReceiver(receiver)
-	path, data := writeTestFile(t, "sending", 4<<20)
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-
-	var c fdConn
-	c.fd = int32(sender)
-	zc := c.zeroCopyState()
-	seg := dupSegment(t, f, int64(len(data)))
-	seg.owner = 7
-	zc.files.pushBack(seg)
-	c.writeState.Or(writeFileTailFlag)
-	c.pending.Store(int64(len(data)))
-	var withdrawn int64
-	hook := func(*fdConn) {
-		if withdrawn == 0 {
-			withdrawn = c.cancelQueuedFiles(7)
-		}
-	}
-	testHookQueuedSendfile.Store(&hook)
-	defer testHookQueuedSendfile.Store(nil)
-	deadline := time.Now().Add(10 * time.Second)
-	for zc.files.len() > 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the part being sent never left")
-		}
-		if _, _, err := c.sendQueuedFiles(fileFlushBudget); err != nil {
-			t.Fatal(err)
-		}
-		if c.writeBlocked() {
-			c.setWriteBlocked(false)
-			time.Sleep(time.Millisecond)
-		}
-	}
-	_ = syscall.Shutdown(sender, syscall.SHUT_WR)
-	sent := int64(len(data)) - withdrawn
-	if b := <-got; int64(len(b)) != sent || !bytes.Equal(b, data[:sent]) {
-		t.Fatalf("the peer got %d bytes, want the %d the withdrawal left (a prefix of the file)", len(b), sent)
-	}
-	if sent != sendfileStepMax {
-		t.Fatalf("withdrawal left %d bytes, want the %d the call was reading", sent, sendfileStepMax)
-	}
 }

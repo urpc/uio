@@ -26,7 +26,6 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/bytebuf"
 	"github.com/urpc/uio/internal/filerange"
 	"github.com/urpc/uio/internal/socket"
@@ -64,9 +63,6 @@ func (conn *fdConn) hasNativeSendFile() bool {
 }
 
 func (conn *fdConn) sendFile(file *os.File, offset, count int64) (int64, error) {
-	if !conn.isDatagram() && !conn.directOwner() && conn.entry.directConsumer && conn.events().BlockingWrite && !blockio.OnTurn() {
-		return conn.ensureBlockWriter().SendFile(file, offset, count)
-	}
 	return conn.sendFileNonBlocking(file, offset, count)
 }
 
@@ -83,7 +79,7 @@ func (conn *fdConn) sendFileNonBlocking(file *os.File, offset, count int64) (int
 	}
 	var n int64
 	if r.Native && socket.SupportsSendfile {
-		n, err = conn.sendFileRange(file, r, 0)
+		n, err = conn.sendFileRange(file, r)
 	} else {
 		n, err = sendFileBuffered(conn, file, r.Start, r.Len)
 	}
@@ -92,33 +88,32 @@ func (conn *fdConn) sendFileNonBlocking(file *os.File, offset, count int64) (int
 }
 
 // sendFileRange sends or queues a native range of file, admitted whole while
-// the queue is under MaxOutboundBuffered. owner tells apart the range one
-// SendFileContext call queued, which that call may withdraw; 0 is no such
-// call. A range that finds nothing queued goes straight to the socket from
-// the caller's goroutine, and what the socket does not take is queued.
-func (conn *fdConn) sendFileRange(file *os.File, r filerange.Range, owner uint64) (int64, error) {
+// the queue is under MaxOutboundBuffered. A range that finds nothing queued
+// goes straight to the socket from the caller's goroutine, and what the socket
+// does not take is queued.
+func (conn *fdConn) sendFileRange(file *os.File, r filerange.Range) (int64, error) {
 	if conn.loop == nil || conn.outputClosed() {
 		return 0, net.ErrClosed
 	}
 	if conn.directOwner() {
-		return conn.sendFileOnTurn(file, r, owner)
+		return conn.sendFileOnTurn(file, r)
 	}
 	if conn.outboundEmpty() && !conn.writeBlocked() && conn.writeState.Load()&writeOpenedFlag != 0 &&
 		conn.claimDirectSend() {
-		return conn.sendFileDirect(file, r, owner, false)
+		return conn.sendFileDirect(file, r, false)
 	}
-	return conn.queueRange(file, r, owner, true)
+	return conn.queueRange(file, r, true)
 }
 
 // sendFileOnTurn is sendFileRange on the connection's turn. A short range
 // behind the turn's corked replies joins them as bytes and leaves with them;
 // a longer one has them sent first and goes straight to the socket after
 // them, without copies or the descriptor a queued range holds.
-func (conn *fdConn) sendFileOnTurn(file *os.File, r filerange.Range, owner uint64) (int64, error) {
+func (conn *fdConn) sendFileOnTurn(file *os.File, r filerange.Range) (int64, error) {
 	conn.handOverScratch()
 	if conn.pending.Load() > 0 {
 		if r.Len <= sendfileInlineMax {
-			return conn.queueRange(file, r, owner, false)
+			return conn.queueRange(file, r, false)
 		}
 		if !conn.writeBlocked() && conn.turn&turnFlushing == 0 {
 			_, _ = conn.flushOnLoop()
@@ -126,10 +121,10 @@ func (conn *fdConn) sendFileOnTurn(file *os.File, r filerange.Range, owner uint6
 	}
 	if conn.outboundEmpty() && !conn.writeBlocked() && conn.writeState.Load()&writeOpenedFlag != 0 {
 		if held := conn.turnHoldsWrite(); held || conn.claimDirectSend() {
-			return conn.sendFileDirect(file, r, owner, held)
+			return conn.sendFileDirect(file, r, held)
 		}
 	}
-	return conn.queueRange(file, r, owner, false)
+	return conn.queueRange(file, r, false)
 }
 
 // sendFileDirect sends what the socket takes of a range at once and queues the
@@ -139,7 +134,7 @@ func (conn *fdConn) sendFileOnTurn(file *os.File, r filerange.Range, owner uint6
 // Writes do; a send outside the turns hands the report to a write turn. A
 // range sendfile(2) refuses is queued to be read instead, with no more memory
 // than the copy it makes at a time.
-func (conn *fdConn) sendFileDirect(file *os.File, r filerange.Range, owner uint64, held bool) (int64, error) {
+func (conn *fdConn) sendFileDirect(file *os.File, r filerange.Range, held bool) (int64, error) {
 	off := r.Start
 	sent, serr := socket.Sendfile(int(conn.fd), int(file.Fd()), &off, int(min(r.Len, sendfileStepMax)))
 	runtime.KeepAlive(file)
@@ -157,7 +152,7 @@ func (conn *fdConn) sendFileDirect(file *os.File, r filerange.Range, owner uint6
 	case sent == 0 && serr != nil && !isWouldBlock(serr):
 		if socket.IsSendfileUnsupported(serr) {
 			rest.Reads = true
-			if err = conn.queueRangeFirst(file, rest, owner); err != nil {
+			if err = conn.queueRangeFirst(file, rest); err != nil {
 				err = serr
 			}
 			break
@@ -172,7 +167,7 @@ func (conn *fdConn) sendFileDirect(file *os.File, r filerange.Range, owner uint6
 		err = serr
 		conn.failDirectWrite(serr)
 	default:
-		if err = conn.queueRangeFirst(file, rest, owner); err != nil {
+		if err = conn.queueRangeFirst(file, rest); err != nil {
 			if sent > 0 {
 				// Part of the range is on the wire and the rest cannot follow.
 				conn.failDirectWrite(err)
@@ -199,7 +194,7 @@ func (conn *fdConn) sendFileDirect(file *os.File, r filerange.Range, owner uint6
 // everything others queued while that send held the claim: it started with
 // nothing queued, so all of that came after the range. The range was
 // admitted already, so only a closing connection refuses it.
-func (conn *fdConn) queueRangeFirst(file *os.File, r filerange.Range, owner uint64) error {
+func (conn *fdConn) queueRangeFirst(file *os.File, r filerange.Range) error {
 	if r.Len <= sendfileInlineMax {
 		buf, err := readFileRange(file, r.Start, r.Len)
 		if err != nil {
@@ -219,7 +214,7 @@ func (conn *fdConn) queueRangeFirst(file *os.File, r filerange.Range, owner uint
 	if err := checkReadable(file, r.Start); err != nil {
 		return err
 	}
-	seg, err := newFileSegment(file, r, owner)
+	seg, err := newFileSegment(file, r)
 	if err != nil {
 		return err
 	}
@@ -242,11 +237,11 @@ func (conn *fdConn) queueRangeFirst(file *os.File, r filerange.Range, owner uint
 // queueRange queues a range behind everything accepted before it, admitted
 // whole while the queue is under MaxOutboundBuffered. A short range is read
 // into memory now, which costs less than a descriptor held until it is sent;
-// a range that continues the last queued one of the same file and caller
+// a range that continues the last queued one of the same file
 // extends it, so a file sent in pieces holds one descriptor. Outside the
 // connection's turns kick gives the queue a sender; a turn flushes its own
 // output as it ends.
-func (conn *fdConn) queueRange(file *os.File, r filerange.Range, owner uint64, kick bool) (int64, error) {
+func (conn *fdConn) queueRange(file *os.File, r filerange.Range, kick bool) (int64, error) {
 	if r.Len <= sendfileInlineMax {
 		buf, err := readFileRange(file, r.Start, r.Len)
 		if err != nil {
@@ -265,7 +260,7 @@ func (conn *fdConn) queueRange(file *os.File, r filerange.Range, owner uint64, k
 		zc := conn.zeroCopyState()
 		conn.submitMu.Lock()
 		err := conn.admitRangeLocked()
-		if err == nil && conn.extendLastRangeLocked(zc, r, owner) {
+		if err == nil && conn.extendLastRangeLocked(zc, r) {
 			conn.pending.Add(r.Len)
 		} else {
 			conn.submitMu.Unlock()
@@ -278,7 +273,7 @@ func (conn *fdConn) queueRange(file *os.File, r filerange.Range, owner uint64, k
 			if err := checkReadable(file, r.Start); err != nil {
 				return 0, err
 			}
-			seg, err := newFileSegment(file, r, owner)
+			seg, err := newFileSegment(file, r)
 			if err != nil {
 				return 0, err
 			}
@@ -313,13 +308,13 @@ func (conn *fdConn) admitRangeLocked() error {
 }
 
 // extendLastRangeLocked appends r to the last queued range when r continues
-// it: the same file and caller, with nothing written in between.
-func (conn *fdConn) extendLastRangeLocked(zc *zeroCopyState, r filerange.Range, owner uint64) bool {
+// it: the same file, with nothing written in between.
+func (conn *fdConn) extendLastRangeLocked(zc *zeroCopyState, r filerange.Range) bool {
 	if zc.files.len() == 0 {
 		return false
 	}
 	last := zc.files.back()
-	if !last.trailing.Empty() || last.owner != owner || last.remain <= 0 || last.reads ||
+	if !last.trailing.Empty() || last.remain <= 0 || last.reads ||
 		last.dev != r.Dev || last.ino != r.Ino || last.offset+last.remain != r.Start {
 		return false
 	}
@@ -364,13 +359,13 @@ func (conn *fdConn) acceptsDirectRestLocked() bool {
 
 // newFileSegment duplicates file's descriptor for a queued range, so the
 // caller may close file.
-func newFileSegment(file *os.File, r filerange.Range, owner uint64) (fileSegment, error) {
+func newFileSegment(file *os.File, r filerange.Range) (fileSegment, error) {
 	fd, err := socket.Dup(int(file.Fd()))
 	runtime.KeepAlive(file)
 	if err != nil {
 		return fileSegment{fd: -1}, err
 	}
-	return fileSegment{fd: fd, offset: r.Start, remain: r.Len, dev: r.Dev, ino: r.Ino, owner: owner}, nil
+	return fileSegment{fd: fd, offset: r.Start, remain: r.Len, dev: r.Dev, ino: r.Ino}, nil
 }
 
 // readFileRange reads n bytes of file from off into a pooled buffer.
@@ -388,67 +383,23 @@ func readFileRange(file *os.File, off, n int64) (*bytebuf.Buffer, error) {
 	return buf, nil
 }
 
-// cancelQueuedFiles withdraws the ranges owner queued that have not been sent
-// and reports the bytes they still held.
-func (conn *fdConn) cancelQueuedFiles(owner uint64) int64 {
-	zc := conn.loadZeroCopy()
-	if zc == nil {
-		return 0
-	}
-	conn.submitMu.Lock()
-	cancelled := conn.dropRangesLocked(zc, owner, false)
-	if n := zc.withdrawn[owner]; n > 0 {
-		// Released first: the ranges are gone, and this is what of them was.
-		cancelled += n
-		delete(zc.withdrawn, owner)
-	}
-	conn.submitMu.Unlock()
-	if cancelled > 0 {
-		conn.retireOutsideClaim(cancelled)
-	}
-	return cancelled
-}
-
-// retireOutsideClaim retires queued bytes withdrawn rather than sent, by a
-// caller without the write claim, and does what a release of the claim does
-// once nothing is pending: a CloseWrite or a graceful close waiting for the
-// queue to drain goes on.
-func (conn *fdConn) retireOutsideClaim(n int64) {
-	conn.retireSent(int(n))
-	conn.notifyBlockWriteSpace()
-	if conn.pending.Load() != 0 {
-		return
-	}
-	if conn.writeState.Load()&(writeShutFlag|writeShutDoneFlag) == writeShutFlag {
-		conn.scheduleIO(ioEventShutWrite)
-	}
-	if conn.close.isDraining() {
-		conn.scheduleTeardown()
-	}
-}
-
 // clearFilesLocked drops every queued range as the connection is released.
 func (conn *fdConn) clearFilesLocked() {
 	if zc := conn.loadZeroCopy(); zc != nil {
-		_ = conn.dropRangesLocked(zc, 0, true)
+		conn.dropRangesLocked(zc)
 	}
 }
 
-// dropRangesLocked withdraws the ranges owner queued, or every range when all
-// is set, and returns the file bytes they still held. What was written after
-// a withdrawn range joins what precedes it, so the stream keeps its order. Of
-// a range a sendfile(2) is reading, the part that call reads stays queued: it
-// may be on the wire already, and its rest follows it.
-func (conn *fdConn) dropRangesLocked(zc *zeroCopyState, owner uint64, all bool) int64 {
+// dropRangesLocked drops every queued range, closing its descriptor. What was
+// written after a dropped range joins what precedes it, so the stream keeps
+// its order. Of a range a sendfile(2) is reading, the part that call reads
+// stays queued: it may be on the wire already, and its rest follows it.
+func (conn *fdConn) dropRangesLocked(zc *zeroCopyState) {
 	q := &zc.files
-	var dropped int64
 	kept := q.head
 	for i := q.head; i < len(q.segs); i++ {
 		seg := &q.segs[i]
-		if drop := all || seg.owner == owner; drop && seg.sending == 0 {
-			n := max(seg.remain, 0)
-			dropped += n
-			conn.recordWithdrawalLocked(zc, seg.owner, n, all)
+		if seg.sending == 0 {
 			if seg.fd >= 0 {
 				_ = syscall.Close(seg.fd)
 			}
@@ -458,14 +409,8 @@ func (conn *fdConn) dropRangesLocked(zc *zeroCopyState, owner uint64, all bool) 
 			}
 			moveBlocks(before, &seg.trailing)
 			continue
-		} else if drop {
-			n := max(seg.remain-seg.sending, 0)
-			dropped += n
-			conn.recordWithdrawalLocked(zc, seg.owner, n, all)
-			seg.remain = min(seg.remain, seg.sending)
-			// Withdrawn: nothing extends it, and no later withdrawal counts it.
-			seg.owner = 0
 		}
+		seg.remain = min(seg.remain, seg.sending)
 		if kept != i {
 			q.segs[kept] = *seg
 		}
@@ -477,20 +422,6 @@ func (conn *fdConn) dropRangesLocked(zc *zeroCopyState, owner uint64, all bool) 
 		q.segs, q.head = q.segs[:0], 0
 		conn.writeState.And(^writeFileTailFlag)
 	}
-	return dropped
-}
-
-// recordWithdrawalLocked keeps what a release dropped of a SendFileContext
-// call's ranges, for the call's CancelQueuedFiles to report: a withdrawal of
-// one owner reports its own bytes, a release keeps them until the owner asks.
-func (conn *fdConn) recordWithdrawalLocked(zc *zeroCopyState, owner uint64, n int64, all bool) {
-	if !all || owner == 0 || n <= 0 {
-		return
-	}
-	if zc.withdrawn == nil {
-		zc.withdrawn = make(map[uint64]int64)
-	}
-	zc.withdrawn[owner] += n
 }
 
 // popRangeLocked removes the front range, which has been sent, and returns its

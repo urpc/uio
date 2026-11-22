@@ -33,7 +33,7 @@ import (
 // affinity-aware scheduling as the transport. Give the work a stable ShardKey
 // per connection to keep one connection's tasks on one CPU. Tasks run off-turn
 // (the turn mark is a connection turn's own concern, not the scheduler's), so
-// they may use the blocking Reader/Writer and splice endpoints.
+// they may block without holding up a connection's I/O.
 //
 // The pool manages itself: workers park while idle and exit after a quiet
 // period, so the returned Executor needs no explicit close. Its lifecycle is

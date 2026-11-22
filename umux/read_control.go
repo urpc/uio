@@ -20,8 +20,8 @@ func (st *Stream) streamReadControl() *readcontrol.Control { return st.ensureRea
 
 // Stream input has its own consumer boundary. A paused stream keeps its
 // input and so its receive credit, instead of pausing the shared transport or
-// sibling streams. The pause controls OnRead delivery only: pull-mode reads,
-// like a timer callback's reads of a paused socket, still read directly.
+// sibling streams. The pause controls OnRead delivery only: a direct Read,
+// like a timer callback's read of a paused socket, still reads.
 func (st *Stream) checkReadControl() error {
 	if st.sess == nil {
 		return net.ErrClosed

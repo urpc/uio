@@ -22,16 +22,12 @@ import (
 	"net"
 	"os"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/filerange"
 )
 
 func (fc *fdConn) hasNativeSendFile() bool { return false }
 
 func (fc *fdConn) sendFile(file *os.File, offset, count int64) (int64, error) {
-	if fc.udp == nil && fc.entry != nil && fc.entry.directConsumer && fc.events().BlockingWrite && !blockio.OnTurn() {
-		return fc.ensureBlockWriter().SendFile(file, offset, count)
-	}
 	return fc.sendFileNonBlocking(file, offset, count)
 }
 
@@ -45,13 +41,10 @@ func (fc *fdConn) sendFileNonBlocking(file *os.File, offset, count int64) (int64
 	return sendFileUserspace(fc, file, offset, count)
 }
 
-// sendFileRange reads r into memory: this backend has no sendfile(2), so
-// HasNativeSendFile keeps a BlockingWriter from calling it.
-func (fc *fdConn) sendFileRange(file *os.File, r filerange.Range, _ uint64) (int64, error) {
+// sendFileRange reads r into memory: this backend has no sendfile(2).
+func (fc *fdConn) sendFileRange(file *os.File, r filerange.Range) (int64, error) {
 	if fc.writeSideClosed() || fc.closingOrDraining() {
 		return 0, net.ErrClosed
 	}
 	return sendFileBuffered(fc, file, r.Start, r.Len)
 }
-
-func (fc *fdConn) cancelQueuedFiles(uint64) int64 { return 0 }

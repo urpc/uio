@@ -17,7 +17,6 @@
 package uio
 
 import (
-	"context"
 	"errors"
 	"io"
 	"os"
@@ -55,20 +54,14 @@ const (
 // is read into memory instead — so the caller may close file as soon as
 // SendFile returns. It is admitted whole, however long, while the queue is
 // under MaxOutboundBuffered, and counts toward the limit until sent: writes
-// that follow it are refused with ErrOutboundOverflow, or wait in a
-// BlockingWriter, while the queue is full. A file sendfile(2) cannot serve is
-// read instead.
+// that follow it are refused with ErrOutboundOverflow while the queue is full.
+// A file sendfile(2) cannot serve is read instead.
 //
-// When Events.BlockingWrite is enabled and SendFile is called outside an
-// event-loop turn, it delegates to [BlockingWriter.SendFile], which streams
-// any file with backpressure.
-//
-// Otherwise — on layered and portable stdio connections, on platforms
-// without sendfile(2), and for files fstat does not size — SendFile reads the
-// range into pooled buffers and queues them before it returns. It reads no
-// more than the queue has room for under MaxOutboundBuffered, or 4 MiB
-// without a limit, and refuses a longer range with ErrOutboundOverflow before
-// queueing anything; a BlockingWriter streams those.
+// On layered and portable stdio connections, on platforms without sendfile(2),
+// and for files fstat does not size, SendFile reads the range into pooled
+// buffers and queues them before it returns. It reads no more than the queue
+// has room for under MaxOutboundBuffered, or 4 MiB without a limit, and refuses
+// a longer range with ErrOutboundOverflow before queueing anything.
 func SendFile(conn Lower, file *os.File, offset, count int64) (int64, error) {
 	if conn == nil {
 		return 0, ErrUnsupported
@@ -78,9 +71,6 @@ func SendFile(conn Lower, file *os.File, offset, count int64) (int64, error) {
 	}
 	if fdc, ok := conn.(*fdConn); ok {
 		return fdc.sendFile(file, offset, count)
-	}
-	if ln, ok := conn.(*layerNode); ok && ln.isTop() && ln.stack.blockingWrite && !OnTurn() {
-		return ln.ensureBlockWriter().SendFile(file, offset, count)
 	}
 	return sendFileUserspace(conn, file, offset, count)
 }
@@ -193,28 +183,4 @@ func sendFileBuffered(dst Lower, file *os.File, offset, count int64) (int64, err
 		}
 	}
 	return sent, nil
-}
-
-// SendFile transmits count bytes of file starting at offset over w, suspending
-// while the outbound window is full. If offset < 0, SendFile starts at file's
-// current seek position. If count < 0, bytes through the end of file are sent.
-func (w *BlockingWriter) SendFile(file *os.File, offset, count int64) (int64, error) {
-	return w.w.SendFile(file, offset, count)
-}
-
-// SendFileContext transmits count bytes of file starting at offset over w,
-// honoring ctx cancellation and write deadlines while suspended.
-func (w *BlockingWriter) SendFileContext(ctx context.Context, file *os.File, offset, count int64) (int64, error) {
-	return w.w.SendFileContext(ctx, file, offset, count)
-}
-
-// SendFile transmits count bytes of file starting at offset over bc's writer.
-func (bc *BlockingConn) SendFile(file *os.File, offset, count int64) (int64, error) {
-	return bc.w.SendFile(file, offset, count)
-}
-
-// SendFileContext transmits count bytes of file starting at offset over bc's
-// writer, honoring ctx cancellation and write deadlines while suspended.
-func (bc *BlockingConn) SendFileContext(ctx context.Context, file *os.File, offset, count int64) (int64, error) {
-	return bc.w.SendFileContext(ctx, file, offset, count)
 }

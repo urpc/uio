@@ -21,8 +21,6 @@ package uio
 import (
 	"runtime"
 	"sync/atomic"
-
-	"github.com/urpc/uio/internal/blockio"
 )
 
 // zeroCopyState is what a connection's SendFile and splice paths keep, built
@@ -32,18 +30,9 @@ type zeroCopyState struct {
 	files fileQueue // guarded by submitMu
 	// spliceMode is who owns the socket's input; see spliceModeNone.
 	spliceMode atomic.Uint32
-	// spliceGate counts a SpliceTo's splice(2) calls on the socket; it is
-	// retired before the socket closes.
-	spliceGate descriptorGate
 	// unwritten counts bytes a send outside the connection's turns put on the
 	// wire, which the write turn it hands its claim to reports.
 	unwritten atomic.Int64
-	// withdrawn holds what a release dropped of each SendFileContext call's
-	// ranges, for its CancelQueuedFiles to report; guarded by submitMu.
-	withdrawn map[uint64]int64
-	// unread counts bytes a SpliceTo took from the socket, which the
-	// connection's next read round reports.
-	unread atomic.Int64
 }
 
 // loadZeroCopy returns the connection's zero-copy state, nil when it has none.
@@ -67,21 +56,17 @@ func (conn *fdConn) zeroCopyState() *zeroCopyState {
 	return w.zeroCopy.Load()
 }
 
-// finishDirectSend ends a send made outside the connection's turns by a
-// caller holding the write claim. A caller on a turn — another connection's,
-// relaying into this one — reports what it sent itself: a Write there never
-// blocks. Any other caller may hold locks of its own, or a BlockingWriter, so
-// OnBytesWritten never runs on it: what it sent is reported by the write turn
-// it hands the claim to, as output other goroutines queue is.
+// finishDirectSend ends a send made outside this connection's own turn by a
+// caller holding the write claim — a SendFile from an application goroutine, or
+// the native relay sending into this connection from another connection's turn.
+// The caller may hold locks of its own, so OnBytesWritten never runs on it: what
+// it sent is reported by the write turn it hands the claim to, as output other
+// goroutines queue is.
 func (conn *fdConn) finishDirectSend(sent int) {
 	if sent > 0 && (conn.callbacks().onBytesWritten != nil || conn.hasWriteControl()) {
-		if blockio.OnTurn() {
-			conn.reportSentOnOtherTurn(sent)
-		} else {
-			conn.zeroCopyState().unwritten.Add(int64(sent))
-			if conn.handOffClaim() {
-				return
-			}
+		conn.zeroCopyState().unwritten.Add(int64(sent))
+		if conn.handOffClaim() {
+			return
 		}
 	}
 	conn.releaseWriteAndKick()
@@ -127,18 +112,6 @@ func (conn *fdConn) reportSentOnTurn(sent int, held bool) {
 	conn.events().onSocketBytesWrite(conn, sent)
 }
 
-// reportSentOnOtherTurn reports what a send on another connection's turn put
-// on the wire; a panic in the callback gives the claim it holds back first.
-func (conn *fdConn) reportSentOnOtherTurn(sent int) {
-	defer func() {
-		if r := recover(); r != nil {
-			conn.releaseWrite()
-			panic(r)
-		}
-	}()
-	conn.events().onSocketBytesWrite(conn, sent)
-}
-
 // reportUnwritten reports to OnBytesWritten what sends outside the
 // connection's turns put on the wire. Its caller holds the write claim.
 func (conn *fdConn) reportUnwritten(zc *zeroCopyState) {
@@ -147,16 +120,5 @@ func (conn *fdConn) reportUnwritten(zc *zeroCopyState) {
 	}
 	if n := zc.unwritten.Swap(0); n > 0 {
 		conn.events().onSocketBytesWrite(conn, int(n))
-	}
-}
-
-// reportUnread reports to OnBytesRead what a SpliceTo took from the socket.
-// It runs on the connection's turn, or as the connection is released.
-func (conn *fdConn) reportUnread(zc *zeroCopyState) {
-	if zc.unread.Load() == 0 {
-		return
-	}
-	if n := zc.unread.Swap(0); n > 0 {
-		conn.events().onSocketBytesRead(conn, int(n))
 	}
 }

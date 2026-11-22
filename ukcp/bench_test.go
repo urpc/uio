@@ -82,7 +82,6 @@ func BenchmarkUDPBulkThroughput(b *testing.B) {
 	srvEv := &uio.Events{
 		Pollers:        1,
 		ReadBufferSize: 64 << 10,
-		BlockingWrite:  true,
 		Handler: uio.FuncHandler{
 			Open: func(c uio.Conn) {
 				if raw, ok := uio.SocketOf(c); ok {
@@ -129,7 +128,6 @@ func BenchmarkUDPBulkThroughput(b *testing.B) {
 	cliEv := &uio.Events{
 		Pollers:             1,
 		ReadBufferSize:      4 << 10,
-		BlockingWrite:       true,
 		MaxOutboundBuffered: 2 << 20,
 		Handler: uio.FuncHandler{
 			Open: func(c uio.Conn) {

@@ -26,6 +26,3 @@ import "github.com/urpc/uio/internal/relay"
 func (conn *fdConn) readRoundSplice(*zeroCopyState) (bool, error) { return false, nil }
 
 func (conn *fdConn) splicer() relay.Splicer { return nil }
-
-// closeSpliceGate does nothing without splice(2).
-func (zc *zeroCopyState) closeSpliceGate() {}

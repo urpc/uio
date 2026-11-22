@@ -217,56 +217,8 @@ func TestPongAtLimitIsDroppedNotClosed(t *testing.T) {
 	}
 }
 
-const (
-	bulkMessages = 8192
-	bulkPayload  = 4 << 10
-)
 
-func pumpAndDrain(t *testing.T, client *Client, stats func() string) {
-	t.Helper()
-	go func() {
-		payload := make([]byte, bulkPayload)
-		for i := range bulkMessages {
-			payload[0] = byte(i)
-			if client.SendBinary(payload) != nil {
-				return
-			}
-		}
-	}()
-	for i := range bulkMessages {
-		ctx, cancel := context.WithTimeout(context.Background(), testIOTimeout())
-		message, err := client.ReadMessage(ctx)
-		cancel()
-		if err != nil {
-			t.Fatalf("echo %d of %d: %v (%s)", i, bulkMessages, err, stats())
-		}
-		if len(message.Payload) != bulkPayload || message.Payload[0] != byte(i) {
-			t.Fatalf("echo %d: %d bytes starting %d", i, len(message.Payload), message.Payload[0])
-		}
-	}
-}
 
-func TestUploadingClientKeepsReadingAnEchoServer(t *testing.T) {
-	server, addr, serveDone := startTestServer(t, func() *Server {
-		return NewServer(Options{Handler: echoAllHandler{}, HeartbeatInterval: 5 * time.Millisecond, HeartbeatTimeout: time.Minute})
-	})
-	t.Cleanup(func() {
-		stopTestServer(t, server, serveDone)
-	})
-	dialer := NewDialer(Options{})
-	t.Cleanup(func() {
-		_ = dialer.Close(nil)
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), testIOTimeout())
-	defer cancel()
-	client, err := dialer.DialClient(ctx, "ws://"+addr+"/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	pumpAndDrain(t, client, func() string {
-		return "transfer"
-	})
-}
 
 func TestHeartbeatBatchRespectsQuota(t *testing.T) {
 	raw := &limitedWire{limit: 64}

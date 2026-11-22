@@ -62,8 +62,8 @@ type PacketListener interface {
 	// Handler's OnOpen ran — the same connection an accepted peer gets, never
 	// the socket below it. That Conn is writable once the stack opened; a
 	// write before then reports net.ErrClosed. Because it waits for a turn,
-	// it refuses to run on a turn or event loop itself (ErrDialOnEventLoop),
-	// the way the blocking write APIs do; dial from a goroutine of your own.
+	// it refuses to run on a turn or event loop itself (ErrDialOnEventLoop);
+	// dial from a goroutine of your own.
 	//
 	// A peer that spoke first already has its connection: it is returned with
 	// ErrPeerExists, keeping the userdata it opened with — on a layered

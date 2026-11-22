@@ -24,7 +24,6 @@ import (
 	"net"
 	"unsafe"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/bytebuf"
 	"github.com/urpc/uio/internal/socket"
 )
@@ -42,9 +41,6 @@ func (conn *fdConn) WriteString(value string) (int, error) {
 }
 
 func (conn *fdConn) Write(data []byte) (int, error) {
-	if !conn.isDatagram() && !conn.directOwner() && conn.entry.directConsumer && conn.events().BlockingWrite && !blockio.OnTurn() {
-		return conn.ensureBlockWriter().Write(data)
-	}
 	return conn.writeNonBlocking(data)
 }
 
@@ -77,9 +73,6 @@ func (conn *fdConn) writeNonBlocking(data []byte) (int, error) {
 }
 
 func (conn *fdConn) Writev(vec [][]byte) (int, error) {
-	if !conn.isDatagram() && !conn.directOwner() && conn.entry.directConsumer && conn.events().BlockingWrite && !blockio.OnTurn() {
-		return conn.ensureBlockWriter().Writev(vec)
-	}
 	return conn.writevNonBlocking(vec)
 }
 
@@ -121,9 +114,6 @@ func (conn *fdConn) writevNonBlocking(vec [][]byte) (int, error) {
 }
 
 func (conn *fdConn) WriteOwned(owned *Buffer) (int, error) {
-	if owned != nil && !conn.isDatagram() && !conn.directOwner() && conn.entry.directConsumer && conn.events().BlockingWrite && !blockio.OnTurn() {
-		return conn.ensureBlockWriter().WriteOwned(owned)
-	}
 	return conn.writeOwnedNonBlocking(owned)
 }
 

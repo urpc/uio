@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"io"
 	"sync"
 	"testing"
 	"time"
@@ -107,9 +106,31 @@ func TestWriteSharedFanoutAcrossPlainLayeredOverflowAndBlocking(t *testing.T) {
 			<-started
 
 			cliStarted := make(chan struct{})
+			type clientState struct {
+				mu   sync.Mutex
+				buf  []byte
+				done chan struct{}
+				once sync.Once
+			}
+			clients := make([]*clientState, fanout)
 			cliEv := &Events{
 				Pollers: 2,
-				Hooks:   FuncHandler{Start: func(*Events) { close(cliStarted) }},
+				Handler: FuncHandler{
+					Read: func(c Conn) error {
+						cs := c.Userdata().(*clientState)
+						chunk := c.PeekChunk()
+						cs.mu.Lock()
+						cs.buf = append(cs.buf, chunk...)
+						full := len(cs.buf) >= len(msg)
+						cs.mu.Unlock()
+						_, _ = c.Discard(len(chunk))
+						if full {
+							cs.once.Do(func() { close(cs.done) })
+						}
+						return nil
+					},
+				},
+				Hooks: FuncHandler{Start: func(*Events) { close(cliStarted) }},
 			}
 			cliDone := make(chan error, 1)
 			go func() { cliDone <- cliEv.Serve() }()
@@ -122,21 +143,19 @@ func TestWriteSharedFanoutAcrossPlainLayeredOverflowAndBlocking(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			bcs := make([]*BlockingConn, fanout)
+			conns := make([]Conn, fanout)
 			for i := range fanout {
 				var dialOpts []DialOption
 				if len(mode.layers) > 0 {
 					dialOpts = append(dialOpts, WithLayers(mode.layers...))
 				}
-				c, err := cliEv.DialContext(ctx, plainAddr, dialOpts...)
+				cs := &clientState{done: make(chan struct{})}
+				clients[i] = cs
+				c, err := cliEv.DialContext(ctx, plainAddr, append(dialOpts, WithUserdata(cs))...)
 				if err != nil {
 					t.Fatal(err)
 				}
-				bc, err := NewBlockingConn(c)
-				if err != nil {
-					t.Fatal(err)
-				}
-				bcs[i] = bc
+				conns[i] = c
 			}
 			select {
 			case <-allOpened:
@@ -164,33 +183,20 @@ func TestWriteSharedFanoutAcrossPlainLayeredOverflowAndBlocking(t *testing.T) {
 			}
 			overSB.Release()
 
-			// Read broadcast on all 16 BlockingConns and echo back via BlockingConn.WriteShared / WriteSharedContext!
-			replySB := NewSharedBuffer([]byte("ack-from-blocking-conn"))
-			defer replySB.Release()
-			for i, bc := range bcs {
-				got := make([]byte, len(msg))
-				if _, err := io.ReadFull(bc, got); err != nil {
-					t.Fatalf("client %d ReadFull = %v", i, err)
+			// Every client receives the whole broadcast frame.
+			for i, cs := range clients {
+				select {
+				case <-cs.done:
+				case <-ctx.Done():
+					t.Fatalf("client %d timed out waiting for the broadcast", i)
 				}
+				cs.mu.Lock()
+				got := append([]byte(nil), cs.buf[:len(msg)]...)
+				cs.mu.Unlock()
 				if !bytes.Equal(got, msg) {
 					t.Fatalf("client %d payload mismatch", i)
 				}
-				if i%2 == 0 {
-					if _, err := bc.WriteShared(replySB); err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					if _, err := bc.WriteSharedContext(ctx, replySB); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if _, err := bc.WriteShared(nil); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := bc.WriteShared(emptySB); err != nil {
-					t.Fatal(err)
-				}
-				_ = bc.Close()
+				_ = conns[i].Close()
 			}
 		})
 	}

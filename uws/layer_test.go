@@ -481,21 +481,6 @@ func TestLayerCloseAnswerKeepsTheBacklog(t *testing.T) {
 	}
 }
 
-func TestClientLayerOverAHoldingLayer(t *testing.T) {
-	addr := startEchoServer(t, robustEchoHandler{})
-	peer := newStreamPeer(false)
-	client, _ := layerEvents(t, peer, false, uio.LayerFunc(func(uio.LayerContext) uio.LayerHandler {
-		return &holdUntilFlush{}
-	}), ClientLayer(LayerOptions{Target: "ws://" + addr + "/"}))
-	conn := dialLayer(t, client, addr)
-	if _, err := conn.Write([]byte("held, then flushed")); err != nil {
-		t.Fatal(err)
-	}
-	_ = conn.Flush()
-	if got := string(peer.waitRead(t, len("held, then flushed"))); got != "held, then flushed" {
-		t.Fatalf("echo = %q", got)
-	}
-}
 
 type holdUntilFlush struct {
 	uio.PassThrough
@@ -600,22 +585,6 @@ func TestLayerHeartbeatWhileTheLayerAboveHolds(t *testing.T) {
 	}
 }
 
-func TestPublicErrorsPreserveCauseAndDescribeRefusal(t *testing.T) {
-	cause := errors.New("permission denied")
-	for _, tc := range []struct {
-		err  error
-		text string
-	}{{(*RejectError)(nil), "403"}, {&RejectError{Status: 429}, "429"}, {&RejectError{Status: 503, Reason: "busy"}, "busy"}, {&HandshakeError{StatusCode: 401}, "401"}, {&HandshakeError{StatusCode: 401, Reason: "credentials expired"}, "credentials expired"}, {&CloseError{}, "connection closed"}, {&CloseError{CloseEvent: CloseEvent{Err: cause}}, "permission denied"}, {&authorizeError{cause}, "permission denied"}, {&ownedProtocolClose{cause}, "permission denied"}} {
-		if got := tc.err.Error(); !strings.Contains(got, tc.text) {
-			t.Errorf("%T: %q does not contain %q", tc.err, got, tc.text)
-		}
-	}
-	for _, err := range []error{&CloseError{CloseEvent: CloseEvent{Err: cause}}, &authorizeError{cause}, &ownedProtocolClose{cause}} {
-		if !errors.Is(err, cause) {
-			t.Fatalf("%T lost cause", err)
-		}
-	}
-}
 
 func TestUnopenedConnectionObservationsAndLateDeadlines(t *testing.T) {
 	var absent *Conn
@@ -681,29 +650,6 @@ func TestDialRequestFailuresRollbackAndPreserveCloseCause(t *testing.T) {
 	new(Dialer).sendRequest(nil, &dialSetup{})
 }
 
-func TestPullClientCloseAndDeadlineLifecycle(t *testing.T) {
-	bc := newBlockingConn(nil, resolveBlockingOpts(nil, []BlockingOption{
-		WithReadQueueBytes(4096),
-		WithReadQueueMessages(8),
-		WithWriteBuffer(4096),
-	}))
-	if bc.CloseEventInfo() != (CloseEvent{}) || bc.InboundMessages() != 0 || bc.InboundBytes() != 0 {
-		t.Fatal("new blocking conn had unexpected initial state")
-	}
-	bc.enqueue(nil, Message{Type: BinaryMessage, Payload: []byte("queued")})
-	if bc.InboundMessages() != 1 || bc.InboundBytes() != 6 {
-		t.Fatalf("queued stats = %d msgs / %d bytes", bc.InboundMessages(), bc.InboundBytes())
-	}
-	var dst [16]byte
-	typ, out, err := bc.ReadMessageInto(nil, dst[:0])
-	if err != nil || typ != BinaryMessage || string(out) != "queued" {
-		t.Fatalf("ReadMessageInto = %v, %q, %v", typ, out, err)
-	}
-	bc.onConnClose(CloseEvent{Code: 1000, Reason: "bye"})
-	if bc.CloseEventInfo().Code != 1000 {
-		t.Fatalf("CloseEventInfo = %+v", bc.CloseEventInfo())
-	}
-}
 
 type contractLower struct {
 	*scriptedConn
@@ -827,18 +773,6 @@ func TestClientLayerRequestWriteFailures(t *testing.T) {
 	}
 }
 
-func TestPullReadCancellationWhileCloseFinishes(t *testing.T) {
-	client := newBlockingConn(nil, resolveBlockingOpts(nil, nil))
-	client.intakeDone = true
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-	}()
-	if _, err := client.ReadMessage(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-}
 
 func TestLifecycleOptionsAndClosedControlContracts(t *testing.T) {
 	for _, opts := range []Options{{HeartbeatTimeout: -1}, {MaxOutboundBuffered: -1}} {
@@ -880,24 +814,6 @@ func TestLifecycleOptionsAndClosedControlContracts(t *testing.T) {
 	}
 }
 
-func TestDeferredCloseErrorTerminatesExactlyOnce(t *testing.T) {
-	for _, cause := range []error{io.ErrClosedPipe, net.ErrClosed, nil} {
-		raw := newScriptedConn()
-		raw.writeErr = cause
-		c := testServerConn(raw)
-		if !c.writes.close.deferClose([]byte{3, 232}) {
-			t.Fatal("deferred close refused")
-		}
-		c.sendDeferredClose()
-		c.sendDeferredClose()
-		if cause == io.ErrClosedPipe && raw.closes != 1 {
-			t.Fatalf("closes=%d", raw.closes)
-		}
-		if cause == nil && !c.writes.close.closeFrameWasSent() {
-			t.Fatal("successful deferred close not marked sent")
-		}
-	}
-}
 
 func TestPendingCloseWaitsForEmptyQueue(t *testing.T) {
 	state := new(connCloseProgress)

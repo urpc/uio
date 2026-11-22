@@ -72,3 +72,21 @@ func (conn *fdConn) ReserveTurnWrite(n int) ([]byte, bool, error) {
 	conn.submitMu.Unlock()
 	return dst, true, nil
 }
+
+func (conn *fdConn) writeSideClosed() bool {
+	return conn.outputClosed()
+}
+
+func (conn *fdConn) closingOrDraining() bool {
+	return conn.close.phase.Load() >= closeDraining
+}
+
+// notifyWriteSpace reports write progress to the connection's write-progress
+// watchers (writecontrol), used by backpressure.
+func (conn *fdConn) notifyWriteSpace() {
+	if w := conn.wake.Load(); w != nil {
+		if ctrl := w.writeControl.Load(); ctrl != nil {
+			ctrl.Notify(0)
+		}
+	}
+}

@@ -116,13 +116,6 @@ type Pool[T any] struct {
 	shards []shard[T]
 	key    func(T) uint32
 	run    func(T)
-	// workerEnter/workerExit, when set, run at each worker goroutine's start
-	// and exit (and each overflow goroutine's). They are a generic lifecycle
-	// hook — the pool knows nothing about what they do — so a caller can mark
-	// its workers once per worker (e.g. as connection turns that must not
-	// block) rather than per task. Set before submitting tasks.
-	workerEnter func()
-	workerExit  func()
 	// active is the number of shards keys are spread over: base, or every
 	// shard once the keys are many (see AddKey).
 	active atomic.Int32
@@ -232,14 +225,6 @@ func New[T any](procs, capacity int, key func(T) uint32, run func(T)) *Pool[T] {
 		s.mask = uint64(capacity - 1)
 	}
 	return pool
-}
-
-// SetWorkerHooks sets functions run at each worker goroutine's start and exit
-// (and each overflow goroutine's). Call it before submitting tasks. A nil enter
-// leaves the workers unmarked, so their tasks may block.
-func (pool *Pool[T]) SetWorkerHooks(enter, exit func()) {
-	pool.workerEnter = enter
-	pool.workerExit = exit
 }
 
 // AddKey and RemoveKey count the keys the pool serves, such as open
@@ -656,10 +641,6 @@ func (pool *Pool[T]) hasIdle() bool {
 // task, starts its replacement on the way out.
 func (w *worker[T]) run(target *shard[T]) {
 	pool := w.home.owner
-	if pool.workerEnter != nil {
-		pool.workerEnter()
-		defer pool.workerExit()
-	}
 	exited := false
 	defer func() {
 		if !exited {
@@ -743,10 +724,6 @@ func (pool *Pool[T]) runOverflow(s *shard[T], task T) {
 // overflow runs a task its full shard could not queue, then helps drain the
 // shard.
 func (s *shard[T]) overflow(task T) {
-	if s.owner.workerEnter != nil {
-		s.owner.workerEnter()
-		defer s.owner.workerExit()
-	}
 	for ok := true; ok; task, ok = s.pop() {
 		s.owner.run(task)
 	}

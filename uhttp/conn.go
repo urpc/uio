@@ -23,11 +23,11 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/ubridge"
 )
 
 type connState int
@@ -50,17 +50,7 @@ type asyncState struct {
 	req       Request
 	rw        responseWriter
 	respBuf   []byte
-
-	// zero-copy receive (Request.ReceiveFile/SpliceTo) coordination: the
-	// handler claims the body, the turn stops streaming, then the handler
-	// splices the rest straight from the connection (pull mode, close after).
-	conn        uio.Conn
-	wake        func()
-	spliceClaim atomic.Bool
-	spliceReady chan struct{}
-	spliceOnce  sync.Once
-	spliced     atomic.Bool
-	consumed    atomic.Bool // handler read the whole body (keep-alive is safe)
+	consumed  atomic.Bool // handler read the whole body (keep-alive is safe)
 }
 
 // httpConn is one connection's HTTP state machine, reused across keep-alive
@@ -622,12 +612,11 @@ func (hc *httpConn) lenHead() int { return len(hc.head) }
 func (hc *httpConn) onClose() {
 	hc.closed = true
 	hc.srv.stats.activeConns.Add(-1)
-	// Unblock an async handler parked on the body or a splice claim: the turn
-	// will not run again, so neither would otherwise ever be released (a
-	// goroutine + window-buffer leak, triggerable by any client that hangs up).
+	// Unblock an async handler parked on the body: the turn will not run
+	// again, so it would otherwise never be released (a goroutine +
+	// window-buffer leak, triggerable by any client that hangs up).
 	if a := hc.async; a != nil {
 		a.body.close()
-		a.spliceOnce.Do(func() { close(a.spliceReady) })
 	}
 }
 
@@ -636,19 +625,15 @@ func (hc *httpConn) onClose() {
 // finalizes on done.
 func (hc *httpConn) dispatchAsync() error {
 	a := &asyncState{
-		body:        newStreamBody(func() { _ = hc.conn.Wake() }),
-		remaining:   hc.req.ContentLength,
-		done:        make(chan struct{}),
-		req:         hc.req,
-		respBuf:     make([]byte, 0, 512),
-		conn:        hc.conn,
-		wake:        func() { _ = hc.conn.Wake() },
-		spliceReady: make(chan struct{}),
+		body:      newStreamBody(func() { _ = hc.conn.Wake() }),
+		remaining: hc.req.ContentLength,
+		done:      make(chan struct{}),
+		req:       hc.req,
+		respBuf:   make([]byte, 0, 512),
 	}
 	if a.remaining < 0 {
 		a.remaining = 0
 	}
-	a.req.async = a
 	hc.async = a
 	hc.state = stateAsync
 	// The inbound-phase (header/body) wake deadline must not fire while the
@@ -683,14 +668,6 @@ func (hc *httpConn) dispatchAsync() error {
 		}
 		_ = a.rw.finish()
 		hc.srv.stats.totalResponses.Add(1)
-		if a.spliced.Load() {
-			// Pull mode took over the reads; the turn will not finalize. Close
-			// here so the connection (and its stats) release cleanly. hc.closed
-			// is set on-turn by onClose, not here (off-turn write would race).
-			_ = hc.conn.Close()
-			close(a.done)
-			return
-		}
 		// Signal done BEFORE Wake: a turn that runs between Wake and close(done)
 		// would otherwise miss the completion and stall until the next byte.
 		close(a.done)
@@ -711,11 +688,6 @@ func (hc *httpConn) dispatchAsync() error {
 func (hc *httpConn) onAsyncRead() error {
 	a := hc.async
 	if a == nil {
-		return nil
-	}
-	if a.spliceClaim.Load() {
-		// Handler is receiving zero-copy; stop streaming and let it splice.
-		a.spliceOnce.Do(func() { close(a.spliceReady) })
 		return nil
 	}
 	if !a.finished {
@@ -874,73 +846,46 @@ func (hc *httpConn) handleConnect() error {
 			_ = conn.Close()
 			return
 		}
-		bw, err := uio.NewBlockingWriter(conn)
-		if err != nil {
-			_ = targetConn.Close()
-			_ = conn.Close()
-			return
-		}
 		closeBoth := func() { _ = targetConn.Close(); _ = conn.Close() }
 
-		// Idle watchdog: close the tunnel after ConnectIdleTimeout without bytes
-		// in either direction, so a silent peer cannot leak the relay goroutines
-		// and both connections.
+		// The relay bridge drives both legs through the userdata handler the
+		// hijacked connection delegates to: native splice where the platform
+		// allows, end-to-end backpressure otherwise. Its observer feeds the
+		// idle watchdog.
 		var last atomic.Int64
 		last.Store(time.Now().UnixNano())
 		touch := func() { last.Store(time.Now().UnixNano()) }
-		watchDone := make(chan struct{})
+		bridge := &ubridge.Bridge{
+			Observer: uio.FuncHandler{
+				BytesRead:    func(uio.Conn, int) { touch() },
+				BytesWritten: func(uio.Conn, int) { touch() },
+			},
+		}
 		if idle := hc.srv.opts.connectIdleTimeout(); idle > 0 {
 			go func() {
 				t := time.NewTicker(idle / 2)
 				defer t.Stop()
-				for {
-					select {
-					case <-watchDone:
+				for range t.C {
+					if bridge.Stats().ActivePairs == 0 {
+						return // the tunnel ended
+					}
+					if time.Since(time.Unix(0, last.Load())) >= idle {
+						closeBoth()
 						return
-					case <-t.C:
-						if time.Since(time.Unix(0, last.Load())) >= idle {
-							closeBoth()
-							return
-						}
 					}
 				}
 			}()
 		}
 
-		done := make(chan struct{})
-		go func() {
-			// client -> target: zero-copy splice in chunks so the watchdog sees
-			// progress; the BlockingReader backpressures the client read.
-			for {
-				n, err := uio.Splice(context.Background(), targetConn, conn, 1<<20)
-				if n > 0 {
-					touch()
-				}
-				if err != nil || n == 0 {
-					break
-				}
-			}
+		targetLeg, err := hc.srv.ev.AdoptContext(context.Background(), targetConn, uio.WithUserdata(bridge))
+		if err != nil {
 			closeBoth()
-			close(done)
-		}()
-		// target -> client: BlockingWriter suspends while the outbound window is
-		// full, so a client that stops reading cannot balloon server memory.
-		buf := make([]byte, 32<<10)
-		for {
-			n, rerr := targetConn.Read(buf)
-			if n > 0 {
-				touch()
-				if _, werr := bw.Write(buf[:n]); werr != nil {
-					break
-				}
-			}
-			if rerr != nil {
-				break
-			}
+			return
 		}
-		closeBoth()
-		<-done
-		close(watchDone)
+		conn.SetUserdata(bridge)
+		if err := bridge.Pair(conn, targetLeg); err != nil {
+			closeBoth()
+		}
 	}()
 	return nil
 }

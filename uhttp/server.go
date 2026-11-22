@@ -129,6 +129,13 @@ func (s *Server) handler() Handler { return s.h }
 func resolveHandler(opts Options) Handler { return opts.Handler }
 
 func (s *Server) onOpen(c uio.Conn) {
+	// A connection adopted already handed to a driver (a CONNECT tunnel leg):
+	// its userdata is the driver, not an HTTP conn. Count it; onClose releases it.
+	if h, ok := c.Userdata().(uio.Handler); ok {
+		s.conns.Store(c, h)
+		s.stats.activeConns.Add(1)
+		return
+	}
 	if s.opts.MaxConns > 0 && s.stats.activeConns.Load() >= int64(s.opts.MaxConns) {
 		s.stats.rejected.Add(1)
 		_ = c.Close()

@@ -21,8 +21,6 @@ import (
 	"io"
 	"net/netip"
 	"os"
-
-	"github.com/urpc/uio"
 )
 
 // Request is a parsed HTTP request. Header fields and URI alias the
@@ -49,7 +47,7 @@ type Request struct {
 
 	ctx context.Context
 
-	async *asyncState // non-nil for async-dispatched requests (zero-copy receive)
+	bodyClaim bool // ReceiveFile/SpliceTo claim the body once (handler goroutine only)
 }
 
 // Context returns the request's context, cancelled when the connection closes.
@@ -80,48 +78,23 @@ func (emptyBody) Close() error             { return nil }
 
 var noBody io.ReadCloser = emptyBody{}
 
-// ReceiveFile receives the request body into dst zero-copy (splice on Linux),
-// for large uploads. It must be called from an async handler (Options.Executor)
-// before reading Body, and only for content-length bodies. It takes over the
-// connection's reads (pull mode); the connection closes after the response, so
-// keep-alive does not apply to a spliced request. On a sync handler it falls
-// back to a buffered copy.
+// ReceiveFile receives the request body into dst, draining the body stream. It
+// claims the body once: a second ReceiveFile or SpliceTo, or a read after it,
+// finds the body spent. For incremental reads use Body directly.
 func (r *Request) ReceiveFile(dst *os.File) (int64, error) {
 	return r.spliceTo(dst)
 }
 
-// SpliceTo receives the request body into dst (a file or another connection)
-// zero-copy where the platform supports it; see ReceiveFile for the constraints.
+// SpliceTo receives the request body into dst (a file or another writer),
+// draining the body stream; see ReceiveFile for the single-claim contract.
 func (r *Request) SpliceTo(dst io.Writer) (int64, error) {
 	return r.spliceTo(dst)
 }
 
 func (r *Request) spliceTo(dst io.Writer) (int64, error) {
-	a := r.async
-	if a == nil || r.Chunked {
-		// Sync path or chunked: buffered copy (not zero-copy).
-		return io.Copy(dst, r.Body)
+	if r.bodyClaim {
+		return 0, ErrUnsupported // body already claimed
 	}
-	if !a.spliceClaim.CompareAndSwap(false, true) {
-		return 0, ErrUnsupported // body already claimed/read
-	}
-	a.wake() // tell the turn to stop streaming
-	<-a.spliceReady
-	// Flush bytes the turn already buffered before the claim.
-	a.body.mu.Lock()
-	buffered := a.body.buf
-	a.body.buf = nil
-	a.body.mu.Unlock()
-	var n1 int64
-	if len(buffered) > 0 {
-		n, err := dst.Write(buffered)
-		n1 = int64(n)
-		if err != nil {
-			return n1, err
-		}
-	}
-	// Splice the remainder straight from the connection (zero-copy, pull mode).
-	n2, err := uio.Splice(context.Background(), dst, a.conn, a.remaining)
-	a.spliced.Store(true)
-	return n1 + n2, err
+	r.bodyClaim = true
+	return io.Copy(dst, r.Body)
 }

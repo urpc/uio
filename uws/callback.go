@@ -40,10 +40,6 @@ func (c *Conn) notifyMessage(message Message) error {
 		// round keeps consuming so the peer's Close completes the handshake.
 		return nil
 	}
-	if c.hasBlocking {
-		c.deliverBlocking(message)
-		return nil
-	}
 	if handler := c.handler; handler != nil {
 		handler.OnMessage(c, message)
 	}
@@ -51,20 +47,7 @@ func (c *Conn) notifyMessage(message Message) error {
 }
 
 func (c *Conn) notifyClose(info CloseEvent) {
-	if m := c.metadata.Load(); m != nil {
-		if bc := m.blocking.Load(); bc != nil {
-			bc.onConnClose(info)
-		}
-	}
 	if handler := c.handler; handler != nil {
 		handler.OnClose(c, info)
-	}
-}
-
-func (c *Conn) deliverBlocking(message Message) {
-	if m := c.metadata.Load(); m != nil {
-		if bc := m.blocking.Load(); bc != nil {
-			bc.enqueue(c, message)
-		}
 	}
 }

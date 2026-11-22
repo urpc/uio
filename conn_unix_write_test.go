@@ -637,7 +637,7 @@ func TestKickAfterShutdownBeganReleasesTheClaim(t *testing.T) {
 	conn.pending.Store(1)
 	loop.stopIO()
 	conn.kickWriter()
-	if conn.writeClaimed() {
+	if conn.writeState.Load()&writeOwnerFlag != 0 {
 		t.Fatal("a kick after shutdown began kept the write claim")
 	}
 }

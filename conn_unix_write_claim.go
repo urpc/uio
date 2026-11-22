@@ -24,8 +24,6 @@ package uio
 import (
 	"net"
 	"runtime"
-
-	"github.com/urpc/uio/internal/blockio"
 )
 
 func claimerTag() uint32 { return uint32(currentGoroutineID()) << writeClaimerShift }
@@ -80,8 +78,6 @@ func (conn *fdConn) updateWriteState(flag uint32, enabled bool) {
 		}
 	}
 }
-
-func (conn *fdConn) writeClaimed() bool { return conn.writeState.Load()&writeOwnerFlag != 0 }
 
 func (conn *fdConn) turnHoldsWrite() bool {
 	return conn.writeState.Load()&writeTurnHeldFlag != 0 && conn.turn&turnFlushing == 0
@@ -227,8 +223,6 @@ func (turn *writeTurn) RunTask() {
 	if conn.loop == nil || conn.loop.ioPool == nil {
 		return
 	}
-	blockio.EnterTurn()
-	defer blockio.LeaveTurn()
 	conn.runWriteTurn()
 }
 

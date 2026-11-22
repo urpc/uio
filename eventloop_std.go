@@ -24,7 +24,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/taskqueue"
 )
 
@@ -188,8 +187,6 @@ func (loop *eventLoop) runRegisterTask(t *task) error {
 // Serve drains control tasks until stopped or closed, then releases all
 // connections owned by this loop.
 func (loop *eventLoop) Serve(lockOSThread bool, onClose func(error)) (result error) {
-	blockio.EnterTurn()
-	defer blockio.LeaveTurn()
 	if lockOSThread {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()

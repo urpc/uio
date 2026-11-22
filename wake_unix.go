@@ -24,14 +24,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/readcontrol"
 	"github.com/urpc/uio/internal/timewheel"
 	"github.com/urpc/uio/internal/writecontrol"
 )
 
 // wakeState is a connection's cold state: its wake timer — one entry on its
-// loop's wheel — and the optional controls, blocking endpoints and zero-copy
+// loop's wheel — and the optional controls, endpoint driver and zero-copy
 // state that share the allocation. The wheel's own membership is the timer's
 // validity — Arm detaches before it re-arms, so a due entry the wheel reports
 // is the deadline that was armed — and the wake turn's existing guards
@@ -43,8 +42,6 @@ import (
 type wakeState struct {
 	readControl  atomic.Pointer[readcontrol.Control]  // optional read control; shares cold allocation
 	writeControl atomic.Pointer[writecontrol.Control] // optional write control; shares cold allocation
-	block        atomic.Pointer[blockio.State]        // optional blocking I/O state; shares cold allocation
-	pullRead     atomic.Bool                          // true when switched to BlockingReader pull mode
 	armed        bool                                 // guarded by mu; see due
 	driver       atomic.Pointer[any]                  // optional endpoint driver state
 	zeroCopy     atomic.Pointer[zeroCopyState]        // SendFile and splice state, built on first use

@@ -408,9 +408,7 @@ func (c *Conn) consumeShortFrame(src []byte, limit int) (int, bool, error) {
 	if c.closing.Load() {
 		return size, true, nil
 	}
-	if c.hasBlocking {
-		c.deliverBlocking(Message{Type: messageType(opcode), Payload: payload})
-	} else if handler := c.handler; handler != nil {
+	if handler := c.handler; handler != nil {
 		handler.OnMessage(c, Message{Type: messageType(opcode), Payload: payload})
 	}
 	return size, true, nil

@@ -28,7 +28,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/writecontrol"
 )
 
@@ -60,18 +59,17 @@ func stackOf(socket Conn) *stack {
 // stackDriver is the socket's Handler when layers are installed: it builds
 // each connection's stack on OnOpen and drives it from then on.
 type stackDriver struct {
-	layers        []Layer
-	top           Handler
-	limit         int  // MaxOutboundBuffered, which the stack's top enforces
-	inLimit       int  // MaxInboundBuffered, which bounds what the layers hold too
-	halfOpen      bool // AllowHalfOpen: the Handler may outlive its peer's end
-	blockingWrite bool // BlockingWrite: top Write/Writev/WriteOwned suspend off-turn callers on overflow
+	layers   []Layer
+	top      Handler
+	limit    int  // MaxOutboundBuffered, which the stack's top enforces
+	inLimit  int  // MaxInboundBuffered, which bounds what the layers hold too
+	halfOpen bool // AllowHalfOpen: the Handler may outlive its peer's end
 }
 
 func (h *stackDriver) OnOpen(socket Conn) {
 	packetBottom := len(h.layers) > 0 && isPacketLayer(h.layers[0]) &&
 		socket.LocalAddr() != nil && packetNetwork(socket.LocalAddr().Network())
-	c := &stack{top: h.top, socket: socket, limit: h.limit, inLimit: h.inLimit, halfOpen: h.halfOpen, blockingWrite: h.blockingWrite, packetBottom: packetBottom}
+	c := &stack{top: h.top, socket: socket, limit: h.limit, inLimit: h.inLimit, halfOpen: h.halfOpen, packetBottom: packetBottom}
 	if probe, ok := stackStateOf(socket).(*dialProbe); ok {
 		c.probe.Store(probe)
 	}
@@ -137,16 +135,15 @@ func (h *stackDriver) OnClose(socket Conn, err error) {
 // stack is one connection's layers, bottom up, with the Handler they serve
 // and the state they share.
 type stack struct {
-	top           Handler
-	socket        Conn
-	layers        []*layerNode
-	probe         atomic.Pointer[dialProbe] // a dial waiting for the stack to open, until it does
-	limit         int                       // MaxOutboundBuffered; see reserve
-	reserved      atomic.Int64              // bytes admitted at the top, not yet queued below
-	halfOpen      bool                      // AllowHalfOpen
-	blockingWrite bool                      // Events.BlockingWrite
-	hasTurnEnd    bool                      // at least one layer implements OnTurnEnd
-	inLimit       int                       // MaxInboundBuffered; see inboundFull
+	top        Handler
+	socket     Conn
+	layers     []*layerNode
+	probe      atomic.Pointer[dialProbe] // a dial waiting for the stack to open, until it does
+	limit      int                       // MaxOutboundBuffered; see reserve
+	reserved   atomic.Int64              // bytes admitted at the top, not yet queued below
+	halfOpen   bool                      // AllowHalfOpen
+	hasTurnEnd bool                      // at least one layer implements OnTurnEnd
+	inLimit    int                       // MaxInboundBuffered; see inboundFull
 	// writeWatched marks that at least one layer node has a write-progress
 	// watcher; heldPeak is the most output the layers held since the last turn
 	// ended, and writeRefused a write the stack refused for capacity since then.
@@ -156,8 +153,6 @@ type stack struct {
 	heldPeak       atomic.Int64
 	writeRefused   atomic.Bool
 	reserveRefused atomic.Bool
-	block          atomic.Pointer[blockio.State]
-	pullRead       atomic.Bool
 	localClosed    atomic.Bool
 
 	// packetBottom marks a stack on a packet connection whose bottom layer is
@@ -598,13 +593,7 @@ func (c *stack) run() error {
 	if control := top.readControl.Load(); !control.ReadPaused() {
 		top.woken.Store(false)
 		control.ConsumerRuns()
-		if c.pullRead.Load() {
-			if st := c.block.Load(); st != nil {
-				if r := st.ActiveReader(); r != nil {
-					r.Pump()
-				}
-			}
-		} else if err := c.top.OnRead(top); err != nil {
+		if err := c.top.OnRead(top); err != nil {
 			return err
 		}
 	}
@@ -887,9 +876,6 @@ func (c *stack) closed(err error) {
 	}
 	c.stopTimers()
 	c.closePlan.Store(nil)
-	if st := c.block.Load(); st != nil {
-		st.OnClose(c.localClosed.Load(), err)
-	}
 	if c.topOpen.Load() {
 		c.top.OnClose(c.topConn(), err)
 	}

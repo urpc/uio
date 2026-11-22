@@ -22,7 +22,6 @@ import (
 	"net"
 	"sync/atomic"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/poller"
 )
 
@@ -447,7 +446,5 @@ func (conn *fdConn) RunTask() {
 	if conn.loop == nil || conn.loop.ioPool == nil {
 		return
 	}
-	blockio.EnterTurn()
-	defer blockio.LeaveTurn()
 	conn.runIOTask()
 }

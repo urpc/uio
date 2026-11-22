@@ -28,7 +28,6 @@ import (
 
 	"time"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/readcontrol"
 	"github.com/urpc/uio/internal/writecontrol"
 )
@@ -71,7 +70,6 @@ func opsOf(h LayerHandler) layerOps {
 type layerNode struct {
 	readControlAccess
 	writeControlAccess
-	blockControlAccess
 	readControl  atomic.Pointer[readcontrol.Control]  // this node's delivered input consumer gate
 	writeControl atomic.Pointer[writecontrol.Control] // optional write-progress watchers
 	stack        *stack
@@ -459,9 +457,6 @@ func (l *layerNode) roomMade() {
 // Write enters the layer, once it opened the layers above; the Handler's
 // writes are admitted against MaxOutboundBuffered first.
 func (l *layerNode) Write(p []byte) (int, error) {
-	if l.isTop() && l.stack.blockingWrite && !blockio.OnTurn() {
-		return l.ensureBlockWriter().Write(p)
-	}
 	return l.writeNonBlocking(p)
 }
 
@@ -483,9 +478,6 @@ func (l *layerNode) writeNonBlocking(p []byte) (int, error) {
 }
 
 func (l *layerNode) Writev(vec [][]byte) (int, error) {
-	if l.isTop() && l.stack.blockingWrite && !blockio.OnTurn() {
-		return l.ensureBlockWriter().Writev(vec)
-	}
 	return l.writevNonBlocking(vec)
 }
 
@@ -589,9 +581,6 @@ func (l *layerNode) isTop() bool { return l.index == len(l.stack.layers)-1 }
 // ErrOutboundOverflow leaves the buffer the caller's; any other outcome
 // consumes it, and a partial one reports io.ErrShortWrite.
 func (l *layerNode) WriteOwned(buffer *Buffer) (int, error) {
-	if buffer != nil && l.isTop() && l.stack.blockingWrite && !blockio.OnTurn() {
-		return l.ensureBlockWriter().WriteOwned(buffer)
-	}
 	return l.writeOwnedNonBlocking(buffer)
 }
 

@@ -433,9 +433,6 @@ func (fc *commonConn) events() *Events { return fc.entry.ev }
 func (fc *commonConn) callbacks() *callbacks { return &fc.entry.cb }
 
 func (ev *Events) effectiveMaxOutbound() int {
-	if ev.MaxOutboundBuffered == 0 && ev.BlockingWrite {
-		return DefaultBlockingBuffer
-	}
 	return ev.MaxOutboundBuffered
 }
 

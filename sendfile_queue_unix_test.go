@@ -20,7 +20,6 @@ package uio
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"net"
@@ -105,7 +104,7 @@ func servePairOpts(t *testing.T, ev *Events, opts []ListenOption, sockBuf int, s
 			}
 		},
 	}
-	stop := startBlockingEvents(t, ev)
+	stop := startServing(t, ev)
 	defer stop()
 	ln, err := ev.Listen("127.0.0.1:0", opts...)
 	if err != nil {
@@ -313,93 +312,7 @@ func TestSendFileReportsAFailedSocket(t *testing.T) {
 	}
 }
 
-// Without sendfile(2) SendFile reads the range into memory: a non-blocking
-// call takes no more than the budget, while a BlockingWriter streams any size.
-func TestSendFileUserspaceRangeIsBounded(t *testing.T) {
-	path, data := writeTestFile(t, "layered", sendfileReadMax+1<<20)
-	t.Run("non-blocking", func(t *testing.T) {
-		got := sendFilePair(t, &Events{}, []ListenOption{WithLayers(PassThroughLayer)}, false, nil, func(c Conn) {
-			f, err := os.Open(path)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer f.Close()
-			if n, err := SendFile(c, f, 0, -1); n != 0 || !errors.Is(err, ErrOutboundOverflow) {
-				t.Errorf("SendFile past the budget = (%d, %v), want (0, ErrOutboundOverflow)", n, err)
-			}
-			if n, err := SendFile(c, f, 0, 1<<20); n != 1<<20 || err != nil {
-				t.Errorf("SendFile within the budget = (%d, %v)", n, err)
-			}
-			_ = c.Close()
-		})
-		if !bytes.Equal(got, data[:1<<20]) {
-			t.Fatalf("client read %d bytes, want the first MiB of the file", len(got))
-		}
-	})
-	t.Run("blocking", func(t *testing.T) {
-		got := sendFilePair(t, &Events{BlockingWrite: true}, []ListenOption{WithLayers(PassThroughLayer)}, true, nil, func(c Conn) {
-			f, err := os.Open(path)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer f.Close()
-			if n, err := SendFile(c, f, 0, -1); n != int64(len(data)) || err != nil {
-				t.Errorf("blocking SendFile = (%d, %v)", n, err)
-			}
-			_ = c.Close()
-		})
-		if !bytes.Equal(got, data) {
-			t.Fatalf("client read %d bytes, want %d", len(got), len(data))
-		}
-	})
-}
 
-// A cancelled SendFileContext drops only the ranges it queued: a range
-// another caller queued before it still reaches the peer whole.
-func TestSendFileContextCancelKeepsOtherCallersRanges(t *testing.T) {
-	pathA, dataA := writeTestFile(t, "a", 1<<20)
-	pathB, _ := writeTestFile(t, "b", 4<<20)
-	filler := bytes.Repeat([]byte{'F'}, 1<<20)
-	got := sendFilePair(t, &Events{}, nil, false, nil, func(c Conn) {
-		fa, err := os.Open(pathA)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer fa.Close()
-		fb, err := os.Open(pathB)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer fb.Close()
-		if _, err := c.Write(filler); err != nil {
-			t.Error(err)
-			return
-		}
-		if n, err := SendFile(c, fa, 0, -1); n != int64(len(dataA)) || err != nil {
-			t.Errorf("SendFile(a) = (%d, %v)", n, err)
-		}
-		bw, err := NewBlockingWriter(c, WithBufferSize(4<<20))
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-		n, err := bw.SendFileContext(ctx, fb, 0, -1)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("SendFileContext(b) = (%d, %v), want DeadlineExceeded", n, err)
-		}
-		_ = c.Close()
-	})
-	want := append(append([]byte(nil), filler...), dataA...)
-	if len(got) < len(want) || !bytes.Equal(got[:len(want)], want) {
-		t.Fatalf("the stream lost the other caller's range: read %d bytes, want %d first", len(got), len(want))
-	}
-}
 
 // A file truncated while its range waits in the queue fails the stream: the
 // peer gets the part the file still held and nothing written after the range,
@@ -441,113 +354,7 @@ func TestSendFileTruncatedInTheQueueFailsTheStream(t *testing.T) {
 	}
 }
 
-// A SendFileContext cut short reports what reached the peer, and that is a
-// prefix of the file: the rest of the range is withdrawn whole, so a caller
-// resuming at the count neither skips nor repeats a byte.
-func TestSendFileContextCutShortSendsAPrefix(t *testing.T) {
-	path, data := writeTestFile(t, "prefix", 8<<20)
-	const window = 1 << 20
-	full := make(chan struct{})
-	cancelNow := make(chan struct{})
-	count := make(chan int64, 1)
-	got := servePair(t, &Events{}, 16<<10, func(c Conn) {
-		f, err := os.Open(path)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer f.Close()
-		bw, err := NewBlockingWriter(c, WithBufferSize(window))
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			for c.OutboundBuffered() < window {
-				time.Sleep(time.Millisecond)
-			}
-			close(full)
-			<-cancelNow
-			cancel()
-		}()
-		n, err := bw.SendFileContext(ctx, f, 0, -1)
-		if !errors.Is(err, context.Canceled) {
-			t.Errorf("SendFileContext = (%d, %v), want context.Canceled", n, err)
-		}
-		count <- n
-		_ = c.Close()
-	}, func(cli net.Conn) []byte {
-		<-full
-		buf := make([]byte, 24<<10)
-		k, _ := io.ReadFull(cli, buf)
-		time.Sleep(50 * time.Millisecond)
-		close(cancelNow)
-		rest, _ := io.ReadAll(cli)
-		return append(buf[:k], rest...)
-	})
-	n := <-count
-	if int64(len(got)) != n || !bytes.Equal(got, data[:len(got)]) {
-		t.Fatalf("SendFileContext reported %d bytes; the peer got %d, a prefix of the file: %v",
-			n, len(got), bytes.Equal(got, data[:min(len(got), len(data))]))
-	}
-}
 
-// A SendFileContext cut short while a write turn's sendfile(2) reads its range
-// counts the part that call reads: it reaches the peer.
-func TestSendFileContextCutDuringASendCountsThePartSent(t *testing.T) {
-	path, data := writeTestFile(t, "sending", 16<<20)
-	const window = 4 << 20
-	full := make(chan struct{})
-	sending := make(chan struct{})
-	release := make(chan struct{})
-	count := make(chan int64, 1)
-	var target atomic.Pointer[fdConn]
-	var once atomic.Bool
-	hook := func(c *fdConn) {
-		if c == target.Load() && once.CompareAndSwap(false, true) {
-			close(sending)
-			<-release
-		}
-	}
-	testHookQueuedSendfile.Store(&hook)
-	defer testHookQueuedSendfile.Store(nil)
-	got := servePair(t, &Events{}, 16<<10, func(c Conn) {
-		target.Store(socketOfConn(c))
-		f, err := os.Open(path)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer f.Close()
-		bw, err := NewBlockingWriter(c, WithBufferSize(window))
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			for c.OutboundBuffered() < window {
-				time.Sleep(time.Millisecond)
-			}
-			close(full)
-			<-sending
-			cancel()
-		}()
-		n, _ := bw.SendFileContext(ctx, f, 0, -1)
-		count <- n
-		close(release)
-		_ = c.Close()
-	}, func(cli net.Conn) []byte {
-		<-full
-		b, _ := io.ReadAll(cli)
-		return b
-	})
-	n := <-count
-	if int64(len(got)) != n || !bytes.Equal(got, data[:len(got)]) {
-		t.Fatalf("SendFileContext reported %d bytes; the peer got %d", n, len(got))
-	}
-}
 
 // A SendFile the queue refuses after a CloseWrite came in between its
 // admission and its queueing leaves the CloseWrite to finish: the peer sees
@@ -589,7 +396,7 @@ func TestSendFileRefusedAfterCloseWriteLeavesTheEndOfStream(t *testing.T) {
 			}()
 		},
 	}}
-	stop := startBlockingEvents(t, ev)
+	stop := startServing(t, ev)
 	defer stop()
 	ln, err := ev.Listen("127.0.0.1:0")
 	if err != nil {
@@ -609,57 +416,6 @@ func TestSendFileRefusedAfterCloseWriteLeavesTheEndOfStream(t *testing.T) {
 	}
 }
 
-// A SendFileContext waiting for its range to drain returns once the peer
-// resets the connection, with the error, instead of waiting for a drain that
-// never comes.
-func TestSendFileContextReturnsWhenThePeerResets(t *testing.T) {
-	path, _ := writeTestFile(t, "reset", 64<<20)
-	result := make(chan struct {
-		n   int64
-		err error
-	}, 1)
-	servePair(t, &Events{}, 16<<10, func(c Conn) {
-		f, err := os.Open(path)
-		if err != nil {
-			result <- struct {
-				n   int64
-				err error
-			}{0, err}
-			return
-		}
-		defer f.Close()
-		bw, err := NewBlockingWriter(c, WithBufferSize(256<<10))
-		if err != nil {
-			result <- struct {
-				n   int64
-				err error
-			}{0, err}
-			return
-		}
-		n, err := bw.SendFileContext(context.Background(), f, 0, -1)
-		result <- struct {
-			n   int64
-			err error
-		}{n, err}
-	}, func(cli net.Conn) []byte {
-		buf := make([]byte, 1<<20)
-		_, _ = io.ReadFull(cli, buf)
-		_ = cli.(*net.TCPConn).SetLinger(0)
-		_ = cli.Close()
-		return nil
-	})
-	select {
-	case r := <-result:
-		if r.err == nil {
-			t.Fatal("SendFileContext to a reset peer succeeded")
-		}
-		if r.n <= 0 || r.n >= 64<<20 {
-			t.Fatalf("SendFileContext reported %d of its 64 MiB after the peer reset", r.n)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("SendFileContext kept waiting after the peer reset")
-	}
-}
 
 // A file truncated while its range waits in the queue fails the stream, and
 // the failure closes the connection by itself: a flush whose error its caller

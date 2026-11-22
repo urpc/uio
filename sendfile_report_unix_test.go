@@ -48,7 +48,7 @@ func serveOnRead(t *testing.T, ev *Events, onRead func(c Conn)) []byte {
 			return nil
 		},
 	}
-	stop := startBlockingEvents(t, ev)
+	stop := startServing(t, ev)
 	defer stop()
 	ln, err := ev.Listen("127.0.0.1:0")
 	if err != nil {
@@ -152,78 +152,6 @@ func TestWriteInOnBytesWrittenFollowsTheFile(t *testing.T) {
 	}
 }
 
-// A SendFile outside the turns that sends part of its range from the caller's
-// goroutine reports that part from a write turn: OnBytesWritten runs on a
-// turn, where a Write never blocks, so with BlockingWrite on it cannot wait
-// for the BlockingWriter its caller holds. Every byte is reported.
-func TestOnBytesWrittenOfADirectSendRunsOnAWriteTurn(t *testing.T) {
-	path, data := writeTestFile(t, "direct", 4<<20)
-	var armed, onTurn atomic.Bool
-	var reported atomic.Int64
-	wrote := make(chan struct{})
-	closed := make(chan struct{})
-	ev := &Events{
-		BlockingWrite:       true,
-		MaxOutboundBuffered: 1 << 20,
-		Observer: FuncHandler{BytesWritten: func(c Conn, n int) {
-			reported.Add(int64(n))
-			if armed.CompareAndSwap(true, false) {
-				onTurn.Store(OnTurn())
-				// The queue holds the rest of the file, over the limit: the
-				// write is refused rather than waited for.
-				_, _ = c.Write([]byte("x"))
-				close(wrote)
-			}
-		}},
-		Handler: closeHandler(func(error) { close(closed) }),
-	}
-	sent := make(chan error, 1)
-	direct := directSends(t)
-	got := servePair(t, ev, 16<<10, func(c Conn) {
-		f, err := os.Open(path)
-		if err != nil {
-			sent <- err
-			return
-		}
-		defer f.Close()
-		awaitOpened(c)
-		armed.Store(true)
-		_, err = SendFile(c, f, 0, int64(len(data)))
-		sent <- err
-		<-wrote
-		_ = c.Close()
-	}, func(cli net.Conn) []byte {
-		var out []byte
-		readDone := make(chan struct{})
-		go func() {
-			out, _ = io.ReadAll(cli)
-			close(readDone)
-		}()
-		select {
-		case err := <-sent:
-			if err != nil {
-				t.Errorf("SendFile: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("SendFile hung: OnBytesWritten ran on its caller's goroutine")
-		}
-		<-readDone
-		return out
-	})
-	<-closed
-	if direct.Load() == 0 {
-		t.Fatal("SendFile sent nothing from its caller's goroutine")
-	}
-	if !onTurn.Load() {
-		t.Error("OnBytesWritten of a direct send ran off the turns")
-	}
-	if !bytes.Equal(got, data) {
-		t.Fatalf("the peer got %d bytes, want the %d of the file", len(got), len(data))
-	}
-	if n := reported.Load(); n != int64(len(data)) {
-		t.Fatalf("OnBytesWritten reported %d bytes, want %d", n, len(data))
-	}
-}
 
 // An observer may take a lock its SendFile's caller holds: the caller never
 // runs the observer itself.

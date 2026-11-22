@@ -46,6 +46,10 @@ var (
 	ErrKeepAlive = errors.New("umux: keepalive timeout")
 	// ErrMetadataTooLarge reports OpenWith metadata past Config.MaxMetadata.
 	ErrMetadataTooLarge = errors.New("umux: stream metadata exceeds MaxMetadata")
+	// ErrBlockingOnTurn reports a blocking control operation (Open, Shutdown)
+	// attempted on the session's own transport turn, where it would wait for
+	// itself.
+	ErrBlockingOnTurn = errors.New("umux: blocking operation on the session's own turn")
 )
 
 // MetadataHandler is an optional capability of Config.Handler. When the
@@ -53,8 +57,8 @@ var (
 // the opaque bytes the opener attached to the stream's SYN through
 // Session.OpenWith. The slice is only valid for the duration of the call: the
 // session keeps no reference, and a handler that wants it later copies it. A
-// handler without the capability never sees metadata. In pull mode the bytes
-// travel in the Accepted value instead.
+// handler without the capability never sees metadata. With Handler nil the
+// bytes travel in the Accepted value instead.
 type MetadataHandler interface {
 	OnMetadata(c uio.Conn, meta []byte)
 }
@@ -71,7 +75,8 @@ type Config struct {
 	// Accept, when set, vets an inbound stream before it is accepted; a
 	// non-nil error rejects it with RST. It sees no metadata: the frame is
 	// read for the Stream that follows, so the decision is the handler's (in
-	// MetadataHandler.OnMetadata) or the puller's (in the Accepted value).
+	// MetadataHandler.OnMetadata) or the accepting caller's (in the Accepted
+	// value).
 	Accept func() error
 
 	// ReadBufferSize sizes each transport socket read (default 256 KiB); a data
@@ -98,8 +103,8 @@ type Config struct {
 	// extension frame is outside yamux v1; both ends must be umux when it is
 	// used. The session holds the bytes only until it hands them over — for
 	// the duration of MetadataHandler.OnMetadata, or until the Accepted value
-	// leaves the accept queue — so in pull mode retained metadata is bounded
-	// by AcceptBacklog × MaxMetadata.
+	// leaves the accept queue — so with Handler nil retained metadata is
+	// bounded by AcceptBacklog × MaxMetadata.
 	MaxMetadata int
 	// AcceptBacklog bounds the accept queue when Handler is nil (default 256).
 	AcceptBacklog int
@@ -115,11 +120,6 @@ type Config struct {
 	// Executor is reserved for per-stream turn scheduling; nil keeps the
 	// synchronous demultiplexing of the transport's turn.
 	Executor uio.Executor
-	// BlockingWrite makes Stream.Write, Writev and WriteOwned suspend calling
-	// application goroutines when the peer's stream receive window is exhausted
-	// instead of returning uio.ErrOutboundOverflow. Writes made directly on a
-	// connection turn remain non-blocking to prevent turn self-deadlock.
-	BlockingWrite bool
 }
 
 const (

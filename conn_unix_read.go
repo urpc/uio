@@ -79,10 +79,6 @@ func (conn *fdConn) fireOnReadControlled(w *wakeState) error {
 	if err != nil || skipRead || !conn.consumerMayRunControlled() {
 		return err
 	}
-	if conn.entry.directConsumer && w.pullRead.Load() {
-		conn.pumpBlockReader()
-		return nil
-	}
 	if callback := conn.callbacks().onRead; callback != nil {
 		return callback(conn)
 	}

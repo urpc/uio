@@ -274,7 +274,7 @@ func (s *Session) OpenWith(ctx context.Context, metadata []byte) (*Stream, error
 
 func (s *Session) open(ctx context.Context, metadata []byte) (*Stream, error) {
 	if s.onOwnTurn() {
-		return nil, uio.ErrBlockingOnTurn
+		return nil, ErrBlockingOnTurn
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -405,21 +405,13 @@ func (s *Session) runWakes() {
 	handler := s.cfg.Handler
 	s.mu.Lock()
 	if handler == nil {
-		var blockWakes []*Stream
 		for _, st := range s.wakeQ {
 			st.mu.Lock()
 			st.wakePending = false
-			closed := st.closedLocal
 			st.mu.Unlock()
-			if !closed && st.activeBlockReader() != nil {
-				blockWakes = append(blockWakes, st)
-			}
 		}
 		s.wakeQ = nil
 		s.mu.Unlock()
-		for _, st := range blockWakes {
-			s.dispatchRead(st)
-		}
 		return
 	}
 	wakes := s.wakeQ
@@ -981,8 +973,8 @@ func (s *Session) tryFinish(st *Stream) {
 	st.mu.Lock()
 	// FIN completion waits for the consumer: unread input, a callback
 	// running, or a pause / owed resume turn — its final callback sees the
-	// end first. Pull readers have no callback to wait for.
-	owed := (s.cfg.Handler != nil || st.pullRead.Load()) && st.readControl.Load().Held()
+	// end first.
+	owed := s.cfg.Handler != nil && st.readControl.Load().Held()
 	if st.closedLocal || st.callbackActive || !st.peerFIN || !st.localFIN || st.finState != finSent || len(st.out) != 0 || st.in.len() != 0 || owed {
 		st.mu.Unlock()
 		s.mu.Unlock()
@@ -1271,16 +1263,6 @@ func (s *Session) abortRemote(st *Stream, cause error) {
 // its direction, or a window update woke writers.
 func (s *Session) dispatchRead(st *Stream) {
 	if st.ReadPaused() {
-		s.tryFinish(st)
-		return
-	}
-	if r := st.activeBlockReader(); r != nil {
-		st.mu.Lock()
-		if !st.closedLocal {
-			st.readControl.Load().ConsumerRuns()
-		}
-		st.mu.Unlock()
-		r.Pump()
 		s.tryFinish(st)
 		return
 	}

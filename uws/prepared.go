@@ -17,7 +17,6 @@
 package uws
 
 import (
-	"context"
 	"sync"
 	"sync/atomic"
 
@@ -234,18 +233,4 @@ func (c *Conn) SendPrepared(m *PreparedMessage) error {
 	}
 	n, werr := uio.WriteShared(c.raw, wire)
 	return c.finishFrameWrite(m.opcode, n, wire.Len(), werr)
-}
-
-// WritePrepared sends m on a blocking connection, suspending while the outbound
-// buffer is full until space drains, the connection closes, or ctx ends.
-func (c *BlockingConn) WritePrepared(ctx context.Context, m *PreparedMessage) error {
-	if m == nil {
-		return frame.ErrProtocol
-	}
-	if m.released.Load() {
-		panic("uws: PreparedMessage used after Release")
-	}
-	return c.writeBlocking(ctx, len(m.payload), func() error {
-		return c.Conn.SendPrepared(m)
-	})
 }

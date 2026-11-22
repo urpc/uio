@@ -18,3 +18,25 @@ func (conn *fdConn) ensureWriteControl() *writecontrol.Control {
 	}
 	return conn.writeControl.Load()
 }
+
+func (conn *fdConn) writeSideClosed() bool {
+	if conn.isClosing() || conn.draining.Load() {
+		return true
+	}
+	conn.mux.Lock()
+	shut := conn.writeShut
+	conn.mux.Unlock()
+	return shut
+}
+
+func (conn *fdConn) closingOrDraining() bool {
+	return conn.isClosing() || conn.draining.Load()
+}
+
+// notifyWriteSpace reports write progress to the connection's write-progress
+// watchers (writecontrol), used by backpressure.
+func (conn *fdConn) notifyWriteSpace() {
+	if ctrl := conn.writeControl.Load(); ctrl != nil {
+		ctrl.Notify(0)
+	}
+}

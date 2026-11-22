@@ -425,8 +425,7 @@ Everything is optional; the zero `Events` is ready to use.
 | `Executor` | built-in sharded pool | Your own scheduler for connection and write turns (native backend). |
 | `ReadBufferSize` | 4 KiB | Bytes read per socket read. |
 | `WriteBufferedThreshold` | off | Native backend: callback writes smaller than this are queued for the end of the turn instead of sent at once. Replies written in `OnRead` are batched either way. |
-| `MaxOutboundBuffered` | off | Per-connection limit on unsent bytes; a write past it returns `ErrOutboundOverflow` (unless `BlockingWrite` suspends off-turn callers). |
-| `BlockingWrite` | off | Suspends off-turn stream `Write`/`Writev`/`WriteOwned`/`SendFile` callers when the outbound window is full instead of returning `ErrOutboundOverflow` (defaults an unset `MaxOutboundBuffered` to 64 KiB; on-turn callbacks stay non-blocking). `NewBlockingConn`/`NewBlockingReader`/`NewBlockingWriter` offer explicit pull/blocking wrappers. |
+| `MaxOutboundBuffered` | off | Per-connection limit on unsent bytes; a write past it returns `ErrOutboundOverflow`. |
 | `MaxInboundBuffered` | off | Per-connection limit on read but not yet consumed bytes. Once callbacks leave this much unconsumed, the connection stops reading its socket and TCP flow control slows the peer; a `Wake` whose `OnRead` consumes below the limit reads on. A `ReserveInbound` larger than the limit returns `ErrInboundOverflow`. A packet connection keeps no buffer to hold and is never paced by it: its bottom `PacketLayer` carries whatever backpressure its protocol provides. |
 | `AllowHalfOpen` | off | Keeps a stream connection open after the peer shuts its writing half: `OnRead` runs once more, `Read` reports `io.EOF` once the buffered bytes are consumed, and the connection can still write until `CloseWrite` shuts this side's half too; it closes once both halves are shut and the bytes the peer sent have been consumed. |
 | `ReusePort` | off | Sets `SO_REUSEPORT` on listeners. |
@@ -575,8 +574,8 @@ memory, so `f` may be closed as soon as the call returns; ranges of 16 KiB or
 less are read into memory instead. A range is admitted whole while the queue
 is under `MaxOutboundBuffered`. Through protocol layers, on the stdio backend
 and on platforms without `sendfile(2)` the range is read into memory, within
-the queue's room or 4 MiB without a limit; a `BlockingWriter`'s `SendFile`
-streams any length with backpressure, and `io.Copy(bw, f)` takes the same path.
+the queue's room or 4 MiB without a limit; a longer range is refused with
+`ErrOutboundOverflow` before anything is queued.
 
 ```go
 func onRead(c uio.Conn) error {
@@ -587,12 +586,11 @@ func onRead(c uio.Conn) error {
 }
 ```
 
-**Move a stream with splice(2).** `uio.Splice(ctx, dst, src, count)` moves
-`src`'s stream into `dst` — another connection, a `BlockingWriter`, a
-`BlockingConn` or an `*os.File` — and on Linux, between native connections and
-files, through a kernel pipe without copying it into user space. It reads `src` in pull mode
-(see `NewBlockingReader`), so `src`'s `OnRead` runs no more. `ubridge.Bridge`
-relays its pairs the same way from their own turns.
+**Relay a stream with splice(2).** `ubridge.Bridge` pairs two connections and
+relays each into the other from their own turns, with end-to-end backpressure
+and half-close/abort propagation. On Linux, between native connections, the
+bulk moves through a kernel pipe with `splice(2)` without copying it into user
+space; elsewhere it copies through pooled buffers.
 
 ## Rules of the road
 

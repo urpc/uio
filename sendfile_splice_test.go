@@ -18,13 +18,11 @@ package uio
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 )
@@ -44,11 +42,11 @@ func patternFile(t *testing.T, size int) (string, []byte) {
 	return path, data
 }
 
-// dialServed dials a fresh listener of ev, started with startBlockingEvents,
+// dialServed dials a fresh listener of ev, started with startServing,
 // and returns the client end.
 func dialServed(t *testing.T, ev *Events, opts ...ListenOption) net.Conn {
 	t.Helper()
-	stop := startBlockingEvents(t, ev)
+	stop := startServing(t, ev)
 	t.Cleanup(stop)
 	ln, err := ev.Listen("127.0.0.1:0", opts...)
 	if err != nil {
@@ -171,297 +169,8 @@ func TestSendFileOnATurnKeepsWriteOrder(t *testing.T) {
 	}
 }
 
-// The blocking ways to send a file — SendFile with BlockingWrite on, a
-// BlockingConn's SendFileContext and SendFile, a BlockingWriter's, and
-// io.Copy into one — each stream their part under a window far shorter than
-// the file.
-func TestBlockingSendFilesStreamAFile(t *testing.T) {
-	path, data := patternFile(t, 512<<10)
-	quarter := int64(len(data) / 4)
-	ev := &Events{BlockingWrite: true, MaxOutboundBuffered: 64 << 10}
-	ev.Handler = FuncHandler{Open: func(c Conn) {
-		bc, err := NewBlockingConn(c)
-		if err != nil {
-			_ = c.Abort(err)
-			return
-		}
-		go func() {
-			defer c.Close()
-			f, err := os.Open(path)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer f.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if n, err := SendFile(c, f, 0, quarter); n != quarter || err != nil {
-				t.Errorf("SendFile = (%d, %v)", n, err)
-				return
-			}
-			if n, err := bc.SendFileContext(ctx, f, quarter, quarter/2); n != quarter/2 || err != nil {
-				t.Errorf("BlockingConn.SendFileContext = (%d, %v)", n, err)
-				return
-			}
-			if n, err := bc.SendFile(f, quarter+quarter/2, quarter-quarter/2); n != quarter-quarter/2 || err != nil {
-				t.Errorf("BlockingConn.SendFile = (%d, %v)", n, err)
-				return
-			}
-			if n, err := bc.Writer().SendFile(f, 2*quarter, quarter); n != quarter || err != nil {
-				t.Errorf("BlockingWriter.SendFile = (%d, %v)", n, err)
-				return
-			}
-			if _, err := f.Seek(3*quarter, io.SeekStart); err != nil {
-				t.Error(err)
-				return
-			}
-			if n, err := io.Copy(bc.Writer(), f); n != quarter || err != nil {
-				t.Errorf("io.Copy = (%d, %v)", n, err)
-				return
-			}
-			_ = bc.Flush()
-		}()
-	}}
-	cli := dialServed(t, ev)
-	got, err := io.ReadAll(cli)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, data) {
-		t.Fatalf("the peer got %d bytes, want the %d-byte file", len(got), len(data))
-	}
-}
 
-// Through layers, SendFile reads the range into memory: on a turn within its
-// budget, and outside the turns with BlockingWrite on through the
-// BlockingWriter, in order.
-func TestSendFileThroughLayers(t *testing.T) {
-	path, data := patternFile(t, 512<<10)
-	ev := &Events{BlockingWrite: true, MaxOutboundBuffered: 128 << 10}
-	ev.Handler = FuncHandler{Read: func(c Conn) error {
-		_, _ = c.Discard(-1)
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		if _, err := SendFile(c, f, 0, 256<<10); !errors.Is(err, ErrOutboundOverflow) {
-			t.Errorf("SendFile past the budget = %v, want ErrOutboundOverflow", err)
-		}
-		if n, err := SendFile(c, f, 1024, 2048); n != 2048 || err != nil {
-			t.Errorf("SendFile on the turn = (%d, %v)", n, err)
-		}
-		go func() {
-			defer c.Close()
-			f, err := os.Open(path)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer f.Close()
-			if n, err := SendFile(c, f, 3072, int64(len(data))-3072); n != int64(len(data))-3072 || err != nil {
-				t.Errorf("blocking SendFile through layers = (%d, %v)", n, err)
-			}
-		}()
-		return nil
-	}}
-	cli := dialServed(t, ev, WithLayers(PassThroughLayer))
-	if _, err := cli.Write([]byte("GO")); err != nil {
-		t.Fatal(err)
-	}
-	got, err := io.ReadAll(cli)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(got, data[1024:]) {
-		t.Fatalf("the peer got %d bytes, want the %d from offset 1024", len(got), len(data)-1024)
-	}
-}
 
-// A bounded SpliceTo into a file takes exactly its count after the bytes a
-// reader already read, and the stream reads on after it.
-func TestSpliceToAFileThenReadOn(t *testing.T) {
-	_, payload := patternFile(t, 384<<10)
-	header := []byte("PUT /upload HTTP/1.1\r\nContent-Length: 393216\r\n\r\n")
-	followUp := []byte("PING AFTER THE BODY")
-	out, err := os.Create(filepath.Join(t.TempDir(), "upload"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	ev := &Events{}
-	ev.Handler = FuncHandler{Open: func(c Conn) {
-		bc, err := NewBlockingConn(c)
-		if err != nil {
-			_ = c.Abort(err)
-			return
-		}
-		go func() {
-			defer c.Close()
-			got := make([]byte, len(header))
-			if _, err := io.ReadFull(bc, got); err != nil || !bytes.Equal(got, header) {
-				t.Errorf("header = %q, %v", got, err)
-				return
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if n, err := bc.SpliceTo(ctx, out, int64(len(payload))); n != int64(len(payload)) || err != nil {
-				t.Errorf("SpliceTo the file = (%d, %v)", n, err)
-				return
-			}
-			tail := make([]byte, len(followUp))
-			if _, err := io.ReadFull(bc, tail); err != nil || !bytes.Equal(tail, followUp) {
-				t.Errorf("follow-up = %q, %v", tail, err)
-				return
-			}
-			_, _ = bc.Write([]byte("OK"))
-			_ = bc.Flush()
-		}()
-	}}
-	cli := dialServed(t, ev)
-	// The header and the start of the body arrive together, so the reader
-	// holds part of the body when SpliceTo starts.
-	if _, err := cli.Write(append(append([]byte(nil), header...), payload[:4096]...)); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(10 * time.Millisecond)
-	if _, err := cli.Write(append(append([]byte(nil), payload[4096:]...), followUp...)); err != nil {
-		t.Fatal(err)
-	}
-	ack, err := io.ReadAll(cli)
-	if err != nil || string(ack) != "OK" {
-		t.Fatalf("ack = %q, %v", ack, err)
-	}
-	disk, err := os.ReadFile(out.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(disk, payload) {
-		t.Fatalf("the file holds %d bytes, want the %d-byte body", len(disk), len(payload))
-	}
-}
 
-// Splice echoes a stream into its own connection, given as a plain Conn, and
-// refuses to run on a turn.
-func TestSpliceEchoesIntoTheSameConn(t *testing.T) {
-	_, payload := patternFile(t, 384<<10)
-	if _, err := Splice(context.Background(), nil, nil, 10); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("Splice(nil) = %v, want ErrUnsupported", err)
-	}
-	ev := &Events{AllowHalfOpen: true}
-	ev.Handler = FuncHandler{Open: func(c Conn) {
-		if _, err := Splice(context.Background(), c, c, 10); !errors.Is(err, ErrBlockingOnTurn) {
-			t.Errorf("Splice on a turn = %v, want ErrBlockingOnTurn", err)
-		}
-		if _, err := NewBlockingReader(c); err != nil {
-			t.Error(err)
-		}
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if _, err := Splice(ctx, c, c, -1); err != nil {
-				_ = c.Abort(err)
-				return
-			}
-			bw, _ := NewBlockingWriter(c)
-			_ = bw.Flush()
-			_ = c.CloseWrite()
-		}()
-	}}
-	cli := dialServed(t, ev)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_, _ = cli.Write(payload)
-		_ = cli.(*net.TCPConn).CloseWrite()
-	}()
-	got, err := io.ReadAll(cli)
-	wg.Wait()
-	if err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("echo of %d bytes: got %d, %v", len(payload), len(got), err)
-	}
-}
 
-// io.Copy from a BlockingReader into a Conn waits for room in the Conn's
-// queue, as SpliceTo does, instead of failing once the queue is full.
-func TestIOCopyFromABlockingReaderIntoAConnWaitsForRoom(t *testing.T) {
-	_, payload := patternFile(t, 4<<20)
-	copied := make(chan error, 1)
-	ev := &Events{MaxOutboundBuffered: 64 << 10, AllowHalfOpen: true}
-	ev.Handler = FuncHandler{Open: func(c Conn) {
-		br, err := NewBlockingReader(c)
-		if err != nil {
-			copied <- err
-			return
-		}
-		go func() {
-			n, err := io.Copy(c, br)
-			if err == nil && n != int64(len(payload)) {
-				err = io.ErrShortWrite
-			}
-			copied <- err
-			bw, _ := NewBlockingWriter(c)
-			_ = bw.Flush()
-			_ = c.CloseWrite()
-		}()
-	}}
-	cli := dialServed(t, ev)
-	go func() {
-		_, _ = cli.Write(payload)
-		_ = cli.(*net.TCPConn).CloseWrite()
-	}()
-	got, err := io.ReadAll(cli)
-	if cerr := <-copied; cerr != nil {
-		t.Fatalf("io.Copy into the Conn: %v", cerr)
-	}
-	if err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("echo of %d bytes: got %d, %v", len(payload), len(got), err)
-	}
-}
 
-// BlockingConn.WriteTo, what io.Copy(bc, br) calls, moves the stream into the
-// Conn's own writer with backpressure, as BlockingReader.WriteTo does.
-func TestBlockingConnWriteToWaitsForRoom(t *testing.T) {
-	_, payload := patternFile(t, 2<<20)
-	copied := make(chan error, 1)
-	ev := &Events{MaxOutboundBuffered: 64 << 10, AllowHalfOpen: true}
-	ev.Handler = FuncHandler{Open: func(c Conn) {
-		br, err := NewBlockingReader(c)
-		if err != nil {
-			copied <- err
-			return
-		}
-		bc, err := NewBlockingConn(c)
-		if err != nil {
-			copied <- err
-			return
-		}
-		if bc.InternalWriter() == nil {
-			copied <- ErrUnsupported
-			return
-		}
-		_ = br
-		go func() {
-			n, err := bc.WriteTo(c)
-			if err == nil && n != int64(len(payload)) {
-				err = io.ErrShortWrite
-			}
-			copied <- err
-			_ = bc.Flush()
-			_ = c.CloseWrite()
-		}()
-	}}
-	cli := dialServed(t, ev)
-	go func() {
-		_, _ = cli.Write(payload)
-		_ = cli.(*net.TCPConn).CloseWrite()
-	}()
-	got, err := io.ReadAll(cli)
-	if cerr := <-copied; cerr != nil {
-		t.Fatalf("BlockingConn.WriteTo: %v", cerr)
-	}
-	if err != nil || !bytes.Equal(got, payload) {
-		t.Fatalf("echo of %d bytes: got %d, %v", len(payload), len(got), err)
-	}
-}

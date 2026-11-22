@@ -82,62 +82,8 @@ func startAuthServer(t *testing.T, handler Handler, authorize func(*http.Request
 	return addr
 }
 
-func dialAuth(t *testing.T, dialer *Dialer, addr string) (*Client, error) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), testIOTimeout())
-	defer cancel()
-	return dialer.DialClient(ctx, "ws://"+addr+"/")
-}
 
-func TestAuthorizeRejectionReachesClient(t *testing.T) {
-	for _, backendPath := range []string{"native", "net/http"} {
-		t.Run(backendPath, func(t *testing.T) {
-			recorder := newAuthRecorder()
-			var addr string
-			if backendPath == "native" {
-				addr = startAuthServer(t, recorder, tokenAuthorize)
-			} else {
-				server := NewServer(Options{Handler: recorder})
-				server.Authorize = tokenAuthorize
-				serveWithoutListener(t, server)
-				httpServer := httptest.NewServer(server)
-				t.Cleanup(httpServer.Close)
-				addr = strings.TrimPrefix(httpServer.URL, "http://")
-			}
-			dialer := &Dialer{Header: http.Header{"Authorization": {"Basic nope"}}}
-			t.Cleanup(func() {
-				_ = dialer.Close(nil)
-			})
-			_, err := dialAuth(t, dialer, addr)
-			var refused *HandshakeError
-			if !errors.As(err, &refused) {
-				t.Fatalf("DialClient error = %v, want a HandshakeError", err)
-			}
-			if refused.StatusCode != http.StatusUnauthorized || refused.Reason != "missing or bad token" || refused.Header.Get("Www-Authenticate") != "Bearer" {
-				t.Fatalf("refusal = %d %q %v", refused.StatusCode, refused.Reason, refused.Header)
-			}
-			time.Sleep(20 * time.Millisecond)
-			if n := recorder.count(); n != 0 {
-				t.Fatalf("a refused connection made %d server callbacks", n)
-			}
-		})
-	}
-}
 
-func TestAuthorizePlainErrorRefusesWith403(t *testing.T) {
-	addr := startAuthServer(t, newAuthRecorder(), func(*http.Request) (any, error) {
-		return nil, errors.New("no")
-	})
-	dialer := &Dialer{}
-	t.Cleanup(func() {
-		_ = dialer.Close(nil)
-	})
-	_, err := dialAuth(t, dialer, addr)
-	var refused *HandshakeError
-	if !errors.As(err, &refused) || refused.StatusCode != http.StatusForbidden {
-		t.Fatalf("DialClient error = %v, want a 403 HandshakeError", err)
-	}
-}
 
 func TestRequestHeaderPerDial(t *testing.T) {
 	recorder := newAuthRecorder()
@@ -201,33 +147,6 @@ func TestDialerRefusesReservedHeaders(t *testing.T) {
 	}
 }
 
-func TestAuthorizeSeesRemoteAddr(t *testing.T) {
-	remote := make(chan string, 4)
-	addr := startAuthServer(t, newAuthRecorder(), func(r *http.Request) (any, error) {
-		remote <- r.RemoteAddr
-		return nil, nil
-	})
-	dialer := &Dialer{}
-	t.Cleanup(func() {
-		_ = dialer.Close(nil)
-	})
-	client, err := dialAuth(t, dialer, addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = client.Close(1000, "")
-	}()
-	local := client.LocalAddr().String()
-	select {
-	case got := <-remote:
-		if got != local {
-			t.Fatalf("Authorize RemoteAddr = %q, want the peer's %q", got, local)
-		}
-	case <-time.After(testIOTimeout()):
-		t.Fatal("Authorize did not run")
-	}
-}
 
 func TestConnForwardsDeadlines(t *testing.T) {
 	raw := &writeProbeConn{}

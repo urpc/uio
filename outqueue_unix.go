@@ -93,11 +93,8 @@ type fileSegment struct {
 	offset   int64
 	remain   int64
 	dev, ino uint64 // the file's identity, to extend the range a later SendFile continues
-	// owner is the SendFileContext call that queued the range, which may
-	// withdraw it; 0 for SendFile, which never does.
-	owner uint64
 	// sending is the part of the range a sendfile(2) is reading now: a
-	// withdrawal leaves it queued, since it may be on the wire already.
+	// release leaves it queued, since it may be on the wire already.
 	sending int64
 	// reads marks a range sendfile(2) refused, sent with reads instead.
 	reads    bool

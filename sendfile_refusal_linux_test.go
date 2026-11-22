@@ -20,14 +20,11 @@ package uio
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"net"
 	"os"
-	"sync/atomic"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // appendOnly makes the connection's socket refuse sendfile(2) on Linux — the
@@ -39,105 +36,6 @@ func appendOnly(c Conn) {
 	_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFL, flags|syscall.O_APPEND)
 }
 
-// A socket sendfile(2) refuses still gets its file: the range is queued and
-// sent with reads, for SendFile, for a BlockingWriter's SendFileContext and
-// for io.Copy into one alike.
-func TestSendFileRefusedByTheKernelSendsWithReads(t *testing.T) {
-	path, data := writeTestFile(t, "refused", 8<<20)
-	t.Run("sendfile", func(t *testing.T) {
-		sent := make(chan error, 1)
-		got := servePair(t, &Events{}, 16<<10, func(c Conn) {
-			appendOnly(c)
-			f, err := os.Open(path)
-			if err != nil {
-				sent <- err
-				return
-			}
-			defer f.Close()
-			awaitOpened(c)
-			n, err := SendFile(c, f, 0, -1)
-			if err == nil && n != int64(len(data)) {
-				err = io.ErrShortWrite
-			}
-			sent <- err
-			_ = c.Close()
-		}, func(cli net.Conn) []byte {
-			b, _ := io.ReadAll(cli)
-			return b
-		})
-		if err := <-sent; err != nil {
-			t.Fatalf("SendFile = %v", err)
-		}
-		if !bytes.Equal(got, data) {
-			t.Fatalf("the peer got %d bytes, want the %d-byte file", len(got), len(data))
-		}
-	})
-	t.Run("blocking", func(t *testing.T) {
-		sent := make(chan error, 1)
-		got := servePair(t, &Events{}, 16<<10, func(c Conn) {
-			appendOnly(c)
-			f, err := os.Open(path)
-			if err != nil {
-				sent <- err
-				return
-			}
-			defer f.Close()
-			bw, err := NewBlockingWriter(c, WithBufferSize(256<<10))
-			if err != nil {
-				sent <- err
-				return
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			n, err := bw.SendFileContext(ctx, f, 0, -1)
-			if err == nil && n != int64(len(data)) {
-				err = io.ErrShortWrite
-			}
-			sent <- err
-			_ = c.Close()
-		}, func(cli net.Conn) []byte {
-			b, _ := io.ReadAll(cli)
-			return b
-		})
-		if err := <-sent; err != nil {
-			t.Fatalf("SendFileContext = %v", err)
-		}
-		if !bytes.Equal(got, data) {
-			t.Fatalf("the peer got %d bytes, want the %d-byte file", len(got), len(data))
-		}
-	})
-	t.Run("io.Copy", func(t *testing.T) {
-		sent := make(chan error, 1)
-		var copied atomic.Int64
-		got := servePair(t, &Events{}, 16<<10, func(c Conn) {
-			appendOnly(c)
-			f, err := os.Open(path)
-			if err != nil {
-				sent <- err
-				return
-			}
-			defer f.Close()
-			bw, err := NewBlockingWriter(c, WithBufferSize(256<<10))
-			if err != nil {
-				sent <- err
-				return
-			}
-			n, err := io.Copy(bw, f)
-			copied.Store(n)
-			sent <- err
-			_ = c.Close()
-		}, func(cli net.Conn) []byte {
-			b, _ := io.ReadAll(cli)
-			return b
-		})
-		if err := <-sent; err != nil {
-			t.Fatalf("io.Copy = %v", err)
-		}
-		if copied.Load() != int64(len(data)) || !bytes.Equal(got, data) {
-			t.Fatalf("io.Copy moved %d bytes; the peer got %d of %d", copied.Load(), len(got), len(data))
-		}
-	})
-}
 
 // A file that cannot be read fails the SendFile before it is queued, whether
 // or not something else is queued, and the connection outlives it.

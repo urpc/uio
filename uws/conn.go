@@ -46,10 +46,9 @@ type Conn struct {
 	assembler   *frame.Assembler // retained only while a fragmented message is open
 	compression *compressionState
 
-	opened      atomic.Bool
-	closed      atomic.Bool
-	closing     atomic.Bool
-	hasBlocking bool // turn-owned flag: true once upgraded via NewBlockingConn or DialClient
+	opened  atomic.Bool
+	closed  atomic.Bool
+	closing atomic.Bool
 
 	readFrames int32 // frames delivered in the current read round
 	// round is non-zero (roundBatching) while a multi-frame read round batches
@@ -215,7 +214,6 @@ type connMetadata struct {
 	// The transport pauses of the application and of the reply watermark,
 	// allocated when a pause is first needed.
 	readPauses  atomic.Pointer[connReadPauses]
-	blocking    atomic.Pointer[BlockingConn]
 	mu          sync.Mutex
 	protocol    string
 	closeErr    error

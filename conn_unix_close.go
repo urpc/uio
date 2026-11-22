@@ -139,7 +139,7 @@ func (conn *fdConn) CloseWrite() error {
 	}
 	conn.writeState.Or(writeShutFlag)
 	conn.submitMu.Unlock()
-	conn.notifyBlockWriteSpace()
+	conn.notifyWriteSpace()
 	conn.scheduleIO(ioEventShutWrite)
 	return nil
 }
@@ -180,15 +180,6 @@ func (conn *fdConn) shutWrite() {
 		return
 	}
 	conn.closeIfEnded()
-}
-
-func (conn *fdConn) peekDeferredCloseCause() error {
-	conn.submitMu.Lock()
-	defer conn.submitMu.Unlock()
-	if conn.close.deferred == nil {
-		return nil
-	}
-	return conn.close.deferred.cause
 }
 
 func (conn *fdConn) takeDeferredCloseCause() error {
@@ -267,7 +258,6 @@ func (conn *fdConn) closeGracefully(cause error) error {
 	conn.setDeferredCloseLocked(cause)
 	pending := conn.pending.Load()
 	conn.submitMu.Unlock()
-	conn.notifyBlockClose(cause)
 	if pending == 0 {
 		conn.escalateDrain()
 		return nil
@@ -345,7 +335,6 @@ func (conn *fdConn) closeWithCause(err error) error {
 	}
 	conn.setDeferredCloseLocked(err)
 	conn.submitMu.Unlock()
-	conn.notifyBlockClose(err)
 	conn.stopDrainTimer()
 	conn.routeClose()
 	return nil
@@ -436,10 +425,6 @@ func (conn *fdConn) teardown(cause error) (error, bool) {
 			}
 		}()
 		if zc := conn.loadZeroCopy(); zc != nil {
-			// A splice(2) in progress counts what it reads inside the gate:
-			// close the gate first, so nothing is read after the report.
-			zc.closeSpliceGate()
-			conn.reportUnread(zc)
 			conn.reportUnwritten(zc)
 		}
 		if !conn.writeFailed() {
@@ -521,11 +506,6 @@ func (conn *fdConn) releaseResources(cause, flushErr error) error {
 			conn.releaseSocket()
 			conn.loop.forget(conn)
 		} else {
-			if zc := conn.loadZeroCopy(); zc != nil {
-				// A blocking SpliceTo may be in a splice(2) on the socket: the
-				// descriptor closes once it left, never under it.
-				zc.spliceGate.retire()
-			}
 			conn.loop.forget(conn)
 			if !conn.closesOffTurn() || !conn.loop.deferClose(int(conn.fd)) {
 				_ = syscall.Close(int(conn.fd))
@@ -541,7 +521,6 @@ func (conn *fdConn) releaseResources(cause, flushErr error) error {
 	conn.inbound.Reset()
 	conn.inboundTail = nil
 	conn.pending.Store(0)
-	conn.notifyBlockClose(finalErr)
 	return finalErr
 }
 

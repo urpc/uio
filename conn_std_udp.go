@@ -30,8 +30,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-
-	"github.com/urpc/uio/internal/blockio"
 )
 
 func (fc *fdConn) moreInUDPBatch() bool { return false }
@@ -152,9 +150,9 @@ func peerKey(addr netip.AddrPort) netip.AddrPort {
 // first runs it there instead.
 func (fc *fdConn) dialPeerContext(ctx context.Context, addr netip.AddrPort, userdata any) (Conn, error) {
 	layered := fc.entry != nil && !fc.entry.directConsumer
-	if layered && blockio.OnTurn() {
-		// Opening the stack waits for the peer's open turn; running on a turn
-		// or loop would wait for itself, as the blocking write APIs refuse.
+	if layered && (fc.InOwnTurn() || fc.readLoopOwner.Load() == currentGoroutineID()) {
+		// Opening the stack waits for the peer's open turn, which runs on this
+		// server's read loop; dialing from that goroutine would wait for itself.
 		return nil, ErrDialOnEventLoop
 	}
 	// The open joins the lifecycle before the peer is visible to any cleanup,
@@ -206,8 +204,6 @@ func (fc *fdConn) dialPeerContext(ctx context.Context, addr netip.AddrPort, user
 	fc.udp.peers[rAddr] = child
 	fc.mux.Unlock()
 	go func() {
-		blockio.EnterTurn()
-		defer blockio.LeaveTurn()
 		defer events.callbackWG.Done()
 		child.openOnReader()
 	}()
@@ -248,6 +244,7 @@ func (fc *fdConn) writeToPeer(b []byte, addr netip.AddrPort) (int, error) {
 // readUDPLoop owns a connected UDP socket. A datagram is borrowed for one
 // callback and always discarded before the next blocking read.
 func (fc *fdConn) readUDPLoop() {
+	fc.readLoopOwner.Store(currentGoroutineID())
 	defer fc.events().callbackWG.Done()
 
 	holder := fc.events().readPool.Get()
@@ -292,9 +289,8 @@ func (fc *fdConn) readUDPLoop() {
 // listenUDP owns the shared packet socket and logical peer map. Each packet is
 // borrowed for one callback and discarded before the receive buffer is reused.
 func (fc *fdConn) listenUDP() error {
-	blockio.EnterTurn()
-	defer blockio.LeaveTurn()
 	// UDP peer callbacks all run on this listener goroutine.
+	fc.readLoopOwner.Store(currentGoroutineID())
 	defer fc.events().callbackWG.Done()
 
 	holder := fc.events().readPool.Get()

@@ -21,7 +21,6 @@ package uio
 import (
 	"errors"
 
-	"github.com/urpc/uio/internal/blockio"
 	"github.com/urpc/uio/internal/bytebuf"
 )
 
@@ -32,10 +31,10 @@ import (
 type Buffer = bytebuf.Buffer
 
 // SharedBuffer holds an immutable, read-only byte payload that can be sent to
-// many connections via [WriteShared] or [BlockingWriter.WriteShared] without
-// copying payload bytes or allocating per connection. Call [SharedBuffer.Release]
-// once the broadcast loop finishes; the underlying pooled storage returns to
-// the pool automatically after all in-flight connection sends complete.
+// many connections via [WriteShared] without copying payload bytes or
+// allocating per connection. Call [SharedBuffer.Release] once the broadcast
+// loop finishes; the underlying pooled storage returns to the pool
+// automatically after all in-flight connection sends complete.
 type SharedBuffer = bytebuf.SharedBuffer
 
 // AcquireBuffer returns an empty pooled buffer with at least capacity bytes of
@@ -80,31 +79,15 @@ func WriteShared(conn Lower, sb *SharedBuffer) (int, error) {
 	return n, err
 }
 
-// TryWriteOwned submits buffer to conn without blocking even when
-// Events.BlockingWrite is enabled. If conn's outbound window is full or a
-// BlockingWriter is currently contended/parked on conn, it returns
-// ErrOutboundOverflow without releasing buffer so the caller can fall back to
-// BlockingWriter.WriteOwnedContext.
+// TryWriteOwned submits buffer to conn without blocking. If conn's outbound
+// queue is full it returns ErrOutboundOverflow without releasing buffer, so the
+// caller can retry or release it.
 func TryWriteOwned(conn Conn, buffer *Buffer) (int, error) {
 	if fdc, ok := conn.(*fdConn); ok {
-		if !fdc.hasBlockWriter() {
-			return fdc.writeOwnedNonBlocking(buffer)
-		}
-		n, err := fdc.ensureBlockWriter().TryWriteOwned(buffer)
-		if err == blockio.ErrOverflow {
-			return n, ErrOutboundOverflow
-		}
-		return n, err
+		return fdc.writeOwnedNonBlocking(buffer)
 	}
 	if ln, ok := conn.(*layerNode); ok {
-		if st := ln.stack.block.Load(); st == nil || !st.HasWriter() {
-			return ln.writeOwnedPreservePartial(buffer)
-		}
-		n, err := ln.ensureBlockWriter().TryWriteOwned(buffer)
-		if err == blockio.ErrOverflow {
-			return n, ErrOutboundOverflow
-		}
-		return n, err
+		return ln.writeOwnedPreservePartial(buffer)
 	}
 	ReleaseBuffer(buffer)
 	return 0, ErrUnsupported

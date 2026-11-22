@@ -37,12 +37,6 @@ func (ev *Events) onRead(fdc *fdConn) error {
 		return nil
 	}
 	fdc.consumerStarts()
-	if fdc.entry.directConsumer && fdc.hasPullReader() {
-		started := fdc.beginInboundCallback()
-		fdc.pumpBlockReader()
-		fdc.endInboundCallback(started)
-		return nil
-	}
 	if onRead := fdc.callbacks().onRead; onRead != nil {
 		return onRead(fdc)
 	}
