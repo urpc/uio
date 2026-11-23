@@ -51,7 +51,7 @@ type Options struct {
 	Executor uio.Executor
 
 	// Limits (zero uses the default).
-	MaxHeaderBytes int   // head section size cap; default 64 KiB
+	MaxHeaderBytes int   // head section size cap, and a chunked body's trailer section's; default 64 KiB
 	MaxHeaderCount int   // header field count cap; default 100
 	MaxBodyBytes   int64 // request body cap; default 8 MiB
 	MaxConns       int   // concurrent connection cap; 0 = unlimited

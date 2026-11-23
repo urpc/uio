@@ -256,15 +256,62 @@ func forbiddenTrailer(key []byte) bool {
 	return false
 }
 
-// validChunkedTrailers reports whether the trailer section of a complete chunked
-// body (buf) passes checkTrailerLine, so a malformed or forbidden trailer is
-// refused with 400 before the handler runs rather than mid-body.
-func validChunkedTrailers(buf []byte) bool {
-	off := 0
+// validTrailerSection reports whether every field of a complete trailer
+// section, through its final empty line, passes checkTrailerLine, so a
+// malformed or forbidden trailer is refused with 400 before the handler runs
+// rather than mid-body.
+func validTrailerSection(sec []byte) bool {
 	for {
+		j := bytes.Index(sec, crlf)
+		if j < 0 {
+			return false
+		}
+		if j == 0 {
+			return true
+		}
+		if checkTrailerLine(sec[:j]) != nil {
+			return false
+		}
+		sec = sec[j+2:]
+	}
+}
+
+// maxChunkLine bounds a chunk-size line, extensions included, as net/http's
+// chunked reader does: a walk resumes at the start of an incomplete line, so an
+// unbounded one would be searched again on every arrival.
+const maxChunkLine = 4096
+
+// chunkScan tells when a chunked request body has fully arrived. It walks the
+// body as it comes and resumes where the last walk stopped: the buffer only
+// grows at its end, so a body of many small chunks is walked once rather than
+// once per arrival. Rescanning from the start made 1.3 million one-byte chunks
+// — 7.4 MiB, under the default MaxBodyBytes — cost the connection's turn
+// half a minute.
+type chunkScan struct {
+	off      int // first byte not yet walked: a chunk-size line, or a trailer line once trailers is set
+	trailers int // start of the trailer section once the last chunk was walked; 0 until then
+}
+
+// advance walks buf, the chunked body received so far, from where the last walk
+// stopped. done reports the last chunk and the trailer section's final CRLF both
+// in, and end the body's length. Malformed framing never completes, so the body
+// timeout ends the request as it does a slow body; a line past its bound fails
+// at once: ErrChunked for a chunk-size line longer than maxChunkLine,
+// ErrHeaderTooLarge for a trailer section longer than maxTrailer.
+func (s *chunkScan) advance(buf []byte, maxTrailer int) (end int, done bool, err error) {
+	off := s.off
+	defer func() { s.off = off }()
+	for s.trailers == 0 {
 		i := bytes.Index(buf[off:], crlf)
 		if i < 0 {
-			return false
+			// The line so far, less a final CR, is already too long.
+			if len(buf)-off > maxChunkLine+1 {
+				return 0, false, ErrChunked
+			}
+			return 0, false, nil
+		}
+		if i > maxChunkLine {
+			return 0, false, ErrChunked
 		}
 		line := buf[off : off+i]
 		if ext := bytes.IndexByte(line, ';'); ext >= 0 {
@@ -272,72 +319,38 @@ func validChunkedTrailers(buf []byte) bool {
 		}
 		size, ok := parseHex(line)
 		if !ok {
-			return false
+			return 0, false, nil
 		}
-		off += i + 2
+		data := off + i + 2
 		if size == 0 {
+			off = data
+			s.trailers = data
 			break
 		}
-		if int64(len(buf)-off) < size+2 {
-			return false
+		if int64(len(buf)-data) < size+2 {
+			return 0, false, nil
 		}
-		off += int(size) + 2
+		// The chunk data must be followed by CRLF (RFC 9112 §7.1); a malformed
+		// terminator is not a complete chunk.
+		if buf[data+int(size)] != '\r' || buf[data+int(size)+1] != '\n' {
+			return 0, false, nil
+		}
+		off = data + int(size) + 2
 	}
 	for {
 		j := bytes.Index(buf[off:], crlf)
 		if j < 0 {
-			return false
-		}
-		line := buf[off : off+j]
-		off += j + 2
-		if len(line) == 0 {
-			return true
-		}
-		if checkTrailerLine(line) != nil {
-			return false
-		}
-	}
-}
-
-// chunkedComplete scans buf (the inbound chunked body) for the terminating
-// 0-chunk + trailers + final CRLF, returning the total encoded byte length.
-// ok is false while the body is incomplete. It does not mutate buf.
-func chunkedComplete(buf []byte) (int, bool) {
-	off := 0
-	for {
-		i := bytes.Index(buf[off:], crlf)
-		if i < 0 {
-			return 0, false
-		}
-		line := buf[off : off+i]
-		if ext := bytes.IndexByte(line, ';'); ext >= 0 {
-			line = line[:ext]
-		}
-		size, ok := parseHex(line)
-		if !ok {
-			return 0, false
-		}
-		off += i + 2
-		if size == 0 {
-			for {
-				j := bytes.Index(buf[off:], crlf)
-				if j < 0 {
-					return 0, false
-				}
-				off += j + 2
-				if j == 0 {
-					return off, true
-				}
+			if len(buf)-s.trailers > maxTrailer {
+				return 0, false, ErrHeaderTooLarge
 			}
+			return 0, false, nil
 		}
-		if int64(len(buf)-off) < size+2 {
-			return 0, false
+		off += j + 2
+		if off-s.trailers > maxTrailer {
+			return 0, false, ErrHeaderTooLarge
 		}
-		// The chunk data must be followed by CRLF (RFC 9112 §7.1); a malformed
-		// terminator is not a complete chunk.
-		if buf[off+int(size)] != '\r' || buf[off+int(size)+1] != '\n' {
-			return 0, false
+		if j == 0 {
+			return off, true, nil
 		}
-		off += int(size) + 2
 	}
 }

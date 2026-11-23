@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"strings"
 	"testing"
 )
@@ -50,7 +51,7 @@ func TestParseHex(t *testing.T) {
 	}
 }
 
-func TestChunkedComplete(t *testing.T) {
+func TestChunkScan(t *testing.T) {
 	cases := []struct {
 		name string
 		buf  string
@@ -64,18 +65,223 @@ func TestChunkedComplete(t *testing.T) {
 		{"incomplete-no-zero", "5\r\nhello\r\n", false},
 		{"incomplete-trailer", "5\r\nhello\r\n0\r\nX-T: v\r\n", false},
 		{"empty-body", "0\r\n\r\n", true},
+		{"bad-size", "5x\r\nhello\r\n0\r\n\r\n", false},
+		{"bad-data-terminator", "5\r\nhelloXX0\r\n\r\n", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			n, ok := chunkedComplete([]byte(c.buf))
-			if ok != c.ok {
-				t.Fatalf("chunkedComplete(%q) ok=%v want %v", c.buf, ok, c.ok)
+			// At once, and then a byte at a time: the walk must reach the same
+			// conclusion whichever way the body arrives.
+			var whole chunkScan
+			end, done, err := whole.advance([]byte(c.buf), 1<<10)
+			if err != nil || done != c.ok || (done && end != len(c.buf)) {
+				t.Fatalf("advance(%q) = %d,%v,%v want ok=%v end=%d", c.buf, end, done, err, c.ok, len(c.buf))
 			}
-			if ok && n != len(c.buf) {
-				t.Fatalf("chunkedComplete(%q) = %d want %d", c.buf, n, len(c.buf))
+			var bytewise chunkScan
+			for k := 1; k <= len(c.buf); k++ {
+				end, done, err = bytewise.advance([]byte(c.buf[:k]), 1<<10)
+				if err != nil || done {
+					break
+				}
+			}
+			if err != nil || done != c.ok || (done && end != len(c.buf)) {
+				t.Fatalf("bytewise advance(%q) = %d,%v,%v want ok=%v end=%d", c.buf, end, done, err, c.ok, len(c.buf))
 			}
 		})
 	}
+}
+
+// chunkedCompleteOracle is the rescanning completeness check chunkScan
+// replaced, kept as the reference its conclusions must match: it walks the
+// whole prefix every time, with no bound on a line.
+func chunkedCompleteOracle(buf []byte) (int, bool) {
+	off := 0
+	for {
+		i := bytes.Index(buf[off:], crlf)
+		if i < 0 {
+			return 0, false
+		}
+		line := buf[off : off+i]
+		if ext := bytes.IndexByte(line, ';'); ext >= 0 {
+			line = line[:ext]
+		}
+		size, ok := parseHex(line)
+		if !ok {
+			return 0, false
+		}
+		off += i + 2
+		if size == 0 {
+			for {
+				j := bytes.Index(buf[off:], crlf)
+				if j < 0 {
+					return 0, false
+				}
+				off += j + 2
+				if j == 0 {
+					return off, true
+				}
+			}
+		}
+		if int64(len(buf)-off) < size+2 {
+			return 0, false
+		}
+		if buf[off+int(size)] != '\r' || buf[off+int(size)+1] != '\n' {
+			return 0, false
+		}
+		off += int(size) + 2
+	}
+}
+
+// checkChunkScan feeds buf to a chunkScan in prefixes step bytes apart and
+// compares every conclusion with the oracle's on the same prefix. A walk may
+// fail only where the oracle has no bound: a chunk-size line longer than
+// maxChunkLine, or a trailer section longer than maxTrailer.
+func checkChunkScan(t *testing.T, buf []byte, step, maxTrailer int) {
+	t.Helper()
+	var s chunkScan
+	for k := min(step, len(buf)); ; k = min(k+step, len(buf)) {
+		end, done, err := s.advance(buf[:k], maxTrailer)
+		switch err {
+		case nil:
+		case ErrChunked:
+			// s.off is where the failing line starts.
+			i := bytes.Index(buf[s.off:k], crlf)
+			if !(i > maxChunkLine || (i < 0 && k-s.off > maxChunkLine+1)) {
+				t.Fatalf("prefix %d of %q: ErrChunked with the chunk-size line at %d within bounds", k, buf, s.off)
+			}
+			return
+		case ErrHeaderTooLarge:
+			if s.trailers == 0 || k-s.trailers <= maxTrailer {
+				t.Fatalf("prefix %d of %q: ErrHeaderTooLarge with the trailer section within bounds", k, buf)
+			}
+			return
+		default:
+			t.Fatalf("prefix %d of %q: unexpected error %v", k, buf, err)
+		}
+		oend, ook := chunkedCompleteOracle(buf[:k])
+		if done != ook || (done && end != oend) {
+			t.Fatalf("prefix %d of %q: walk %d,%v, oracle %d,%v", k, buf, end, done, oend, ook)
+		}
+		if done || k == len(buf) {
+			return
+		}
+	}
+}
+
+// Generated bodies — well formed, truncated, corrupted, with extensions and
+// trailers — reach the oracle's conclusions however they are split.
+func TestChunkScanMatchesOracle(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for n := range 3000 {
+		var b bytes.Buffer
+		for range rng.IntN(6) {
+			size := rng.IntN(40)
+			if size == 0 {
+				size = 1
+			}
+			fmt.Fprintf(&b, "%x", size)
+			if rng.IntN(4) == 0 {
+				b.WriteString(";ext=v")
+			}
+			b.WriteString("\r\n")
+			b.Write(bytes.Repeat([]byte{'a' + byte(n%26)}, size))
+			b.WriteString("\r\n")
+		}
+		b.WriteString("0\r\n")
+		for range rng.IntN(3) {
+			fmt.Fprintf(&b, "X-T%d: %s\r\n", n, strings.Repeat("v", rng.IntN(30)))
+		}
+		b.WriteString("\r\n")
+		if rng.IntN(3) == 0 {
+			b.WriteString("GET / HTTP/1.1\r\n") // a pipelined request behind the body
+		}
+		buf := b.Bytes()
+		switch rng.IntN(4) {
+		case 0: // truncated
+			buf = buf[:rng.IntN(len(buf)+1)]
+		case 1: // one byte corrupted
+			buf[rng.IntN(len(buf))] = byte(rng.IntN(256))
+		}
+		for _, step := range []int{1, 2, 3, 7, 64, len(buf) + 1} {
+			checkChunkScan(t, buf, max(step, 1), 1+rng.IntN(64))
+		}
+	}
+}
+
+// The walk resumes where it stopped: across a body of a million one-byte
+// chunks arriving 64 KiB at a time, the bytes it examines stay within twice the
+// body, where rescanning from the start examined each prefix in full.
+func TestChunkScanWalksOnce(t *testing.T) {
+	var b bytes.Buffer
+	for range 1_000_000 {
+		b.WriteString("1\r\nX\r\n")
+	}
+	b.WriteString("0\r\n\r\n")
+	buf := b.Bytes()
+	var s chunkScan
+	examined := 0
+	for k := 64 << 10; ; k = min(k+64<<10, len(buf)) {
+		examined += k - s.off
+		end, done, err := s.advance(buf[:k], 1<<10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			if end != len(buf) {
+				t.Fatalf("end %d want %d", end, len(buf))
+			}
+			break
+		}
+		if k == len(buf) {
+			t.Fatal("never completed")
+		}
+	}
+	if examined > 2*len(buf) {
+		t.Fatalf("examined %d bytes of a %d-byte body", examined, len(buf))
+	}
+}
+
+// A chunk-size line is bounded whether or not its CRLF has arrived; a trailer
+// section is bounded by its own length.
+func TestChunkScanBounds(t *testing.T) {
+	long := "5;" + strings.Repeat("x", maxChunkLine) + "\r\nhello\r\n0\r\n\r\n"
+	var s chunkScan
+	if _, _, err := s.advance([]byte(long), 1<<10); err != ErrChunked {
+		t.Fatalf("complete overlong line: %v", err)
+	}
+	s = chunkScan{}
+	if _, _, err := s.advance([]byte(long[:maxChunkLine+2]), 1<<10); err != ErrChunked {
+		t.Fatalf("incomplete overlong line: %v", err)
+	}
+	exact := "5;" + strings.Repeat("x", maxChunkLine-2) + "\r\nhello\r\n0\r\n\r\n"
+	s = chunkScan{}
+	if end, done, err := s.advance([]byte(exact), 1<<10); err != nil || !done || end != len(exact) {
+		t.Fatalf("line at the bound: %d,%v,%v", end, done, err)
+	}
+	trailer := "1\r\nX\r\n0\r\nX-A: " + strings.Repeat("a", 100) + "\r\n\r\n"
+	s = chunkScan{}
+	if _, _, err := s.advance([]byte(trailer), 64); err != ErrHeaderTooLarge {
+		t.Fatalf("long trailer section: %v", err)
+	}
+	s = chunkScan{}
+	if end, done, err := s.advance([]byte(trailer), 1<<10); err != nil || !done || end != len(trailer) {
+		t.Fatalf("trailer section within bound: %d,%v,%v", end, done, err)
+	}
+}
+
+func FuzzChunkScan(f *testing.F) {
+	for _, seed := range []string{
+		"5\r\nhello\r\n0\r\n\r\n",
+		"5;ext=val\r\nhello\r\n6\r\n world\r\n0\r\nX-T: v\r\n\r\n",
+		"5\r\nhel",
+		"0\r\n\r\nGET / HTTP/1.1\r\n",
+		"5x\r\nhello\r\n0\r\n\r\n",
+	} {
+		f.Add([]byte(seed), uint8(1), uint8(16))
+	}
+	f.Fuzz(func(t *testing.T, buf []byte, step, maxTrailer uint8) {
+		checkChunkScan(t, buf, int(step)+1, int(maxTrailer)+1)
+	})
 }
 
 // A chunked request with extensions and trailers: body decodes, trailer captured.
@@ -121,6 +327,67 @@ func TestChunkedManySmallChunks(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != want {
 		t.Fatalf("body = %q want %q", body, want)
+	}
+}
+
+// A body of many one-byte chunks arrives whole: the completeness walk resumes
+// where it stopped rather than rescanning every chunk on each arrival.
+func TestChunkedTinyChunks(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil {
+			w.WriteHeader(StatusBadRequest)
+			return
+		}
+		fmt.Fprintf(w, "%d", n)
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+	const chunks = 100_000
+	var b bytes.Buffer
+	b.WriteString("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+	for range chunks {
+		b.WriteString("1\r\nX\r\n")
+	}
+	b.WriteString("0\r\n\r\n")
+	go func() { _, _ = c.Write(b.Bytes()) }()
+	resp := readResp(t, br, "POST")
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(body) != fmt.Sprint(chunks) {
+		t.Fatalf("status %d body %q, want 200 %d", resp.StatusCode, body, chunks)
+	}
+}
+
+// A chunk-size line longer than maxChunkLine is refused with 400, whether its
+// CRLF arrived or the line is still going.
+func TestChunkSizeLineTooLong(t *testing.T) {
+	ext := strings.Repeat("x", maxChunkLine)
+	for _, tail := range []string{
+		"5;" + ext + "\r\nhello\r\n0\r\n\r\n", // complete
+		"5;" + ext,                            // no CRLF yet
+	} {
+		addr := startServer(t, echoHandler(), Options{})
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n%s", tail)
+		resp := readResp(t, br, "POST")
+		io.ReadAll(resp.Body)
+		if resp.StatusCode != 400 {
+			t.Fatalf("status = %d, want 400 (chunk-size line of %d bytes)", resp.StatusCode, len(tail))
+		}
+	}
+}
+
+// A trailer section longer than MaxHeaderBytes is refused with 431, as an
+// oversized head is.
+func TestChunkedTrailerTooLarge(t *testing.T) {
+	addr := startServer(t, echoHandler(), Options{MaxHeaderBytes: 1024})
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"+
+		"4\r\nabcd\r\n0\r\nX-Checksum: %s\r\n\r\n", strings.Repeat("a", 2048))
+	resp := readResp(t, br, "POST")
+	io.ReadAll(resp.Body)
+	if resp.StatusCode != 431 {
+		t.Fatalf("status = %d, want 431 (trailer section over MaxHeaderBytes)", resp.StatusCode)
 	}
 }
 

@@ -103,7 +103,7 @@ read when the server starts.
 | --- | --- | --- |
 | `Handler` | nil | The request handler. nil answers 404. Convert a `net/http.Handler` with `AdaptHandler`. |
 | `Executor` | nil | Runs each handler as a task off the turn (async), streaming the body with backpressure; nil runs handlers inline. Use `uio.NewExecutor`. |
-| `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers); larger is answered 431. |
+| `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers), and the cap on a chunked body's trailer section; larger is answered 431. |
 | `MaxHeaderCount` | 100 | Header field count cap; more is answered 431. |
 | `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared or chunked body is answered 413. |
 | `MaxConns` | 0 | Concurrent connection cap; 0 is unlimited. A connection past the cap is refused at accept. |
@@ -277,6 +277,8 @@ runs (RFC 9112 §6):
 - Trailer fields are validated like headers (token name, no obs-fold,
   control-free value) and framing fields such as `Content-Length` and
   `Transfer-Encoding` are forbidden in trailers → 400.
+- A chunk-size line, extensions included, longer than 4 KiB → 400; a trailer
+  section longer than `MaxHeaderBytes` → 431.
 - An unknown `Expect` → 417; `Expect` on HTTP/1.0 is ignored (no 1xx to a 1.0
   client).
 

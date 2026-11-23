@@ -68,6 +68,7 @@ type httpConn struct {
 	rw        responseWriter
 	respBuf   []byte // pooled response head buffer
 	body      bodyReader
+	chunks    chunkScan // how far a chunked body's arrival has been walked
 	lim       limits
 	maxBody   int64
 	remote    netip.AddrPort
@@ -374,6 +375,7 @@ func (hc *httpConn) startRequest() error {
 
 	if hc.req.Chunked {
 		hc.state = stateBody
+		hc.chunks = chunkScan{}
 		return nil
 	}
 	if hc.req.ContentLength > 0 {
@@ -412,10 +414,20 @@ func (hc *httpConn) bodyReady() (bool, error) {
 			return false, nil // wait for room
 		}
 		buf := hc.conn.PeekChunk()
-		if _, ok := chunkedComplete(buf); !ok {
+		end, done, err := hc.chunks.advance(buf, hc.lim.maxHeaderBytes)
+		switch {
+		case err == ErrHeaderTooLarge:
+			hc.srv.stats.rejected.Add(1)
+			hc.replyError(StatusHeaderTooLarge)
+			return false, err
+		case err != nil:
+			hc.srv.stats.protocolErrors.Add(1)
+			hc.replyError(StatusBadRequest)
+			return false, err
+		case !done:
 			return false, nil
 		}
-		if !validChunkedTrailers(buf) {
+		if !validTrailerSection(buf[hc.chunks.trailers:end]) {
 			hc.replyError(StatusBadRequest)
 			return false, ErrBadRequest
 		}
