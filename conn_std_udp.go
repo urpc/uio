@@ -259,10 +259,10 @@ func (fc *fdConn) readUDPLoop() {
 			return
 		}
 
-		fc.callbackMu.Lock()
+		fc.lockCallback()
 		if fc.isClosing() {
 			// OnClose may already have run; see readLoop.
-			fc.callbackMu.Unlock()
+			fc.unlockCallback()
 			return
 		}
 		fc.inboundTail = buffer[:n]
@@ -274,7 +274,7 @@ func (fc *fdConn) readUDPLoop() {
 		started := fc.beginInboundCallback()
 		if err = fc.events().onRead(fc); nil != err {
 			fc.endInboundCallback(started)
-			fc.callbackMu.Unlock()
+			fc.unlockCallback()
 			// close on error.
 			fc.events().closeConn(fc, err)
 			break
@@ -283,7 +283,7 @@ func (fc *fdConn) readUDPLoop() {
 		// drop unread udp packet.
 		_, _ = fc.Discard(-1)
 		fc.endInboundCallback(started)
-		fc.callbackMu.Unlock()
+		fc.unlockCallback()
 	}
 }
 
@@ -329,7 +329,7 @@ func (fc *fdConn) listenUDP() error {
 		if udpConn == nil {
 			continue
 		}
-		udpConn.callbackMu.Lock()
+		udpConn.lockCallback()
 		// The open a new peer owes — or the one DialPeer still owes, when the
 		// peer's datagram arrived before its opener — runs here, once.
 		if !udpConn.opened {
@@ -341,7 +341,7 @@ func (fc *fdConn) listenUDP() error {
 		if udpConn.isClosing() {
 			// The peer closed while this packet waited for its callback
 			// mutex, and OnClose may already have run.
-			udpConn.callbackMu.Unlock()
+			udpConn.unlockCallback()
 			continue
 		}
 		udpConn.inboundTail = buffer[:n]
@@ -356,7 +356,7 @@ func (fc *fdConn) listenUDP() error {
 		// drop unread udp packet.
 		_, _ = udpConn.Discard(-1)
 		udpConn.endInboundCallback(started)
-		udpConn.callbackMu.Unlock()
+		udpConn.unlockCallback()
 
 		if nil != err {
 			// close udp connection

@@ -2050,8 +2050,8 @@ func TestDialerConcurrentDials(t *testing.T) {
 		ev.Handler = FuncHandler{Open: func(Conn) {
 		}, Read: func(c Conn) error {
 			payload := c.PeekChunk()
-			_, _ = c.Discard(len(payload))
 			_, err := c.Write(payload)
+			_, _ = c.Discard(len(payload))
 			return err
 		}, Close: func(Conn, error) {
 		}}
@@ -2779,17 +2779,69 @@ func TestLayerInputReservationAndCloseState(t *testing.T) {
 }
 
 func TestLargeLayerDeliveryReleasesConsumedStorage(t *testing.T) {
+	for _, size := range []int{16 << 10, 256<<10 + 1} {
+		c := contractStack(&contractTransport{}, FuncHandler{}, passThroughHandler{})
+		top := c.topConn().(*layerNode)
+		up := layerUpper{top}
+		room := up.Reserve(size)
+		copy(room, bytes.Repeat([]byte{'x'}, len(room)))
+		up.Commit(len(room))
+		if _, err := top.WriteTo(io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		if top.deliveryBuf != nil || top.delivered != nil || top.InboundBuffered() != 0 {
+			t.Fatalf("size=%d: fully consumed delivery retained storage", size)
+		}
+	}
+}
+
+func TestLayerDeliveryUncommittedReserveReleasedAtTurnEnd(t *testing.T) {
+	c := contractStack(&contractTransport{}, FuncHandler{}, reserveOnlyHandler{})
+	if err := c.turn(); err != nil {
+		t.Fatal(err)
+	}
+	top := c.topConn().(*layerNode)
+	if top.deliveryBuf != nil || top.delivered != nil || top.InboundBuffered() != 0 {
+		t.Fatal("uncommitted Reserve retained delivery storage after turn end")
+	}
+}
+
+type reserveOnlyHandler struct{ PassThrough }
+
+func (reserveOnlyHandler) OnRead(ctx LayerContext) error {
+	_ = ctx.Upper().Reserve(16 << 10)
+	return nil
+}
+
+func TestLayerDeliveryLazyCompactPreservesPartialStream(t *testing.T) {
 	c := contractStack(&contractTransport{}, FuncHandler{}, passThroughHandler{})
 	top := c.topConn().(*layerNode)
 	up := layerUpper{top}
-	room := up.Reserve(maxRetainedDelivery + 1)
-	copy(room, bytes.Repeat([]byte{'x'}, len(room)))
-	up.Commit(len(room))
-	if _, err := top.WriteTo(io.Discard); err != nil {
+	var want, got bytes.Buffer
+	chunk := make([]byte, 97)
+	readBuf := make([]byte, 83)
+	for i := range 200 {
+		for j := range chunk {
+			chunk[j] = byte((i*31 + j) & 0xff)
+		}
+		if _, err := up.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		want.Write(chunk)
+		n, err := top.Read(readBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got.Write(readBuf[:n])
+	}
+	if _, err := top.WriteTo(&got); err != nil {
 		t.Fatal(err)
 	}
-	if top.delivered != nil || top.InboundBuffered() != 0 {
-		t.Fatal("fully consumed large delivery retained its allocation")
+	if !bytes.Equal(got.Bytes(), want.Bytes()) {
+		t.Fatalf("stream mismatch: got %d bytes, want %d bytes", got.Len(), want.Len())
+	}
+	if top.deliveryBuf != nil || top.delivered != nil {
+		t.Fatal("drained delivery did not release pooled buffer")
 	}
 }
 
@@ -3686,9 +3738,10 @@ func (c *closedAbortTransport) Abort(error) error {
 }
 
 type turnEndPacketLayer struct {
-	turnEnds  atomic.Int32
-	deferSeen atomic.Bool
-	moreSeen  atomic.Bool
+	turnEnds       atomic.Int32
+	deferSeen      atomic.Bool
+	deferInTurnEnd atomic.Bool
+	moreSeen       atomic.Bool
 }
 
 func (l *turnEndPacketLayer) CarriesPackets() {}
@@ -3717,7 +3770,10 @@ func (h *turnEndPacketHandler) OnRead(ctx LayerContext) error {
 	return nil
 }
 
-func (h *turnEndPacketHandler) OnTurnEnd(LayerContext) {
+func (h *turnEndPacketHandler) OnTurnEnd(ctx LayerContext) {
+	if d, ok := ctx.(interface{ DeferTurnFlush() bool }); ok && d.DeferTurnFlush() {
+		h.layer.deferInTurnEnd.Store(true)
+	}
 	h.layer.turnEnds.Add(1)
 }
 
@@ -3777,8 +3833,8 @@ func TestPacketLayerTurnEndAndUDPCachedBatch(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("UDP burst received %d/120 bytes", recvBytes.Load())
 	}
-	if !pl.deferSeen.Load() || pl.turnEnds.Load() == 0 {
-		t.Fatalf("deferSeen=%v turnEnds=%d", pl.deferSeen.Load(), pl.turnEnds.Load())
+	if !pl.deferSeen.Load() || pl.deferInTurnEnd.Load() || pl.turnEnds.Load() == 0 {
+		t.Fatalf("deferSeen=%v deferInTurnEnd=%v turnEnds=%d", pl.deferSeen.Load(), pl.deferInTurnEnd.Load(), pl.turnEnds.Load())
 	}
 	if (socketLower{Conn: &contractTransport{}}).MorePacketsInBatch() {
 		t.Fatal("non-fdConn socketLower reported MorePacketsInBatch")

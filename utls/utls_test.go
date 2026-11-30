@@ -794,7 +794,7 @@ const testWait = 10 * time.Second
 
 const cleanupWait = 30 * time.Second
 
-func testCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
+func testCertificate(t testing.TB) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), crand.Reader)
 	if err != nil {
@@ -815,7 +815,7 @@ func testCertificate(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	return certificate, pool
 }
 
-func testConfigs(t *testing.T) (server *tls.Config, client *tls.Config) {
+func testConfigs(t testing.TB) (server *tls.Config, client *tls.Config) {
 	t.Helper()
 	certificate, pool := testCertificate(t)
 	return &tls.Config{Certificates: []tls.Certificate{certificate}}, &tls.Config{ServerName: "localhost", RootCAs: pool}

@@ -98,9 +98,13 @@ type layerNode struct {
 	woken       atomic.Bool // the consumer above scheduled a Wake; holds EOF while delivered > 0
 
 	// delivered is what the layer handed up that the layer above has not
-	// read, from at on; only the connection's turns touch it.
-	delivered []byte
-	at        int
+	// read, from at on; only the connection's turns touch deliveryBuf,
+	// delivered, and at. deliveryBuf is the pooled backing buffer when
+	// delivered came from bytebuf, returned as soon as the delivery drains or
+	// the stack closes so idle connections retain no delivery storage.
+	deliveryBuf *Buffer
+	delivered   []byte
+	at          int
 }
 
 // The two facts a write into a layer is admitted by; see layerNode.gate.
@@ -176,7 +180,9 @@ func (u layerUpper) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	l := u.l
-	l.compact()
+	if cap(l.delivered)-len(l.delivered) < len(p) {
+		l.ensureRoom(len(p))
+	}
 	l.delivered = append(l.delivered, p...)
 	return len(p), nil
 }
@@ -185,13 +191,8 @@ func (u layerUpper) End() { u.l.ended.Store(true) }
 
 func (u layerUpper) Reserve(n int) []byte {
 	l := u.l
-	l.compact()
-	if spare := cap(l.delivered) - len(l.delivered); spare < n {
-		// Grow by doubling, as append does: a layer that commits a little at
-		// a time copies what it holds a logarithmic number of times.
-		grown := make([]byte, len(l.delivered), max(len(l.delivered)+n, 2*cap(l.delivered)))
-		copy(grown, l.delivered)
-		l.delivered = grown
+	if n > 0 && cap(l.delivered)-len(l.delivered) < n {
+		l.ensureRoom(n)
 	}
 	return l.delivered[len(l.delivered):cap(l.delivered)]
 }
@@ -215,37 +216,71 @@ func (l *layerNode) waitingBelow() int {
 	return l.lower.InboundBuffered()
 }
 
-// maxRetainedDelivery is the most capacity a layer keeps for its next
-// delivery once everything delivered was read; a larger buffer, grown for a
-// burst, goes back to the heap.
-const maxRetainedDelivery = 256 << 10
-
-// reclaim drops a fully read delivery, so the next one reuses its capacity,
-// or frees it when a burst grew it large.
+// reclaim resets a fully consumed delivery. Inside an active turn the pooled
+// backing buffer stays exclusively owned until finishTurn releases empty
+// deliveries, avoiding mid-turn pool churn; outside a turn it is returned
+// immediately.
 func (l *layerNode) reclaim() {
-	if l.at > 0 && l.at == len(l.delivered) {
-		if cap(l.delivered) > maxRetainedDelivery {
-			l.delivered, l.at = nil, 0
+	if l.at == len(l.delivered) && (l.deliveryBuf != nil || l.delivered != nil) {
+		if l.stack.turnPhase.Load() == turnIdle {
+			l.releaseDelivery()
 			return
 		}
 		l.delivered, l.at = l.delivered[:0], 0
 	}
 }
 
-// compact moves what the layer above has not read to the front before the
-// layer delivers more, so a reader that always leaves a little unread — a
-// partial header, the start of a message — does not keep everything read
-// before it alive. It runs as the layer delivers, on its OnRead or
-// OnTimer, when no slice the layer above was lent is in use any more.
-func (l *layerNode) compact() {
-	if l.at == 0 {
+// releaseDelivery returns any pooled backing buffer and clears the delivery
+// view. Idempotent and safe on turns and close.
+func (l *layerNode) releaseDelivery() {
+	if buf := l.deliveryBuf; buf != nil {
+		l.deliveryBuf = nil
+		ReleaseBuffer(buf)
+	}
+	l.delivered = nil
+	l.at = 0
+}
+
+// ensureRoom guarantees at least need bytes of writable space past
+// len(l.delivered). It slides unread bytes down lazily — only when the tail
+// cannot fit need and at least half the buffer has been consumed — so steady
+// partial readers do not shift on every write while keeping copy cost
+// amortized O(1). Fresh and grown storage comes from bytebuf so drained
+// deliveries return their memory to the pool immediately. It runs as the layer
+// delivers, on its OnRead or OnTimer, when no slice the layer above was lent
+// is in use any more.
+func (l *layerNode) ensureRoom(need int) {
+	if need <= 0 || cap(l.delivered)-len(l.delivered) >= need {
 		return
 	}
-	n := copy(l.delivered, l.delivered[l.at:])
-	l.delivered, l.at = l.delivered[:n], 0
-	if n == 0 && cap(l.delivered) > maxRetainedDelivery {
-		l.delivered = nil
+	held := len(l.delivered) - l.at
+	if held == 0 {
+		if cap(l.delivered) >= need {
+			l.delivered, l.at = l.delivered[:0], 0
+			return
+		}
+		l.releaseDelivery()
+		buf := AcquireBuffer(need)
+		l.deliveryBuf = buf
+		l.delivered = buf.AvailableBuffer()
+		return
 	}
+	if l.at >= cap(l.delivered)/2 && held+need <= cap(l.delivered) {
+		n := copy(l.delivered, l.delivered[l.at:])
+		l.delivered, l.at = l.delivered[:n], 0
+		return
+	}
+	// Grow by doubling, as append does: a layer that commits a little at
+	// a time copies what it holds a logarithmic number of times.
+	want := max(held+need, 2*cap(l.delivered))
+	buf := AcquireBuffer(want)
+	dst := append(buf.AvailableBuffer(), l.delivered[l.at:]...)
+	if old := l.deliveryBuf; old != nil {
+		ReleaseBuffer(old)
+	}
+	l.deliveryBuf = buf
+	l.delivered = dst
+	l.at = 0
 }
 
 // socketLower is the first layer's Lower: the socket, with the first layer's

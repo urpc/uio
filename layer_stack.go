@@ -70,6 +70,9 @@ func (h *stackDriver) OnOpen(socket Conn) {
 	packetBottom := len(h.layers) > 0 && isPacketLayer(h.layers[0]) &&
 		socket.LocalAddr() != nil && packetNetwork(socket.LocalAddr().Network())
 	c := &stack{top: h.top, socket: socket, limit: h.limit, inLimit: h.inLimit, halfOpen: h.halfOpen, packetBottom: packetBottom}
+	if st, ok := socket.(interface{ InOwnTurn() bool }); ok {
+		c.socketTurn = st
+	}
 	if probe, ok := stackStateOf(socket).(*dialProbe); ok {
 		c.probe.Store(probe)
 	}
@@ -188,13 +191,19 @@ type stack struct {
 	// yet; see shutDown.
 	shutsPending atomic.Int32
 
-	// inTurn is set while a turn runs; what waits for one — an end CloseWrite
-	// left waiting, or a layer's close plan — is done as it ends rather than
-	// asking for another. turnAsked marks a turn requestTurn asked for and no
-	// turn has begun since: one is enough for any number of requests.
-	inTurn    atomic.Bool
-	turnOwner atomic.Int64
-	turnAsked atomic.Bool
+	// turnPhase tracks the turn lifecycle: turnIdle outside a turn, turnActive
+	// while layer/handler callbacks run (DeferTurnFlush / InOwnTurn may return
+	// true), and turnEnding while OnTurnEnd and post-turn notifications run
+	// (DeferTurnFlush returns false, while requestTurn still sees the turn
+	// running and leaves deferred work to settle). When the underlying socket
+	// already tracks its own turn owner (socketTurn != nil), turns skip the
+	// redundant currentGoroutineID lookup and turnOwner store. turnAsked marks
+	// a turn requestTurn asked for and no turn has begun since: one is enough
+	// for any number of requests.
+	socketTurn interface{ InOwnTurn() bool }
+	turnPhase  atomic.Uint32
+	turnOwner  atomic.Int64
+	turnAsked  atomic.Bool
 
 	// timers holds the timer of every layer, and in its last slot the one
 	// the Handler armed with SetWakeDeadline; the socket's own wake slot
@@ -256,6 +265,7 @@ func (c *stack) turn() error {
 		if errors.Is(err, io.EOF) {
 			c.runTurnEnds()
 		}
+		c.releaseEmptyDeliveries()
 		c.leaveTurnOwner() // the failed callback is the last this turn runs
 		return c.failTurn(err)
 	}
@@ -263,19 +273,32 @@ func (c *stack) turn() error {
 	return nil
 }
 
+const (
+	turnIdle uint32 = iota
+	turnActive
+	turnEnding
+)
+
 func (c *stack) enterTurnOwner() {
-	c.turnOwner.Store(currentGoroutineID())
-	c.inTurn.Store(true)
+	if c.socketTurn == nil {
+		c.turnOwner.Store(currentGoroutineID())
+	}
+	c.turnPhase.Store(turnActive)
 }
 
 func (c *stack) leaveTurnOwner() {
-	c.turnOwner.Store(0)
-	c.inTurn.Store(false)
+	c.turnPhase.Store(turnIdle)
+	if c.socketTurn == nil {
+		c.turnOwner.Store(0)
+	}
 }
 
 func (c *stack) inTurnOwner() bool {
-	if !c.inTurn.Load() {
+	if c.turnPhase.Load() != turnActive {
 		return false
+	}
+	if c.socketTurn != nil {
+		return c.socketTurn.InOwnTurn()
 	}
 	owner := c.turnOwner.Load()
 	return owner != 0 && owner == currentGoroutineID()
@@ -418,7 +441,10 @@ const (
 // finishTurn ends a turn: outbound room changes are reported and deferred
 // close or CloseWrite work settles once no layer callback is on the stack.
 func (c *stack) runTurnEnds() {
-	c.turnOwner.Store(0)
+	c.turnPhase.Store(turnEnding)
+	if c.socketTurn == nil {
+		c.turnOwner.Store(0)
+	}
 	if c.hasTurnEnd && !c.over() {
 		for i := len(c.layers) - 1; i >= 0; i-- {
 			node := c.layers[i]
@@ -429,7 +455,16 @@ func (c *stack) runTurnEnds() {
 	}
 }
 
+func (c *stack) releaseEmptyDeliveries() {
+	for _, layer := range c.layers {
+		if layer.at == len(layer.delivered) && (layer.deliveryBuf != nil || layer.delivered != nil) {
+			layer.releaseDelivery()
+		}
+	}
+}
+
 func (c *stack) finishTurn() {
+	c.releaseEmptyDeliveries()
 	c.runTurnEnds()
 	c.noteQueueRoom()
 	c.leaveTurnOwner()
@@ -539,7 +574,7 @@ func (c *stack) settle() {
 // share it: that turn settles everything any of them waits for, so writes
 // refused while turns are held up schedule one wake, not one each.
 func (c *stack) requestTurn() {
-	if !c.inTurn.Load() && !c.turnAsked.Load() && c.turnAsked.CompareAndSwap(false, true) {
+	if c.turnPhase.Load() == turnIdle && !c.turnAsked.Load() && c.turnAsked.CompareAndSwap(false, true) {
 		if c.socket.Wake() != nil {
 			c.turnAsked.Store(false)
 		}
@@ -913,8 +948,7 @@ func (c *stack) closed(err error) {
 	// The callbacks have read what they will; an app holding the closed Conn
 	// must not keep the delivered buffers alive with it.
 	for _, layer := range c.layers {
-		layer.delivered = nil
-		layer.at = 0
+		layer.releaseDelivery()
 	}
 	if probe := c.probe.Swap(nil); probe != nil {
 		cause := err

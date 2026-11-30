@@ -562,3 +562,127 @@ func BenchmarkLayerQueueQueries(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkLayerDeliveryPartialRead(b *testing.B) {
+	for _, tail := range []int{16, 4096} {
+		b.Run(fmt.Sprintf("tail=%d", tail), func(b *testing.B) {
+			socket := &layerBenchSocket{}
+			h := stackDriver{layers: benchLayerChain(1, "builtin"), top: FuncHandler{}}
+			h.OnOpen(socket)
+			defer h.OnClose(socket, nil)
+			node := socket.user.(*stack).layers[0]
+			up := layerUpper{node}
+			payload := make([]byte, 128)
+			// Seed an unread prefix so every iteration leaves a partial tail.
+			_, _ = up.Write(make([]byte, tail))
+			b.SetBytes(int64(len(payload)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, _ = up.Write(payload)
+				_, _ = node.Discard(len(payload))
+			}
+			b.StopTimer()
+			_, _ = node.Discard(-1)
+		})
+	}
+}
+
+func BenchmarkLayerDeliveryReserveDrain(b *testing.B) {
+	socket := &layerBenchSocket{}
+	h := stackDriver{layers: benchLayerChain(1, "builtin"), top: FuncHandler{}}
+	h.OnOpen(socket)
+	defer h.OnClose(socket, nil)
+	node := socket.user.(*stack).layers[0]
+	up := layerUpper{node}
+	const reserveSize = 16 << 10
+	const commitSize = 1024
+	b.SetBytes(commitSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		room := up.Reserve(reserveSize)
+		room[0] = 1
+		up.Commit(commitSize)
+		_, _ = node.Discard(commitSize)
+	}
+}
+
+type reserveEchoLayer struct{}
+
+func (reserveEchoLayer) Attach(LayerContext) LayerHandler { return reserveEchoHandler{} }
+
+type reserveEchoHandler struct{ PassThrough }
+
+func (reserveEchoHandler) OnRead(ctx LayerContext) error {
+	lower := ctx.Lower()
+	chunk := lower.PeekChunk()
+	if len(chunk) == 0 {
+		return nil
+	}
+	room := ctx.Upper().Reserve(16 << 10)
+	n := copy(room, chunk)
+	ctx.Upper().Commit(n)
+	_, _ = lower.Discard(n)
+	return nil
+}
+
+func BenchmarkLayerIdleMemory(b *testing.B) {
+	const conns = 512
+	b.ReportAllocs()
+	for b.Loop() {
+		started := make(chan struct{})
+		events := &Events{Pollers: 1, Handler: FuncHandler{Read: func(c Conn) error {
+			chunk := c.PeekChunk()
+			if len(chunk) == 0 {
+				return nil
+			}
+			_, err := c.Write(chunk)
+			_, _ = c.Discard(len(chunk))
+			return err
+		}}}
+		events.Hooks = FuncHandler{Start: func(*Events) { close(started) }}
+		done := make(chan error, 1)
+		go func() { done <- events.Serve() }()
+		<-started
+		ln, err := events.Listen("tcp://127.0.0.1:0", WithLayers(reserveEchoLayer{}))
+		if err != nil {
+			b.Fatal(err)
+		}
+		peers := make([]net.Conn, 0, conns)
+		msg := []byte("ping")
+		reply := make([]byte, len(msg))
+		runtime.GC()
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for range conns {
+			p, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := p.Write(msg); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := io.ReadFull(p, reply); err != nil {
+				b.Fatal(err)
+			}
+			peers = append(peers, p)
+		}
+		runtime.GC()
+		runtime.GC()
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		var delta float64
+		if after.HeapAlloc > before.HeapAlloc {
+			delta = float64(after.HeapAlloc-before.HeapAlloc) / float64(conns)
+		}
+		b.ReportMetric(delta, "heap-B/conn")
+		for _, p := range peers {
+			_ = p.Close()
+		}
+		_ = ln.Close()
+		_ = events.Close(nil)
+		<-done
+	}
+}
