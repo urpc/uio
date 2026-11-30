@@ -333,6 +333,25 @@ type stdWriteScratch struct {
 	bufs net.Buffers
 }
 
+// The writer reports what left after each piece, as the native backend reports
+// each send: a consumer timing the flush — a write deadline — must see the
+// progress, and the stall that follows, while the batch is still in flight. A
+// blocking net.Conn.Write returns only once all of its bytes are out, so an
+// unbounded call to a peer that stopped reading reports nothing for as long as
+// it blocks.
+//
+// The first piece of a drain is small (stdWriteFirstPiece): default TCP buffers
+// — the local send buffer and the peer's receive window together — take it
+// whole even from a peer that reads nothing, so it completes and reports,
+// arming the deadline, before a stalled peer can block the writer. A path that
+// holds less blocks it before it reports, like any blocking write. The rest are
+// large (stdWritePiece) so a fast peer is served by few syscalls rather than
+// one per coalesced block.
+const (
+	stdWriteFirstPiece = 64 << 10
+	stdWritePiece      = 1 << 20
+)
+
 // drainOutbound swaps the producer buffer into writeBatch before blocking on
 // the network. Producers immediately continue on a fresh CompositeBuffer;
 // writeMu prevents close cleanup from returning in-flight blocks to the pool.
@@ -356,6 +375,7 @@ func (fc *fdConn) drainOutbound() error {
 	}
 	fc.writeBytes = fc.outbound.Len()
 	if fc.writeBytes == 0 {
+		fc.writeBurst = false // the queue drained: the next burst arms its deadline afresh
 		fc.mux.Unlock()
 		if fc.draining.Load() {
 			// A graceful close waits for an empty queue; the writer just
@@ -364,21 +384,42 @@ func (fc *fdConn) drainOutbound() error {
 		}
 		return nil
 	}
-	// The detached batch is immutable while producers append to a fresh buffer.
+	// The first piece of a burst is small so it reports — and arms a write
+	// deadline — before a stalled peer can block the writer; once the burst is
+	// under way the pieces are large, for throughput. The detached batch is
+	// immutable while producers append to a fresh buffer.
+	piece := stdWritePiece
+	if !fc.writeBurst {
+		piece = stdWriteFirstPiece
+		fc.writeBurst = true
+	}
 	fc.outbound, fc.writeBatch = fc.writeBatch, fc.outbound
 	fc.mux.Unlock()
 
-	totalWritten := 0
 	var writeErr error
 	for !fc.writeBatch.Empty() {
 		buffers, size := fc.writeBatch.PeekVecN(scratch.vec[:], len(scratch.vec))
-		scratch.bufs = buffers
+		vec := buffers
+		if size > piece {
+			// Trim the vector to one piece; the rest waits for the next call.
+			size = piece
+			left := piece
+			for i, b := range buffers {
+				if len(b) >= left {
+					vec = buffers[:i+1]
+					vec[i] = b[:left]
+					break
+				}
+				left -= len(b)
+			}
+		}
+		piece = stdWritePiece
+		scratch.bufs = vec
 		written, err := scratch.bufs.WriteTo(fc.conn)
 		clear(buffers)
 		if written > 0 {
 			n := int(written)
 			fc.writeBatch.Discard(n)
-			totalWritten += n
 			fc.mux.Lock()
 			fc.writeBytes -= n
 			if fc.draining.Load() && fc.drainTimer != nil {
@@ -387,6 +428,7 @@ func (fc *fdConn) drainOutbound() error {
 				fc.drainTimer.Reset(fc.drainWait)
 			}
 			fc.mux.Unlock()
+			fc.events().onSocketBytesWrite(fc, n)
 		}
 		if err != nil {
 			writeErr = err
@@ -400,11 +442,11 @@ func (fc *fdConn) drainOutbound() error {
 	fc.writeBatch.Reset()
 	fc.mux.Lock()
 	fc.writeBytes = 0
+	if fc.outbound.Len() == 0 {
+		fc.writeBurst = false // nothing queued behind this batch: the burst ended
+	}
 	empty := fc.draining.Load() && fc.outbound.Len() == 0
 	fc.mux.Unlock()
-	if totalWritten > 0 {
-		fc.events().onSocketBytesWrite(fc, totalWritten)
-	}
 	if empty {
 		// The writer drained everything queued: a graceful close's wait is
 		// over. Producers are refused while draining, so nothing follows.

@@ -71,7 +71,7 @@ func (conn *fdConn) ResumeRead() error {
 
 // ReadPaused reports a pause of the socket's consumer. Paused, a plain
 // connection reads its socket no more and runs no OnRead; a stack reads on
-// into its bounds while its first layer waits.
+// only up to DefaultDeliverBound while its Handler waits.
 func (conn *fdConn) ReadPaused() bool { return conn.currentReadControl().ReadPaused() }
 
 // readCloseReady reports whether a half-open connection whose two halves
@@ -83,9 +83,15 @@ func (conn *fdConn) readCloseReady() bool {
 
 // inputLimit is a producer capacity bound. A non-direct consumer (such as a
 // protocol stack) still bounds retained socket input at DefaultDeliverBound
-// when its Events left the optional global limit off.
+// when its Events left the optional global limit off, and a stack whose
+// Handler paused its input is bounded there even when the limit is larger.
 func (conn *fdConn) inputLimit(held bool) int {
 	if limit := conn.events().MaxInboundBuffered; limit > 0 {
+		if limit > DefaultDeliverBound && conn.entry != nil && !conn.entry.directConsumer {
+			if s := stackOf(conn); s != nil && s.consumerPaused() {
+				return DefaultDeliverBound
+			}
+		}
 		return limit
 	}
 	if held || (conn.entry != nil && !conn.entry.directConsumer) {

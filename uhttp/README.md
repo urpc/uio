@@ -24,13 +24,14 @@ headers reach you straight from the read buffer without a copy.
   the `Date` header is cached per second; the response head and the first body
   write leave as one `writev`.
 - **Zero-copy I/O.** `SendFile` (`sendfile(2)` on a plain socket), `WriteShared`
-  and `Writev` on the way out; `ReceiveFile` / `SpliceTo` receive a request body
-  with `splice(2)` on the way in.
+  and `Writev` on the way out; a `CONNECT` tunnel relays with `splice(2)` where
+  both legs allow it.
 - **Two handler forms.** A native zero-allocation `Handler` for the fast path;
   `AdaptHandler` converts a `net/http.Handler` to reuse the existing ecosystem.
 - **Async dispatch.** An optional `Executor` runs a handler off the turn so it
-  may block, streaming the request body to it through a bounded, backpressured
-  window and sending `100 Continue` lazily on the first body read.
+  may block. A large request body streams to it as it arrives, its writes wait
+  while the client lags, and `100 Continue` is sent lazily on the first body
+  read.
 - **Protocol handoff.** `Hijack`, `SwitchProtocols` and `RawHead` hand a
   connection to another protocol — [uws](../uws) takes a WebSocket upgrade with
   `UpgradeConn` and drives it from uhttp's own loops. `CONNECT` relays a tunnel.
@@ -83,8 +84,9 @@ finished. The zero `Options` is a usable server with safe defaults; with no
    `Request`, aliasing the head buffer. `Content-Length` / `Transfer-Encoding`
    are resolved and ambiguous framing is rejected before the handler runs.
 3. **Dispatch.** A complete request runs the handler — inline on the connection's
-   turn by default, or as a task on the `Executor` when one is set. The handler
-   reads `Request.Body` and writes the response through `ResponseWriter`.
+   turn by default, or as a task on the `Executor` when one is set, which also
+   takes a large body as it arrives rather than whole. The handler reads
+   `Request.Body` and writes the response through `ResponseWriter`.
 4. **Frame the reply.** The status line and headers are serialized once; the
    body is framed by `Content-Length`, chunked, or close-delimited as
    appropriate, and the head leaves with the first body write. `HEAD` and
@@ -102,15 +104,15 @@ read when the server starts.
 | Field | Default | What it does |
 | --- | --- | --- |
 | `Handler` | nil | The request handler. nil answers 404. Convert a `net/http.Handler` with `AdaptHandler`. |
-| `Executor` | nil | Runs each handler as a task off the turn (async), streaming the body with backpressure; nil runs handlers inline. Use `uio.NewExecutor`. |
+| `Executor` | nil | Runs each handler as a task off the turn (async): a large body streams to it with backpressure, and its writes wait while the client lags. nil runs handlers inline. Use `uio.NewExecutor`. |
 | `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers), and the cap on a chunked body's trailer section; larger is answered 431. |
 | `MaxHeaderCount` | 100 | Header field count cap; more is answered 431. |
-| `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared or chunked body is answered 413. |
+| `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared or chunked body is answered 413. A body buffered whole before dispatch (inline) takes up to this much memory; one streamed to an async handler does not. |
 | `MaxConns` | 0 | Concurrent connection cap; 0 is unlimited. A connection past the cap is refused at accept. |
-| `HeaderTimeout` | 10 s | Time to receive a complete head (Slowloris defense). |
-| `BodyTimeout` | 60 s | Time to receive the request body. |
-| `IdleTimeout` | 60 s | Keep-alive idle time before the connection closes. |
-| `WriteTimeout` | 30 s | Response write deadline; bounds flushing a reply, not the idle period. |
+| `HeaderTimeout` | 10 s | Time to receive a complete head (Slowloris defense): the first from the connection's start, a later one from its first byte. |
+| `BodyTimeout` | 60 s | Time to receive the request body. A body streamed to an async handler may instead stall this long at a time; see [Async handlers](#async-handlers). |
+| `IdleTimeout` | 60 s | Keep-alive idle time — from the end of a response to the next request's first byte — before the connection closes. |
+| `WriteTimeout` | 30 s | Response write deadline: a stall with no bytes sent for this long closes the connection. Progress pushes it back, so a slow but steady client receives a reply of any length; not the idle period. |
 | `AllowHalfOpen` | off | Allows responding after the peer half-closes its write side. |
 | `ReadBufferSize` | uio default (4 KiB) | Bytes per socket read. |
 | `ConnectDial` | nil | Enables `CONNECT` tunneling by dialing the requested authority; nil answers 501. |
@@ -166,20 +168,46 @@ srv := uhttp.NewServer(uhttp.Options{
 
 `Executor` is any `uio.Executor`; `uio.NewExecutor` provides uio's own sharded
 worker pool (a stable per-connection ShardKey keeps one connection's handlers on
-one CPU). A nil Executor — the default — runs handlers inline. The turn streams
-the request body into a bounded window; when the window fills, the socket read is
-held and TCP flow control slows the sender, so memory stays bounded regardless of
-body size — which the inline path (full-buffer, capped at `MaxBodyBytes`) cannot
-do for a large upload. Responses stay in request order per connection, inline or
-async (HTTP/1.1 requires it). With `Expect: 100-continue`, the `100 Continue`
-interim is sent lazily on the handler's first body read, so a handler can reject
-(401/413/417) before the client transmits the body. Chunked requests stay inline.
+one CPU). A nil Executor — the default — runs handlers inline. Responses stay in
+request order per connection, inline or async (HTTP/1.1 requires it).
 
-For a large upload, `Request.ReceiveFile` / `Request.SpliceTo` receive the body
-zero-copy (`splice(2)` on Linux) into a file or another writer. They must be
-called from an async handler before reading `Body`, take over the connection's
-reads (pull mode), and close the connection after the response — keep-alive does
-not apply to a spliced request.
+**Request bodies.** A body larger than 256 KiB, and any chunked body, is
+dispatched with the head and streams to the handler as it arrives, through a
+256 KiB window: when the window fills, the connection's reads pause and TCP flow
+control slows the sender, and they resume once the handler has read half of it.
+An upload therefore holds the window and one socket read buffer, whatever its
+size. Over a layered connection — TLS included — the stack stops pulling at
+`DefaultDeliverBound` (64 KiB) while the handler is paused, so the bound holds
+there too: the window plus a few delivery bounds, not `MaxBodyBytes`. A smaller
+sized body arrives whole before dispatch, so a slow client never holds an
+executor worker for it. With `Expect: 100-continue` the handler is dispatched
+with the head too, and the `100 Continue` interim goes out on its first body
+read, so it can reject (401/413/417) before the client transmits the body. A
+chunked body's framing is decoded on the turn; its trailers are readable once
+the body ends, and malformed framing or an oversize body fails the handler's
+`Body` read.
+
+`BodyTimeout` bounds a streamed body's stalls rather than its total time: the
+clock restarts whenever bytes arrive and stops while the window is full, when the
+handler, not the client, is behind. When it fires, `Body.Read` returns
+`ErrBodyTimeout` once the bytes already received are read; the handler may still
+answer (a 408, say), and the connection closes after it returns, since the body
+was not read whole.
+
+**Responses.** An async handler's `Write`, `WriteString`, `WriteShared` and
+`SendFile` wait while more than 1 MiB of its response — or the
+`MaxOutboundBuffered` set on `Events()`, when that is smaller — is queued on the
+connection, so a client that reads slowly paces the handler instead of the
+response piling up in memory. The wait ends with an error when the connection
+closes — which is also how `WriteTimeout` cuts a client that stopped reading. A
+handler on the turn and a deferred response's completer never wait; their writes
+queue.
+
+For a large upload, `Request.ReceiveFile` / `Request.SpliceTo` copy the body
+into a file or another writer as it streams in. They claim the body once — a
+second call, or a read after one, finds it spent — and keep-alive continues
+afterwards as for any request. The bytes pass through memory; there is no
+`splice(2)` on this path.
 
 ## Zero-copy responses
 
@@ -195,8 +223,16 @@ _, _ = w.SendFile(f, 0, fi.Size()) // sendfile(2) on a plain socket
 
 `SendFile` sends a file region, `WriteShared` writes a shared read-only
 `uio.SharedBuffer`, and small writes coalesce into the connection's outbound
-batch. A short body formatted per request — a number, a small message — goes
-into `AvailableBuffer`, which allocates nothing:
+batch. On a plain native socket `SendFile` queues the region as a duplicate of
+the file descriptor, not memory. A TLS or other layered connection, and every
+connection on the portable stdio backend (Windows included), reads the region
+into memory instead, at most 4 MiB at a time: an async handler's `SendFile`
+waits for room as its writes do and sends a longer region in pieces as the
+connection drains, while on the turn — or from a deferred completer — a region
+longer than 4 MiB is refused with `uio.ErrOutboundOverflow` before anything is
+sent. Serve large files from an `Executor` there. A short body formatted per
+request — a number, a small message — goes into `AvailableBuffer`, which
+allocates nothing:
 
 ```go
 _, _ = w.Write(strconv.AppendInt(w.AvailableBuffer(), sum, 10))
@@ -246,8 +282,9 @@ WebSocket echo on one port.
 
 Set `ConnectDial` to enable `CONNECT` (RFC 9110 §9.3.6): uhttp dials the
 requested authority, answers `200 Connection Established`, and relays the two
-legs bidirectionally — client→target with `splice(2)`, target→client through a
-backpressured writer so a client that stops reading cannot balloon server
+legs through a `ubridge.Bridge`. Both directions use `splice(2)`
+when both legs allow it — plain sockets on Linux — and are copied otherwise, with
+backpressure either way, so a side that stops reading cannot balloon server
 memory. An idle watchdog closes a silent tunnel.
 
 ```go

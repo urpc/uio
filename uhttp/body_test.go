@@ -21,8 +21,12 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/urpc/uio"
 )
 
 func TestParseHex(t *testing.T) {
@@ -306,6 +310,42 @@ func TestChunkedRequestExtensionsTrailers(t *testing.T) {
 	}
 }
 
+// Trailers outlive the read that ends their body. A body that arrives over
+// several reads is gathered into a pooled block, and reading its last line
+// returns that block to the pool, so the trailer fields must not view it: here
+// the handler reuses pooled buffers before it looks at them, as another
+// connection's reads could at any moment.
+func TestChunkedTrailersOutliveTheirBlock(t *testing.T) {
+	got := make(chan string, 1)
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		for size := 64; size <= 64<<10; size *= 2 {
+			for range 4 {
+				b := uio.AcquireBuffer(size)
+				p := b.AvailableBuffer()[:size]
+				for i := range p {
+					p[i] = 'Z'
+				}
+				b.CommitWrite(size)
+				uio.ReleaseBuffer(b)
+			}
+		}
+		got <- r.Trailer.Get("X-Check")
+		w.WriteHeader(StatusNoContent)
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTrailer: X-Check\r\n\r\n")
+	fmt.Fprintf(c, "200\r\n%s\r\n", strings.Repeat("a", 0x200))
+	time.Sleep(100 * time.Millisecond) // the rest arrives on a later read
+	fmt.Fprintf(c, "0\r\nX-Check: trailer-value-0123456789\r\n\r\n")
+	resp := readResp(t, br, "POST")
+	io.ReadAll(resp.Body)
+	if v := <-got; v != "trailer-value-0123456789" {
+		t.Fatalf("trailer read after the body = %q, want trailer-value-0123456789", v)
+	}
+}
+
 // Many small chunks reassemble correctly.
 func TestChunkedManySmallChunks(t *testing.T) {
 	h := HandlerFunc(func(w ResponseWriter, r *Request) {
@@ -439,6 +479,42 @@ func TestLargeChunkedBody(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != fmt.Sprintf("%d", total) {
 		t.Fatalf("large chunked body = %q want %d", body, total)
+	}
+}
+
+// An inline chunked body far past the pooled block size does not re-copy
+// itself on every read: gathering its room geometrically keeps the copies —
+// and the allocations of blocks the pool does not take — within a few times
+// the body, where an exact-sized gather every read cost dozens of times it.
+func TestInlineChunkedLargeBodyBoundedCopies(t *testing.T) {
+	const size = 32 << 20
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		fmt.Fprintf(w, "%d", n)
+	})
+	addr := startServer(t, h, Options{MaxBodyBytes: 64 << 20})
+	c, br := dial(t, addr)
+	_ = c.SetDeadline(time.Now().Add(120 * time.Second))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	go func() {
+		fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+		chunk := make([]byte, 64<<10)
+		for sent := 0; sent < size; sent += len(chunk) {
+			fmt.Fprintf(c, "%x\r\n", len(chunk))
+			_, _ = c.Write(chunk)
+			_, _ = io.WriteString(c, "\r\n")
+		}
+		_, _ = io.WriteString(c, "0\r\n\r\n")
+	}()
+	resp := readResp(t, br, "POST")
+	body, _ := io.ReadAll(resp.Body)
+	runtime.ReadMemStats(&after)
+	if string(body) != fmt.Sprint(size) {
+		t.Fatalf("body = %q, want %d", body, size)
+	}
+	if grown := int64(after.TotalAlloc - before.TotalAlloc); grown > 8*size {
+		t.Fatalf("%d MiB chunked body allocated %d MiB server-side: the whole body re-gathered on every read", size>>20, grown>>20)
 	}
 }
 

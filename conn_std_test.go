@@ -916,3 +916,34 @@ func TestStdHalfCloseSupportAndTransportFailureRemainDistinct(t *testing.T) {
 		t.Fatalf("half-close cause = %v, calls = %d", err, raw.closes.Load())
 	}
 }
+
+// The writer reports progress as each piece leaves, not only once the whole
+// batch is out: a peer that stops reading mid-response must still see reports
+// (so a write deadline can arm and cut the stall), as on the native backend.
+func TestStdWriteReportsProgressWhilePeerStalls(t *testing.T) {
+	const size = 8 << 20
+	stalled := make(chan struct{}, 1)
+	var once sync.Once
+	events := &Events{Pollers: 1, Handler: FuncHandler{Open: func(c Conn) {
+		_, _ = c.Write(make([]byte, size))
+	}}}
+	funcs(events).BytesWritten = func(c Conn, _ int) {
+		if c.OutboundBuffered() > 0 {
+			once.Do(func() { close(stalled) })
+		}
+	}
+	addr, _ := serveLoopback(t, events)
+	client, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	// The client reads nothing: the socket buffer fills and the writer blocks.
+	// A report that still sees a non-empty queue proves progress was reported
+	// before the batch drained — the old whole-batch report never fired here.
+	select {
+	case <-stalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no write progress reported while the peer was not reading")
+	}
+}

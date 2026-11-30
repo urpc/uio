@@ -145,7 +145,9 @@ func (s *Server) onOpen(c uio.Conn) {
 
 func (s *Server) onRead(c uio.Conn) error {
 	if hc, ok := c.Userdata().(*httpConn); ok {
-		return hc.onRead()
+		err := hc.onRead()
+		hc.armIfQueued(c)
+		return err
 	}
 	// A hijacked connection handed to another protocol (e.g. uws): its driver,
 	// stored as userdata, owns the turns now.
@@ -157,7 +159,9 @@ func (s *Server) onRead(c uio.Conn) error {
 
 func (s *Server) onTimer(c uio.Conn) error {
 	if hc, ok := c.Userdata().(*httpConn); ok {
-		return hc.onTimer()
+		err := hc.onTimer()
+		hc.armIfQueued(c)
+		return err
 	}
 	if h, ok := c.Userdata().(uio.Handler); ok {
 		return h.OnTimer(c)
@@ -198,21 +202,19 @@ func (s *Server) onBytesWritten(c uio.Conn, n int) {
 	if o, ok := c.Userdata().(uio.TrafficObserver); ok {
 		o.OnBytesWritten(c, n)
 	}
-	// The write deadline bounds a response's flush, and a flush that leaves
-	// bytes behind is the only state it can save: arm it here — after the
-	// flush, when the stall is visible — and clear it on the flush that drains
-	// the last byte, so a pooled idle connection carries no deadline and the
-	// request path never touches the timer at all.
+	// The write deadline bounds a stall in a response's flush. Bytes still
+	// queued after a report are the state it can save: each report of progress
+	// pushes it back, and the flush that drains the last byte clears it, so a
+	// pooled idle connection carries no deadline and the request path never
+	// touches the timer at all.
 	if hc, ok := c.Userdata().(*httpConn); ok {
+		if g := hc.gate.Load(); g != nil {
+			g.signal()
+		}
 		if c.OutboundBuffered() > 0 {
-			if !hc.wdArmed.Load() {
-				if d := hc.srv.opts.writeTimeout(); d > 0 {
-					_ = c.SetWriteDeadline(time.Now().Add(d))
-					hc.wdArmed.Store(true)
-				}
-			}
-		} else if hc.wdArmed.Swap(false) {
-			_ = c.SetWriteDeadline(time.Time{})
+			hc.noteWriteProgress()
+		} else if hc.wdAt.Load() != 0 {
+			hc.clearWriteDeadline()
 		}
 	}
 }

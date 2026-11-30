@@ -18,9 +18,9 @@ package uhttp
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -186,26 +186,45 @@ func TestHTTP10CloseDelimited(t *testing.T) {
 	}
 }
 
-// Handler declares a Content-Length but writes a different amount: the
-// connection must close (framing integrity), not keep-alive.
+// Handler declares a Content-Length but writes less: the connection must close
+// (framing integrity), not keep-alive — inline, from the Executor and deferred
+// alike — so the client sees the body cut short instead of waiting for bytes
+// that never come.
 func TestContentLengthMismatchCloses(t *testing.T) {
-	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+	short := func(w ResponseWriter) {
 		w.Header().Set("Content-Length", "100")
-		w.WriteString("short")
-	})
-	addr := startServer(t, h, Options{})
-	c, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
+		_, _ = w.WriteString("short")
 	}
-	defer c.Close()
-	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-	io.Copy(io.Discard, c) // drain whatever arrives until close/reset
-	// A keep-alive connection would stay open; the mismatch must end it.
-	_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	if _, err := c.Read(make([]byte, 1)); err == nil {
-		t.Fatal("connection stayed alive after Content-Length mismatch")
+	for _, tc := range []struct {
+		name string
+		opts Options
+		h    Handler
+	}{
+		{"inline", Options{}, HandlerFunc(func(w ResponseWriter, r *Request) { short(w) })},
+		{"executor", Options{Executor: testExec}, HandlerFunc(func(w ResponseWriter, r *Request) { short(w) })},
+		{"deferred", Options{}, HandlerFunc(func(w ResponseWriter, r *Request) {
+			resume := w.Defer()
+			if resume == nil {
+				w.WriteHeader(StatusInternalError)
+				return
+			}
+			go func() {
+				short(w)
+				resume()
+			}()
+		})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := startServer(t, tc.h, tc.opts)
+			c, br := dial(t, addr)
+			_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+			fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+			resp := readResp(t, br, "GET")
+			n, err := io.Copy(io.Discard, resp.Body)
+			if n != 5 || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("status %d: read %d body bytes, %v; want the 5 sent, then the connection closed", resp.StatusCode, n, err)
+			}
+		})
 	}
 }
 

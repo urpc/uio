@@ -21,13 +21,29 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+
+	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/readcontrol"
 )
 
-// streamWindow bounds the bytes buffered between the connection turn (which
-// reads the socket) and the async handler (which consumes the body). When the
-// window is full the turn stops draining inbound, uio's MaxInboundBuffered
-// read-hold pauses the socket, and TCP flow control backpressures the sender.
+// streamWindow bounds the request body an async handler has not read yet. The
+// connection's turn moves arriving body bytes into the window; once it is full
+// the turn pauses the connection's input, so TCP flow control slows the sender
+// instead of the body piling up in memory. A layered connection's stack stops
+// pulling at DefaultDeliverBound while the Handler is paused, so the bound
+// holds there too: the window plus a few delivery bounds, not MaxBodyBytes.
 const streamWindow = 256 << 10
+
+// bodyBlockSize is the size of the window's pooled blocks.
+const bodyBlockSize = 64 << 10
+
+// responseWindow bounds the output an async handler's writes leave queued on
+// the connection; past it a write waits for the queue to drain. On a 1 GiB
+// response to a fast client it ran slightly faster than unbounded queueing,
+// where a 256 KiB bound cost a quarter of the throughput. A smaller
+// MaxOutboundBuffered on the server's Events is the window instead: past that
+// limit uio refuses a write rather than let it wait.
+const responseWindow = 1 << 20
 
 // handlerTask runs one async handler invocation on the configured Executor.
 // key is the connection's shard key, so one connection's handlers stay on one
@@ -40,87 +56,258 @@ type handlerTask struct {
 func (t *handlerTask) RunTask()         { t.run() }
 func (t *handlerTask) ShardKey() uint32 { return t.key }
 
-// streamBody bridges the connection turn (producer) and an async handler
-// (consumer). The turn copies inbound body bytes in via produce; the handler
-// reads them out via Read, blocking when empty. Consuming frees window space
-// and wakes the turn to produce more (resuming a read-held socket).
+// streamPhase is where a streamed body stands.
+type streamPhase uint8
+
+const (
+	streamOpen   streamPhase = iota // more of the body may arrive
+	streamDone                      // all of it was produced: Read reports io.EOF once drained
+	streamFailed                    // it never will be: Read reports the cause once drained
+)
+
+// streamBody carries a request body from the connection's turn, which produces
+// arriving bytes into it, to an async handler, which reads them out. It is a
+// list of pooled blocks: the turn is the only writer of tail, of next and of
+// each block's w, while the reader only advances r and unlinks drained blocks
+// other than the tail, so each side copies outside the lock without touching
+// the other's bytes. A full window pauses the connection's input through the
+// window's own pause owner, and the reader releases that pause once it has
+// drained half the window — rather than waking the turn on every Read, or
+// leaving the bytes in the connection's inbound buffer, which only the read
+// hold at MaxBodyBytes would bound.
 type streamBody struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	buf    []byte
-	done   bool // producer finished (whole body delivered)
-	closed bool // connection terminated; Read must not park forever
-	wake   func()
-	maxBuf int
+	mu      sync.Mutex
+	cond    sync.Cond
+	head    *bodyBlock
+	tail    *bodyBlock
+	unread  int
+	phase   streamPhase
+	pausing bool  // the turn found the window full and pauses reads; the reader takes it back
+	err     error // streamFailed's cause
+	pause   *readcontrol.Pause
+	// wake asks for a turn when the connection has no pause owner. Defensive:
+	// every connection uhttp serves comes from its Events, which have one.
+	wake func()
 }
 
-func newStreamBody(wake func()) *streamBody {
-	s := &streamBody{wake: wake, maxBuf: streamWindow}
-	s.cond = sync.NewCond(&s.mu)
+// bodyBlock is one block of a streamBody; see streamBody for who writes what.
+type bodyBlock struct {
+	buf  []byte
+	r, w int
+	next *bodyBlock
+}
+
+var bodyBlocks = sync.Pool{New: func() any { return &bodyBlock{buf: make([]byte, bodyBlockSize)} }}
+
+func newStreamBody(conn uio.Conn, wake func()) *streamBody {
+	s := &streamBody{pause: readcontrol.NewPause(conn), wake: wake}
+	s.cond.L = &s.mu
 	return s
 }
 
-// produce appends up to the free window space, returning how many bytes it
-// took. The turn discards exactly that many from inbound.
-func (s *streamBody) produce(p []byte) int {
+// produce takes what fits of p into the window, reporting full when the window
+// could not take all of it; the turn then holds (holdTurn). It runs on the
+// connection's turn.
+func (s *streamBody) produce(p []byte) (n int, full bool) {
 	s.mu.Lock()
-	n := len(p)
-	if space := s.maxBuf - len(s.buf); n > space {
-		n = space
+	room := streamWindow - s.unread
+	if room <= 0 {
+		// Decided with the window in view: a reader draining it from here on
+		// sees the intent and takes it back.
+		s.pausing = true
+		s.mu.Unlock()
+		return 0, true
 	}
-	if n > 0 {
-		s.buf = append(s.buf, p[:n]...)
-		s.cond.Signal()
+	t := s.tail
+	if t != nil && t.r == t.w {
+		// Drained, so no reader holds a view of it: a small body reuses the
+		// block's first bytes instead of marching through it.
+		t.r, t.w = 0, 0
 	}
 	s.mu.Unlock()
-	return n
+	n = min(room, len(p))
+	src := p[:n]
+	tw := 0
+	if t != nil {
+		tw = t.w
+		k := copy(t.buf[tw:], src)
+		src, tw = src[k:], tw+k
+	}
+	var first, last *bodyBlock
+	for len(src) > 0 {
+		b := bodyBlocks.Get().(*bodyBlock)
+		b.r, b.next = 0, nil
+		b.w = copy(b.buf, src)
+		src = src[b.w:]
+		if first == nil {
+			first = b
+		} else {
+			last.next = b
+		}
+		last = b
+	}
+	s.mu.Lock()
+	if t != nil {
+		t.w = tw
+	}
+	if first != nil {
+		if s.tail == nil {
+			s.head = first
+		} else {
+			s.tail.next = first
+		}
+		s.tail = last
+	}
+	s.unread += n
+	full = n < len(p)
+	if full {
+		s.pausing = true
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+	return n, full
+}
+
+// holdTurn pauses the connection's reads for a full window. A reader that
+// drained the window between produce and here took the intent back, and its
+// resume may have come before this pause: resume again (a pause is a switch,
+// not a count). It runs on the connection's turn.
+func (s *streamBody) holdTurn() {
+	if s.pause == nil {
+		return // the bytes stay inbound; the reader wakes the turn
+	}
+	_ = s.pause.Pause()
+	s.mu.Lock()
+	taken := !s.pausing
+	s.mu.Unlock()
+	if taken {
+		_ = s.pause.Resume()
+	}
+}
+
+// holdFailed pauses the connection's reads for good once the body failed: no
+// reader takes this pause back, release does.
+func (s *streamBody) holdFailed() {
+	if s.pause != nil {
+		_ = s.pause.Pause()
+	}
 }
 
 // finish marks the body fully produced.
 func (s *streamBody) finish() {
 	s.mu.Lock()
-	s.done = true
+	if s.phase == streamOpen {
+		s.phase = streamDone
+	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
 }
 
-// close unblocks a handler parked in Read when the connection terminates: the
-// producer will never finish, so Read reports net.ErrClosed instead of waiting
-// forever (a goroutine and window-buffer leak otherwise).
-func (s *streamBody) close() {
+// fail ends a body that will not arrive whole: the connection closed, or the
+// body timed out. Read reports err once the bytes already produced are read.
+func (s *streamBody) fail(err error) {
 	s.mu.Lock()
-	s.done = true
-	s.closed = true
+	if s.phase == streamOpen {
+		s.phase, s.err = streamFailed, err
+	}
 	s.cond.Broadcast()
 	s.mu.Unlock()
 }
 
-// Read consumes body bytes, blocking while empty until the producer finishes.
+// release ends the handler's use of the window and its pause, so the turn can
+// finish the request. It must come before the handler's completion wakes the
+// connection: a paused turn runs no OnRead, so the finalize would never come.
+func (s *streamBody) release() {
+	s.mu.Lock()
+	s.pausing = false
+	s.mu.Unlock()
+	if s.pause != nil {
+		_ = s.pause.Resume()
+	}
+}
+
+// Read consumes body bytes, blocking while the window is empty and more may
+// come. It copies one block's bytes at most, outside the lock.
 func (s *streamBody) Read(p []byte) (int, error) {
 	s.mu.Lock()
-	for len(s.buf) == 0 && !s.done {
+	for s.unread == 0 && s.phase == streamOpen {
 		s.cond.Wait()
 	}
-	if len(s.buf) > 0 {
-		n := copy(p, s.buf)
-		// Compact so the window does not retain consumed prefix memory.
-		copy(s.buf, s.buf[n:])
-		s.buf = s.buf[:len(s.buf)-n]
+	if s.unread == 0 || len(p) == 0 {
+		phase, err := s.phase, s.err
 		s.mu.Unlock()
-		if s.wake != nil {
-			s.wake() // freed space: let the turn produce more / resume the socket
+		switch {
+		case len(p) == 0:
+			return 0, nil
+		case phase == streamFailed:
+			return 0, err
 		}
-		return n, nil
+		return 0, io.EOF
 	}
-	closed := s.closed
+	h := s.head
+	var drained *bodyBlock
+	for h.r == h.w { // drained blocks ahead of the data; never the tail while unread > 0
+		next := h.next
+		h.next = drained
+		drained = h
+		h = next
+	}
+	s.head = h
+	view := h.buf[h.r:h.w]
 	s.mu.Unlock()
-	if closed {
-		return 0, net.ErrClosed
+	putBodyBlocks(drained)
+	n := copy(p, view)
+	s.mu.Lock()
+	h.r += n
+	s.unread -= n
+	drained = nil
+	if h.r == h.w && h != s.tail {
+		s.head = h.next
+		h.next = nil
+		drained = h
 	}
-	return 0, io.EOF
+	resume := s.pausing && s.unread <= streamWindow/2
+	if resume {
+		s.pausing = false
+	}
+	s.mu.Unlock()
+	putBodyBlocks(drained)
+	if resume {
+		if s.pause != nil {
+			_ = s.pause.Resume()
+		} else if s.wake != nil {
+			s.wake()
+		}
+	}
+	return n, nil
 }
 
-// asyncBody is a content-length-framed reader over a streamBody.
+// putBodyBlocks returns a chain of drained blocks to the pool.
+func putBodyBlocks(b *bodyBlock) {
+	for b != nil {
+		next := b.next
+		b.next = nil
+		bodyBlocks.Put(b)
+		b = next
+	}
+}
+
+// retire returns the window's remaining blocks to the pool once its reader has
+// taken the whole body. Every byte was published by the turn's last produce,
+// whose copies are done by then, and the turn produces nothing past the body,
+// so no copy can still touch them. A body read only in part leaves its blocks
+// to the garbage collector instead: the turn may still be filling them.
+func (s *streamBody) retire() {
+	s.mu.Lock()
+	b := s.head
+	s.head, s.tail = nil, nil
+	s.mu.Unlock()
+	putBodyBlocks(b)
+}
+
+// asyncBody is a reader over a streamBody: content-length-framed when the
+// length is known (remaining >= 0), or to the stream's end for a chunked body
+// (remaining < 0), whose end the turn's decoder finds.
 type asyncBody struct {
 	src       *streamBody
 	remaining int64
@@ -137,6 +324,17 @@ func (b *asyncBody) Read(p []byte) (int, error) {
 	if b.done {
 		return 0, io.EOF
 	}
+	if b.remaining < 0 {
+		n, err := b.src.Read(p)
+		if err == io.EOF {
+			b.done = true
+			b.src.retire()
+			if b.consumed != nil {
+				b.consumed.Store(true)
+			}
+		}
+		return n, err
+	}
 	if b.remaining == 0 {
 		b.done = true
 		return 0, io.EOF
@@ -148,6 +346,7 @@ func (b *asyncBody) Read(p []byte) (int, error) {
 	b.remaining -= int64(n)
 	if b.remaining == 0 {
 		b.done = true
+		b.src.retire()
 		if b.consumed != nil {
 			b.consumed.Store(true)
 		}
@@ -156,4 +355,69 @@ func (b *asyncBody) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+// writeGate holds an async handler's writes while the connection's output is
+// over the window — responseWindow, or a smaller MaxOutboundBuffered. The
+// server's write observer signals it on every report of bytes written, and the
+// connection's close ends it — which also ends a write to a client that
+// stopped reading, as the write deadline closes the connection. A writer arms
+// that deadline itself before it waits: the flush that stalled may have
+// reported nothing. Only handlers on the Executor wait here: a handler on the
+// turn, and a deferred response completed from any goroutine, possibly another
+// connection's turn, must not block.
+type writeGate struct {
+	window  int           // the output a gated writer may leave queued
+	kick    chan struct{} // a write report since the waiter last looked
+	done    chan struct{} // closed with the connection
+	once    sync.Once
+	stalled func() // arms the connection's write deadline
+}
+
+// newWriteGate builds a connection's gate. limit is the connection's
+// MaxOutboundBuffered: when it is below responseWindow it is the window, so
+// every write the gate lets through fits it.
+func newWriteGate(limit int, stalled func()) *writeGate {
+	window := responseWindow
+	if limit > 0 && limit < window {
+		window = limit
+	}
+	return &writeGate{window: window, kick: make(chan struct{}, 1), done: make(chan struct{}), stalled: stalled}
+}
+
+// piece is the most one gated write sends at a time: half the window, so the
+// next piece can queue while the last one drains.
+func (g *writeGate) piece() int { return max(g.window/2, 1) }
+
+// signal reports bytes written. It never blocks: it runs in the observer.
+func (g *writeGate) signal() {
+	select {
+	case g.kick <- struct{}{}:
+	default:
+	}
+}
+
+// end releases every waiter for good.
+func (g *writeGate) end() { g.once.Do(func() { close(g.done) }) }
+
+// wait returns once n more bytes fit the window on conn. A write larger than
+// the window waits for the queue to drain and then goes whole.
+func (g *writeGate) wait(conn uio.Conn, n int) error {
+	n = min(n, g.window)
+	for {
+		select {
+		case <-g.done:
+			return net.ErrClosed
+		default:
+		}
+		if conn.OutboundBuffered()+n <= g.window {
+			return nil
+		}
+		g.stalled()
+		select {
+		case <-g.kick:
+		case <-g.done:
+			return net.ErrClosed
+		}
+	}
 }

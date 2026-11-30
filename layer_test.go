@@ -2953,6 +2953,59 @@ func TestReadControlWakeReevaluatesCapacityHeldInput(t *testing.T) {
 	}
 }
 
+// A paused Handler over a layer stack bounds what the connection retains even
+// when MaxInboundBuffered is large: the stack stops pulling at
+// DefaultDeliverBound, TCP flow control stalls the peer, and the bytes arrive
+// whole once the Handler resumes.
+func TestReadControlPausedConsumerBoundsLayeredInput(t *testing.T) {
+	const total = 4 << 20
+	var taken atomic.Int64
+	var got atomic.Int64
+	var top atomic.Pointer[Conn]
+	drained := make(chan int64, 1)
+	ev := &Events{Pollers: 1, ReadBufferSize: 16 << 10, MaxInboundBuffered: 8 << 20,
+		Handler: FuncHandler{
+			Open: func(c Conn) {
+				_ = c.PauseRead()
+				top.Store(&c)
+			},
+			Read: func(c Conn) error {
+				n, _ := c.Discard(-1)
+				if got.Add(int64(n)) == total {
+					drained <- got.Load()
+				}
+				return nil
+			},
+		},
+		Observer: FuncHandler{BytesRead: func(_ Conn, n int) { taken.Add(int64(n)) }},
+	}
+	client, _ := readControlServe(t, ev, PassThroughLayer, PassThroughLayer)
+	sent := writeUntilStalled(t, client, total)
+	// Let the reads settle: a paused consumer's stack holds only a few
+	// DefaultDeliverBound windows, not the 8 MiB an active one may.
+	var last int64 = -1
+	for stable := 0; stable < 10; {
+		time.Sleep(20 * time.Millisecond)
+		if n := taken.Load(); n == last {
+			stable++
+		} else {
+			last, stable = n, 0
+		}
+	}
+	if last > 1<<20 {
+		t.Fatalf("paused stack took %d bytes off the socket, want a DefaultDeliverBound-scale hold", last)
+	}
+	conn := *top.Load()
+	if err := conn.ResumeRead(); err != nil {
+		t.Fatal(err)
+	}
+	// The peer stalled mid-write; finish sending and confirm the whole body.
+	go func() { _, _ = client.Write(make([]byte, total-sent)) }()
+	if n := readControlAwait(t, drained, "the whole body after resume"); n != total {
+		t.Fatalf("received %d bytes, want %d", n, total)
+	}
+}
+
 func TestReadControlPauseFromBytesReadPrecedesApplicationDelivery(t *testing.T) {
 	paused := make(chan error, 1)
 	reads := make(chan string, 8)

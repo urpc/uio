@@ -648,6 +648,26 @@ func (c *stack) handlerHeld() bool {
 	return len(c.layers) != 0 && c.layers[len(c.layers)-1].readControl.Load().Held()
 }
 
+// consumerPaused reports a Handler that paused its input. While it waits, the
+// stack retains no more than DefaultDeliverBound for it — per layer delivery
+// and in the socket's buffer — whatever MaxInboundBuffered allows an active
+// consumer: a pause means the consumer is behind, and reading on to a large
+// limit would pile the peer's bytes up in memory instead of letting TCP flow
+// control slow the peer. A packet stack carries its own backpressure and is
+// never capped this way.
+func (c *stack) consumerPaused() bool {
+	return !c.packetBottom && c.layers[len(c.layers)-1].readControl.Load().ReadPaused()
+}
+
+// pausedLimit caps limit at DefaultDeliverBound while the Handler's input is
+// paused; limits already at or below the bound are unchanged.
+func (c *stack) pausedLimit(limit int) int {
+	if limit > DefaultDeliverBound && c.consumerPaused() {
+		return DefaultDeliverBound
+	}
+	return limit
+}
+
 // ended reports a stream whose end reached the Handler: the top layer ended
 // it, or the socket ended with every layer able to move its input on — the
 // turn ran each one unpaused and it took what it could. A layer that never
@@ -762,27 +782,33 @@ func (c *stack) inbound(layer *layerNode) error {
 }
 
 // deliverBound is how much one layer may deliver to the layer above:
-// MaxInboundBuffered when set, DefaultDeliverBound otherwise.
+// MaxInboundBuffered when set, DefaultDeliverBound otherwise — capped at
+// DefaultDeliverBound while the Handler's input is paused.
 func (c *stack) deliverBound() int {
 	if c.inLimit > 0 {
-		return c.inLimit
+		return c.pausedLimit(c.inLimit)
 	}
 	return DefaultDeliverBound
 }
 
-// inboundFull reports a stack whose layers hold MaxInboundBuffered or more
+// inboundFull reports a stack whose layers hold the inbound limit or more
 // that the Handler has not read: it takes nothing more from the socket, so
 // the bytes wait there, and the socket's own hold stops its reads, until a
-// read above makes room. It runs on the connection's turn.
+// read above makes room. While the Handler's input is paused the limit is
+// DefaultDeliverBound (see consumerPaused). It runs on the connection's turn.
 func (c *stack) inboundFull() bool {
 	if c.inLimit <= 0 {
 		return false
 	}
+	limit := c.pausedLimit(c.inLimit)
 	held := 0
 	for _, layer := range c.layers {
 		held += layer.held()
 	}
-	if held < c.inLimit {
+	if held < limit {
+		if c.inHeld.Load() {
+			c.inHeld.Store(false)
+		}
 		return false
 	}
 	c.inHeld.Store(true)
@@ -801,11 +827,12 @@ func (c *stack) inboundRoom() {
 }
 
 func (c *stack) inboundFullNow() bool {
+	limit := c.pausedLimit(c.inLimit)
 	held := 0
 	for _, layer := range c.layers {
 		held += layer.held()
 	}
-	return held >= c.inLimit
+	return held >= limit
 }
 
 // openUpTo opens every layer that may open now, and the Handler past the

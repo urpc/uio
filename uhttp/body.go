@@ -60,10 +60,10 @@ const (
 	chunkTrailer                   // expect trailers + final CRLF after 0 chunk
 )
 
-// bodyReader streams a request body from the connection's inbound buffer. The
-// P0 server waits until the whole body is inbound (bounded by MaxBodyBytes)
-// before dispatch, so reads never block the turn; unbounded streaming via
-// splice/async is a later phase.
+// bodyReader streams a request body from the connection's inbound buffer to a
+// handler on the turn. The body is inbound whole before dispatch (bounded by
+// MaxBodyBytes), so reads never block the turn; an async handler reads a
+// streamBody instead.
 type bodyReader struct {
 	conn      uio.Conn
 	remaining int64 // content-length bytes left
@@ -72,8 +72,11 @@ type bodyReader struct {
 	chunkLeft int64
 	done      bool
 	trailer   *Header
-	total     int64
-	maxBody   int64
+	// trailerBuf is the connection's own storage for the trailer fields,
+	// reused across requests; see consumeTrailers.
+	trailerBuf *[]byte
+	total      int64
+	maxBody    int64
 }
 
 func (b *bodyReader) Read(p []byte) (int, error) {
@@ -189,21 +192,31 @@ func (b *bodyReader) readChunked(p []byte) (int, error) {
 }
 
 // consumeTrailers reads trailer fields after the 0 chunk until the final CRLF.
+// Each field is copied into the connection's own buffer before its bytes are
+// consumed: a body that arrived over several reads sits in a pooled block, and
+// the last Discard hands that block back to the pool while the handler may still
+// read the Trailer. A grown buffer leaves earlier fields on the old array,
+// which they keep alive.
 func (b *bodyReader) consumeTrailers() error {
+	owned := (*b.trailerBuf)[:0]
+	defer func() { *b.trailerBuf = owned }()
 	for {
 		chunk := b.conn.PeekChunk()
 		i := bytes.Index(chunk, crlf)
 		if i < 0 {
 			return ErrChunked
 		}
-		line := chunk[:i]
-		_, _ = b.conn.Discard(i + 2)
-		if len(line) == 0 {
+		if i == 0 {
+			_, _ = b.conn.Discard(2)
 			return nil
 		}
-		if err := checkTrailerLine(line); err != nil {
+		if err := checkTrailerLine(chunk[:i]); err != nil {
 			return err
 		}
+		start := len(owned)
+		owned = append(owned, chunk[:i]...)
+		_, _ = b.conn.Discard(i + 2)
+		line := owned[start:]
 		colon := bytes.IndexByte(line, ':')
 		if b.trailer != nil {
 			b.trailer.addParsed(line[:colon], trimOWS(line[colon+1:]))

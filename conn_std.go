@@ -56,6 +56,7 @@ type fdConn struct {
 	writeMu        sync.Mutex // keeps close cleanup from racing the detached write batch
 	writeBatch     bytebuf.CompositeBuffer
 	writeBytes     int
+	writeBurst     bool // an output burst is in flight; its first piece is small to arm a write deadline. Guarded by mux.
 	closing        atomic.Bool
 	callbackMu     sync.Mutex // serializes OnOpen, OnRead, Wake, and OnClose
 	internal       bool       // framework-owned endpoint, not a user connection

@@ -18,6 +18,7 @@ package uhttp
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"strconv"
@@ -34,6 +35,12 @@ import (
 type ResponseWriter interface {
 	Header() *Header
 	WriteHeader(status int)
+	// Write sends body bytes. A handler on the Executor waits in it while more
+	// than 1 MiB of its response — or the MaxOutboundBuffered of Events(), when
+	// that is smaller — is queued on the connection, so a slow client paces the
+	// handler; the wait ends with an error once the connection closes, as it
+	// does when WriteTimeout cuts a client that stopped reading. A handler on
+	// the turn, and a deferred response's completer, never wait.
 	Write([]byte) (int, error)
 	WriteString(string) (int, error)
 	// AvailableBuffer returns an empty buffer with room for a short body — a
@@ -43,9 +50,15 @@ type ResponseWriter interface {
 	AvailableBuffer() []byte
 	Flush() error
 	Status() int
-	// SendFile writes a file region zero-copy (sendfile on a plain socket).
+	// SendFile writes a file region, with sendfile(2) on a plain native
+	// socket; a handler on the Executor first waits for room, as in Write. A
+	// layered or stdio connection reads the region into memory instead: there
+	// a region longer than 4 MiB goes in pieces as the connection drains from
+	// a handler on the Executor, and is refused with uio.ErrOutboundOverflow,
+	// before anything is sent, from the turn or a deferred completer.
 	SendFile(file *os.File, offset, count int64) (int64, error)
-	// WriteShared writes a shared read-only buffer zero-copy.
+	// WriteShared writes a shared read-only buffer zero-copy. A handler on the
+	// Executor waits in it as in Write.
 	WriteShared(sb *uio.SharedBuffer) (int, error)
 	// Defer parks this request's response and returns the resume func; see
 	// the responseWriter implementation. nil when the request cannot be
@@ -63,9 +76,10 @@ type ResponseWriter interface {
 type responseWriter struct {
 	conn          uio.Conn
 	req           *Request
-	hc            *httpConn // owning connection; Defer parks through it
-	asyncDispatch bool      // true on the Executor path, where Defer is refused
-	deferred      bool      // Defer was called; dispatch parks instead of finishing
+	hc            *httpConn  // owning connection; Defer parks through it
+	gate          *writeGate // an async handler's writes wait here for room; nil on the turn
+	asyncDispatch bool       // true on the Executor path, where Defer is refused
+	deferred      bool       // Defer was called; dispatch parks instead of finishing
 	header        Header
 	status        int
 	wroteHeader   bool
@@ -112,6 +126,7 @@ func (w *responseWriter) reset(conn uio.Conn, req *Request, buf []byte) {
 	w.hijacked = false
 	w.interimSent = false
 	w.headPending = false
+	w.gate = nil
 	w.buf = buf[:0]
 }
 
@@ -170,6 +185,9 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	if w.hasCL && w.wrote+int64(len(p)) > w.contentLen {
 		return 0, ErrContentLength // excess bytes would desync intermediaries
 	}
+	if w.gate != nil {
+		return w.writeGated(p)
+	}
 	if w.headPending {
 		// Coalesce head + body into one write (one sendmsg instead of two).
 		w.headPending = false
@@ -183,6 +201,53 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	n, err := w.conn.Write(p)
 	w.wrote += int64(n)
 	return n, err
+}
+
+// writeGated is Write for an async handler: p goes in pieces of half the gate's
+// window, each once the connection's output has room for it, the first still
+// sharing a write with a pending head when both fit the window.
+func (w *responseWriter) writeGated(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		piece := p[:min(len(p), w.gate.piece())]
+		if w.headPending {
+			head := len(w.buf)
+			if head+len(piece) > w.gate.window {
+				if err := w.gate.wait(w.conn, head); err != nil {
+					return written, err
+				}
+				if err := w.flushHead(); err != nil {
+					return written, err
+				}
+				continue
+			}
+			if err := w.gate.wait(w.conn, head+len(piece)); err != nil {
+				return written, err
+			}
+			w.headPending = false
+			w.vec[0], w.vec[1] = w.buf, piece
+			n, err := w.conn.Writev(w.vec[:2])
+			n = max(n-head, 0)
+			written += n
+			w.wrote += int64(n)
+			if err != nil {
+				return written, err
+			}
+			p = p[len(piece):]
+			continue
+		}
+		if err := w.gate.wait(w.conn, len(piece)); err != nil {
+			return written, err
+		}
+		n, err := w.conn.Write(piece)
+		written += n
+		w.wrote += int64(n)
+		if err != nil {
+			return written, err
+		}
+		p = p[len(piece):]
+	}
+	return written, nil
 }
 
 func (w *responseWriter) Flush() error {
@@ -210,9 +275,118 @@ func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, er
 	if err := w.flushHead(); err != nil {
 		return 0, err
 	}
+	if w.gate != nil {
+		// The range waits for room as a write does, so calls in a row cannot
+		// pile ranges up in the queue; one longer than the window, or running
+		// to the file's end, waits for the queue to drain.
+		room := w.gate.window
+		if count >= 0 && count < int64(room) {
+			room = int(count)
+		}
+		if err := w.gate.wait(w.conn, room); err != nil {
+			return 0, err
+		}
+	}
 	n, err := uio.SendFile(w.conn, file, offset, count)
+	if w.gate != nil && n == 0 && errors.Is(err, uio.ErrOutboundOverflow) {
+		// A layered or stdio connection reads the range into memory and
+		// refuses one longer than its queue has room for: an async handler
+		// can wait for room, so the range goes in pieces.
+		return w.sendFilePieces(file, offset, count)
+	}
 	w.wrote += n
 	return n, err
+}
+
+// sendFilePieces sends a range in pieces of half the gate's window, each once
+// the connection's output has room for it. offset and count keep SendFile's
+// meanings: a negative offset starts at the file's position and advances it, a
+// negative count runs to the end of the file (including synthetic files whose
+// fstat size is zero).
+func (w *responseWriter) sendFilePieces(file *os.File, offset, count int64) (int64, error) {
+	if count < 0 {
+		st, err := file.Stat()
+		if err != nil {
+			return 0, err
+		}
+		if !st.Mode().IsRegular() || st.Size() == 0 {
+			return w.sendFileStreamPieces(file, offset)
+		}
+		from := offset
+		if from < 0 {
+			if from, err = file.Seek(0, io.SeekCurrent); err != nil {
+				return 0, err
+			}
+		}
+		count = max(st.Size()-from, 0)
+	}
+	var sent int64
+	for sent < count {
+		piece := min(count-sent, int64(w.gate.piece()))
+		if err := w.gate.wait(w.conn, int(piece)); err != nil {
+			w.wrote += sent
+			return sent, err
+		}
+		at := offset
+		if at >= 0 {
+			at += sent
+		}
+		k, err := uio.SendFile(w.conn, file, at, piece)
+		sent += k
+		if err != nil {
+			w.wrote += sent
+			return sent, err
+		}
+	}
+	w.wrote += sent
+	return sent, nil
+}
+
+// sendFileStreamPieces reads an unsized or synthetic file to EOF in gated
+// pooled pieces, keeping SendFile's offset/seek contract.
+func (w *responseWriter) sendFileStreamPieces(file *os.File, offset int64) (sent int64, err error) {
+	fromPosition := offset < 0
+	pos := offset
+	if fromPosition {
+		pos, err = file.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return 0, err
+		}
+	}
+	defer func() {
+		if fromPosition && sent > 0 {
+			_, _ = file.Seek(pos+sent, io.SeekStart)
+		}
+		w.wrote += sent
+	}()
+	piece := w.gate.piece()
+	for {
+		buf := uio.AcquireBuffer(piece)
+		n, rerr := file.ReadAt(buf.AvailableBuffer()[:piece], pos+sent)
+		if n > 0 {
+			buf.CommitWrite(n)
+			if err = w.gate.wait(w.conn, n); err != nil {
+				uio.ReleaseBuffer(buf)
+				return sent, err
+			}
+			nw, werr := w.conn.WriteOwned(buf)
+			if errors.Is(werr, uio.ErrOutboundOverflow) {
+				uio.ReleaseBuffer(buf)
+			}
+			sent += int64(nw)
+			if werr != nil {
+				return sent, werr
+			}
+		} else {
+			uio.ReleaseBuffer(buf)
+		}
+		if rerr == io.EOF || (rerr == nil && n == 0) {
+			return sent, nil
+		}
+		if rerr != nil {
+			return sent, rerr
+		}
+	}
 }
 
 func (w *responseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
@@ -227,6 +401,11 @@ func (w *responseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
 	}
 	if err := w.flushHead(); err != nil {
 		return 0, err
+	}
+	if w.gate != nil {
+		if err := w.gate.wait(w.conn, sb.Len()); err != nil {
+			return 0, err
+		}
 	}
 	n, err := uio.WriteShared(w.conn, sb)
 	w.wrote += int64(n)
@@ -380,8 +559,51 @@ func appendSanitizedValue(b, value []byte) []byte {
 	return append(b, value...)
 }
 
-// writeChunk writes p as one HTTP chunk (size CRLF data CRLF).
+// writeChunk writes p as one HTTP chunk, or for an async handler as chunks of
+// half the gate's window, each once the connection's output has room for it
+// and for a head still pending, which goes out first.
 func (w *responseWriter) writeChunk(p []byte) (int, error) {
+	if w.gate == nil {
+		return w.writeChunkFrame(p)
+	}
+	written := 0
+	maxPiece := max(min(w.gate.piece(), w.gate.window-chunkFraming), 1)
+	for len(p) > 0 {
+		piece := p[:min(len(p), maxPiece)]
+		if w.headPending {
+			head := len(w.buf)
+			if head+len(piece)+chunkFraming > w.gate.window {
+				if err := w.gate.wait(w.conn, head); err != nil {
+					return written, err
+				}
+				if err := w.flushHead(); err != nil {
+					return written, err
+				}
+				continue
+			}
+			if err := w.gate.wait(w.conn, head+len(piece)+chunkFraming); err != nil {
+				return written, err
+			}
+		} else {
+			if err := w.gate.wait(w.conn, len(piece)+chunkFraming); err != nil {
+				return written, err
+			}
+		}
+		n, err := w.writeChunkFrame(piece)
+		written += n
+		if err != nil {
+			return written, err
+		}
+		p = p[len(piece):]
+	}
+	return written, nil
+}
+
+// chunkFraming bounds a chunk's framing: a hex size line and two CRLFs.
+const chunkFraming = 16 + 2 + 2
+
+// writeChunkFrame writes p as one HTTP chunk (size CRLF data CRLF).
+func (w *responseWriter) writeChunkFrame(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}

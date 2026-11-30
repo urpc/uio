@@ -18,7 +18,7 @@
 // a uio.Handler: connections stay plain sockets, requests are parsed and
 // responses serialized on the connection's own turns with no goroutine per
 // request, and the hot path is zero-allocation with zero-copy body paths
-// (SendFile, SharedBuffer, splice).
+// (SendFile, SharedBuffer).
 //
 // This is the P0 skeleton: a self-contained zero-alloc parser, response
 // framing, keep-alive with in-order pipelining, request-smuggling defenses,
@@ -84,6 +84,7 @@ var (
 	ErrChunked           = errors.New("uhttp: malformed chunked encoding")
 	ErrExpectationFailed = errors.New("uhttp: unsupported expectation")
 	ErrHeaderTimeout     = errors.New("uhttp: header timeout")
+	ErrBodyTimeout       = errors.New("uhttp: body timeout")
 	ErrIdleTimeout       = errors.New("uhttp: idle timeout")
 	ErrUnsupported       = errors.New("uhttp: unsupported")
 	ErrContentLength     = errors.New("uhttp: wrote more than the declared Content-Length")

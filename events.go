@@ -180,8 +180,12 @@ type Events struct {
 	// reads, so a delivery passes it by one callback's write at most;
 	// DefaultDeliverBound stands in when this is zero. A connection holds at
 	// most twice the limit, and a layer's one delivery more.
-	// When zero, an explicitly consumer-paused layer stack also uses
-	// DefaultDeliverBound for its retained socket input until that hold drains.
+	// While the Handler's input is paused the bound is DefaultDeliverBound
+	// regardless of this limit — for the layers' deliveries and the socket's
+	// buffer alike — so a paused consumer lets TCP flow control slow the peer
+	// instead of buffering up to a large limit. When this is zero, an explicitly
+	// consumer-paused layer stack likewise uses DefaultDeliverBound for its
+	// retained socket input until that hold drains.
 	//
 	// A packet connection has no socket buffer to hold and is never paced by
 	// this limit: its bottom [PacketLayer] carries whatever backpressure its

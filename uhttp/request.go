@@ -78,14 +78,16 @@ func (emptyBody) Close() error             { return nil }
 
 var noBody io.ReadCloser = emptyBody{}
 
-// ReceiveFile receives the request body into dst, draining the body stream. It
+// ReceiveFile copies the request body into dst, draining the body stream. It
 // claims the body once: a second ReceiveFile or SpliceTo, or a read after it,
-// finds the body spent. For incremental reads use Body directly.
+// finds the body spent. The bytes pass through memory; an async handler's body
+// streams in as it is copied, so a body of any length needs only the stream
+// window. For incremental reads use Body directly.
 func (r *Request) ReceiveFile(dst *os.File) (int64, error) {
 	return r.spliceTo(dst)
 }
 
-// SpliceTo receives the request body into dst (a file or another writer),
+// SpliceTo copies the request body into dst (a file or another writer),
 // draining the body stream; see ReceiveFile for the single-claim contract.
 func (r *Request) SpliceTo(dst io.Writer) (int64, error) {
 	return r.spliceTo(dst)

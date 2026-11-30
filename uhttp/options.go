@@ -24,9 +24,9 @@ import (
 	"github.com/urpc/uio"
 )
 
-// Handler is the native zero-allocation request handler. It runs on the
-// connection's turn and must return promptly; a slow handler blocks the turn
-// (async dispatch is a later phase).
+// Handler is the native zero-allocation request handler. By default it runs on
+// the connection's turn and must return promptly, as a slow handler blocks the
+// turn; Options.Executor runs handlers off the turn instead.
 type Handler interface {
 	ServeHTTP(w ResponseWriter, r *Request)
 }
@@ -42,25 +42,40 @@ type Options struct {
 	Handler Handler // request handler; adapt a net/http.Handler with AdaptHandler
 
 	// Executor schedules handlers off the connection turn. When set, each
-	// request's handler runs as a task on it (async), so a handler may block and
-	// a large body streams to it through a bounded, backpressured window;
-	// responses stay in request order per connection. When nil, handlers run
-	// inline on the turn (the sync fast path, which buffers a bounded body whole
-	// before dispatch). Use uio.NewExecutor for uio's own elastic, affinity-aware
-	// scheduling. Chunked requests stay inline regardless.
+	// request's handler runs as a task on it (async), so a handler may block. A
+	// body larger than 256 KiB, and any chunked body, streams to it as it
+	// arrives, through a bounded window whose filling pauses the connection's
+	// input, and its writes wait while more than 1 MiB of its response — or a
+	// smaller MaxOutboundBuffered set on Events() — is queued; responses stay
+	// in request order per connection. When nil, handlers run inline on the
+	// turn (the sync fast path, which buffers a bounded body whole before
+	// dispatch). Use uio.NewExecutor for uio's own elastic, affinity-aware
+	// scheduling.
 	Executor uio.Executor
 
-	// Limits (zero uses the default).
+	// Limits (zero uses the default). A body handled inline is buffered whole
+	// before dispatch, so MaxBodyBytes bounds its memory too. A body streamed
+	// to an async handler needs only the window: a full window pauses the
+	// connection's input, and a layered stack stops pulling while the handler
+	// is paused, so the bound holds over TLS as well.
 	MaxHeaderBytes int   // head section size cap, and a chunked body's trailer section's; default 64 KiB
 	MaxHeaderCount int   // header field count cap; default 100
 	MaxBodyBytes   int64 // request body cap; default 8 MiB
 	MaxConns       int   // concurrent connection cap; 0 = unlimited
 
-	// Timeouts (zero uses the default; negative disables).
+	// Timeouts (zero uses the default; negative disables). HeaderTimeout bounds
+	// a connection's first head from the connection's start, and a later head
+	// from its first byte; IdleTimeout bounds the wait between a response's end
+	// and that byte. A body streamed to an async handler is timed by its
+	// stalls, not its total time: the BodyTimeout clock restarts whenever bytes
+	// arrive and stops while the window is full, and its expiry fails the
+	// handler's Body reads with ErrBodyTimeout. WriteTimeout likewise bounds a
+	// stall in a response's flush, not its total time: each byte sent pushes the
+	// deadline back, so a steady client is never cut for a large reply.
 	HeaderTimeout time.Duration // time to receive a complete head; default 10s
 	BodyTimeout   time.Duration // time to receive the body; default 60s
 	IdleTimeout   time.Duration // keep-alive idle; default 60s
-	WriteTimeout  time.Duration // response write deadline; default 30s
+	WriteTimeout  time.Duration // response write stall deadline; default 30s
 
 	AllowHalfOpen  bool // allow responding after the peer half-closes
 	ReadBufferSize int  // socket read buffer; 0 = uio default

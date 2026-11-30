@@ -18,6 +18,7 @@ package uhttp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -52,7 +53,8 @@ func TestBodyTimeout(t *testing.T) {
 	}
 }
 
-// An idle keep-alive connection is closed by IdleTimeout.
+// An idle keep-alive connection is closed by IdleTimeout — not kept for the
+// longer HeaderTimeout, which bounds a head only once its first byte arrives.
 func TestIdleTimeout(t *testing.T) {
 	addr := startServer(t, echoHandler(), Options{IdleTimeout: 150 * time.Millisecond})
 	c, br := dial(t, addr)
@@ -61,8 +63,66 @@ func TestIdleTimeout(t *testing.T) {
 	io.ReadAll(resp.Body)
 	// No further request: the idle timeout must close the connection.
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, err := br.ReadByte(); err == nil {
-		t.Fatal("idle connection not closed")
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("idle connection: %v, want io.EOF (closed by IdleTimeout)", err)
+	}
+}
+
+// A keep-alive connection waits for its next request under IdleTimeout, past a
+// shorter HeaderTimeout; the next head's clock starts with its first byte, so a
+// head stalled partway is still cut with a 408.
+func TestKeepAliveIdleOutlastsHeaderTimeout(t *testing.T) {
+	addr := startServer(t, echoHandler(), Options{HeaderTimeout: 150 * time.Millisecond, IdleTimeout: 10 * time.Second})
+	c, br := dial(t, addr)
+	for i := range 2 {
+		fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp := readResp(t, br, "GET")
+		io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 {
+			t.Fatalf("request %d: status = %d, want 200", i, resp.StatusCode)
+		}
+		time.Sleep(500 * time.Millisecond) // idle: > HeaderTimeout, < IdleTimeout
+	}
+	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n") // no terminating CRLF
+	resp := readResp(t, br, "GET")
+	io.ReadAll(resp.Body)
+	if resp.StatusCode != 408 {
+		t.Fatalf("stalled head: status = %d, want 408", resp.StatusCode)
+	}
+}
+
+// A connection that never sends its first request is cut by HeaderTimeout,
+// which bounds the first head from the connection's start (Slowloris defense),
+// rather than held for IdleTimeout.
+func TestSilentConnectionCutByHeaderTimeout(t *testing.T) {
+	addr := startServer(t, echoHandler(), Options{HeaderTimeout: 150 * time.Millisecond, IdleTimeout: 10 * time.Second})
+	c, br := dial(t, addr)
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("silent connection: %v, want io.EOF (closed by HeaderTimeout)", err)
+	}
+}
+
+// The idle clock starts when a response ends, not when its request began: a
+// response that took longer than IdleTimeout still leaves the connection its
+// whole IdleTimeout for the next request, inline and from the Executor.
+func TestIdleClockStartsAfterResponse(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		time.Sleep(400 * time.Millisecond) // longer than IdleTimeout
+		_, _ = w.WriteString("ok")
+	})
+	for _, opts := range []Options{{}, {Executor: testExec}} {
+		opts.IdleTimeout = 300 * time.Millisecond
+		addr := startServer(t, h, opts)
+		c, br := dial(t, addr)
+		for i := range 2 {
+			fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+			resp := readResp(t, br, "GET")
+			if body, _ := io.ReadAll(resp.Body); string(body) != "ok" {
+				t.Fatalf("executor=%v request %d: body %q", opts.Executor != nil, i, body)
+			}
+			time.Sleep(100 * time.Millisecond) // well within IdleTimeout of the response
+		}
 	}
 }
 
@@ -680,6 +740,78 @@ func TestTooManyHeaders431(t *testing.T) {
 // A keep-alive connection must survive past WriteTimeout while idle: the write
 // deadline bounds flushing a response, not the idle period (IdleTimeout owns
 // that). A sticky per-request write deadline would kill the pooled connection.
+// WriteTimeout bounds a stall, not the whole flush: a client that keeps
+// reading, however slowly, receives the whole response even when it takes
+// many times WriteTimeout — inline and from the Executor, plain and layered.
+func TestWriteTimeoutAllowsSteadySlowClient(t *testing.T) {
+	const size = 8 << 20
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(size))
+		_, _ = io.Copy(w, &patternReader{left: size})
+	})
+	for _, opts := range []Options{{}, {Executor: testExec}} {
+		for _, layered := range []bool{false, true} {
+			opts.WriteTimeout = 300 * time.Millisecond
+			var lopts []uio.ListenOption
+			if layered {
+				lopts = append(lopts, uio.WithLayers(uio.PassThroughLayer))
+			}
+			_, addr := startServerOf(t, h, opts, lopts...)
+			c, br := dial(t, addr)
+			_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+			fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+			resp := readResp(t, br, "GET")
+			buf := make([]byte, 32<<10)
+			var total int64
+			var err error
+			for err == nil {
+				var n int
+				n, err = resp.Body.Read(buf)
+				total += int64(n)
+				time.Sleep(4 * time.Millisecond) // about 8 MiB/s: the whole body takes ~1s
+			}
+			if total != size || !errors.Is(err, io.EOF) {
+				t.Fatalf("executor=%v layered=%v: read %d of %d bytes, %v", opts.Executor != nil, layered, total, size, err)
+			}
+		}
+	}
+}
+
+// A client that reads part of a response and then stops is cut by WriteTimeout
+// counted from its last progress, not kept until it finishes. The body is a
+// pre-built block written in a tight loop so the handler queues it promptly
+// regardless of machine load — the stall is the client's, not slow production.
+func TestWriteTimeoutCutsClientThatStopsMidResponse(t *testing.T) {
+	const size = 64 << 20
+	block := make([]byte, 1<<20)
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(size))
+		for sent := 0; sent < size; sent += len(block) {
+			if _, err := w.Write(block); err != nil {
+				return
+			}
+		}
+	})
+	for _, opts := range []Options{{}, {Executor: testExec}} {
+		opts.WriteTimeout = 300 * time.Millisecond
+		addr := startServer(t, h, opts)
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp := readResp(t, br, "GET")
+		read, _ := io.CopyN(io.Discard, resp.Body, 1<<20) // some progress, then silence
+		time.Sleep(1 * time.Second)
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, err := io.Copy(io.Discard, resp.Body)
+		if read+n >= size {
+			t.Fatalf("executor=%v: a client that stopped reading received the whole %d-byte response", opts.Executor != nil, size)
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			t.Fatalf("executor=%v: connection outlived WriteTimeout: ended only by the client's read deadline", opts.Executor != nil)
+		}
+	}
+}
+
 func TestKeepAliveSurvivesWriteTimeout(t *testing.T) {
 	addr := startServer(t, echoHandler(), Options{WriteTimeout: 200 * time.Millisecond, IdleTimeout: 5 * time.Second})
 	c, br := dial(t, addr)
@@ -692,6 +824,34 @@ func TestKeepAliveSurvivesWriteTimeout(t *testing.T) {
 	body, _ := io.ReadAll(resp2.Body)
 	if resp2.StatusCode != 200 || string(body) != "hello" {
 		t.Fatalf("second request: status=%d body=%q (connection killed early)", resp2.StatusCode, body)
+	}
+}
+
+// A sync handler's response to a client that stopped reading is cut by
+// WriteTimeout on both backends. The first flush drains the queue, so the
+// deadline must arm on the stall that follows, not only on a flush that leaves
+// bytes behind — the stdio writer once reported a batch only once all of it was
+// out, and a stalled batch never armed the deadline at all.
+func TestSyncWriteTimeoutCutsStalledClient(t *testing.T) {
+	const size = 64 << 20
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(size))
+		_, _ = w.Write(make([]byte, 1024))
+		time.Sleep(100 * time.Millisecond) // the first flush drains; the next write stalls
+		_, _ = w.Write(make([]byte, size-1024))
+	})
+	addr := startServer(t, h, Options{WriteTimeout: 300 * time.Millisecond, IdleTimeout: 30 * time.Second})
+	c, _ := dial(t, addr)
+	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	time.Sleep(1 * time.Second) // the client does not read; WriteTimeout must cut
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err := io.Copy(io.Discard, c)
+	if n >= size {
+		t.Fatalf("a stalled client received the whole %d-byte response", size)
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatal("connection outlived WriteTimeout: ended only by the client's read deadline")
 	}
 }
 

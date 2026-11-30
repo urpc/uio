@@ -79,8 +79,11 @@ import (
 //   - What the layers hold for the layers above counts against
 //     MaxInboundBuffered with the socket's own buffer: a stack whose layers
 //     hold the limit pulls nothing more from below until a read above makes
-//     room. A packet connection keeps no buffer to hold and is never paced:
-//     its PacketLayer carries whatever backpressure its protocol provides.
+//     room. While the Handler's input is paused the bound is DefaultDeliverBound
+//     instead, so a paused consumer's stack lets TCP flow control slow the peer
+//     rather than buffering up to a large limit. A packet connection keeps no
+//     buffer to hold and is never paced: its PacketLayer carries whatever
+//     backpressure its protocol provides.
 //   - Layers carry streams. A packet connection — UDP, IP, unixgram,
 //     unixpacket — takes a [PacketLayer] at the bottom of the chain, which
 //     reads its datagrams and hands the layers above the stream it makes of
@@ -143,8 +146,10 @@ type LayerHandler interface {
 	// and bytes still wait below, the turn calls it again. The bottom layer is
 	// not called at all while the stack holds MaxInboundBuffered unread, until
 	// a read above makes room; the layers above it go on moving what the stack
-	// already holds up. A layer whose own delivery to the layer above is full
-	// waits the same way — its next call is the turn the layer above reads on.
+	// already holds up. While the Handler's input is paused the stack retains
+	// no more than DefaultDeliverBound, whatever MaxInboundBuffered allows. A
+	// layer whose own delivery to the layer above is full waits the same way —
+	// its next call is the turn the layer above reads on.
 	OnRead(ctx LayerContext) error
 
 	// OnWrite runs for what the layer above writes, on the writer's
@@ -275,11 +280,12 @@ type LayerContext interface {
 // Upper is the inbound delivery buffer feeding the layer (or Handler) above.
 // Write always takes all of p and never fails. The framework paces the layer,
 // not its writes: once a layer's delivery reaches DefaultDeliverBound —
-// Events.MaxInboundBuffered, when set — the framework stops calling that
-// layer's OnRead until the layer above reads. What one write adds is not
-// capped: the write that crosses the bound, and any made from OnOpen, takes
-// the delivery past it by that write's size. Its methods run on the
-// connection's turn — in OnOpen, OnRead or OnTimer.
+// Events.MaxInboundBuffered, when set, but DefaultDeliverBound while the
+// Handler's input is paused — the framework stops calling that layer's OnRead
+// until the layer above reads. What one write adds is not capped: the write
+// that crosses the bound, and any made from OnOpen, takes the delivery past it
+// by that write's size. Its methods run on the connection's turn — in OnOpen,
+// OnRead or OnTimer.
 type Upper interface {
 	io.Writer
 

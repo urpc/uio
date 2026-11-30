@@ -26,17 +26,33 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/urpc/uio"
 )
 
 func startServer(t *testing.T, h Handler, opts Options) string {
 	t.Helper()
+	_, addr := startServerOf(t, h, opts)
+	return addr
+}
+
+// startServerOf is startServer that also returns the Server, for its Stats.
+func startServerOf(t *testing.T, h Handler, opts Options, lopts ...uio.ListenOption) (*Server, string) {
+	t.Helper()
 	opts.Handler = h
 	srv := NewServer(opts)
+	return srv, serveLocal(t, srv, lopts...)
+}
+
+// serveLocal serves srv on a loopback port and returns its address. A test
+// that tunes srv.Events() does so before calling it.
+func serveLocal(t *testing.T, srv *Server, lopts ...uio.ListenOption) string {
+	t.Helper()
 	go srv.Serve()
 	t.Cleanup(func() { _ = srv.Close(); _ = srv.Wait() })
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		ln, err := srv.Listen("tcp://127.0.0.1:0")
+		ln, err := srv.Listen("tcp://127.0.0.1:0", lopts...)
 		if err == nil {
 			return ln.Addr().String()
 		}

@@ -27,7 +27,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/urpc/uio"
@@ -95,8 +94,7 @@ func main() {
 	listenOpts := []uio.ListenOption{uio.WithLayers(ukcp.ServerLayer(kcpOpts))}
 	if *sockBuf > 0 {
 		listenOpts = append(listenOpts, uio.WithListenControl(func(_, _ string, fd uintptr) error {
-			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, *sockBuf)
-			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, *sockBuf)
+			setSocketBuffers(fd, *sockBuf)
 			return nil
 		}))
 	}

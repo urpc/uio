@@ -8,7 +8,7 @@ import (
 // Control counts the reasons one input boundary is paused. While any owner
 // holds a pause the boundary's consumer callback does not run; the boundary
 // keeps its input and decides for itself what else stops (a plain socket
-// stops reading it, a layer stack keeps reading up to its bounds).
+// stops reading it, a layer stack reads on only up to DefaultDeliverBound).
 //
 // Besides the count it keeps one fact for the boundary: a release whose
 // resume turn has not reached the consumer yet (see Held). The end of the
