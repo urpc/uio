@@ -169,6 +169,73 @@ func TestSendFileOnATurnKeepsWriteOrder(t *testing.T) {
 	}
 }
 
+type sendFileWrapperConn struct {
+	Conn
+}
+
+func (w sendFileWrapperConn) Unwrap() Conn { return w.Conn }
+
+// SendFile unwraps decorator connections implementing Unwrapper, preserving
+// both native zero-copy on plain sockets and MaxOutboundBuffered / overflow
+// accounting on layered stacks.
+func TestSendFileUnwrapsDecoratorConn(t *testing.T) {
+	t.Run("plain-socket-wrapper", func(t *testing.T) {
+		path, data := patternFile(t, 128<<10)
+		ev := &Events{}
+		ev.Handler = FuncHandler{Read: func(c Conn) error {
+			_, _ = c.Discard(-1)
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			if n, err := SendFile(sendFileWrapperConn{c}, f, 0, -1); n != int64(len(data)) || err != nil {
+				t.Errorf("SendFile via wrapper = (%d, %v), want (%d, nil)", n, err, len(data))
+			}
+			return c.Close()
+		}}
+		cli := dialServed(t, ev)
+		if _, err := cli.Write([]byte("go")); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(cli)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatalf("got %d bytes, want %d", len(got), len(data))
+		}
+	})
+
+	t.Run("layered-wrapper-enforces-budget-and-stats", func(t *testing.T) {
+		path, _ := patternFile(t, 128<<10)
+		sendErr := make(chan error, 1)
+		ev := &Events{MaxOutboundBuffered: 32 << 10}
+		ev.Handler = FuncHandler{Read: func(c Conn) error {
+			_, _ = c.Discard(-1)
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			_, err = SendFile(sendFileWrapperConn{c}, f, 0, -1)
+			sendErr <- err
+			return c.Close()
+		}}
+		cli := dialServed(t, ev, WithLayers(PassThroughLayer))
+		if _, err := cli.Write([]byte("go")); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(cli)
+		if err := <-sendErr; !errors.Is(err, ErrOutboundOverflow) {
+			t.Fatalf("SendFile via layered wrapper = %v, want ErrOutboundOverflow", err)
+		}
+		if got := ev.Stats().OutboundOverflows; got == 0 {
+			t.Fatalf("Stats().OutboundOverflows = %d, want > 0", got)
+		}
+	})
+}
+
 
 
 

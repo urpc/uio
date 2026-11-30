@@ -456,10 +456,17 @@ func (hc *httpConn) armWriteDeadline() {
 		return
 	}
 	hc.wdMu.Lock()
-	if hc.wdAt.Load() == 0 && hc.conn.OutboundBuffered() > 0 {
+	if hc.wdAt.Load() == 0 {
 		now := time.Now()
-		_ = hc.conn.SetWriteDeadline(now.Add(d))
+		// Publish wdAt before rechecking OutboundBuffered: an observer that just
+		// drained the queue reads wdAt after updating OutboundBuffered, so
+		// either it sees wdAt != 0 and clears under wdMu, or we see 0 and skip.
 		hc.wdAt.Store(now.UnixNano())
+		if hc.conn.OutboundBuffered() > 0 {
+			_ = hc.conn.SetWriteDeadline(now.Add(d))
+		} else {
+			hc.wdAt.Store(0)
+		}
 	}
 	hc.wdMu.Unlock()
 }
@@ -534,18 +541,23 @@ func (hc *httpConn) noteWriteProgress() {
 		return
 	}
 	hc.wdMu.Lock()
-	if hc.conn.OutboundBuffered() > 0 {
-		if at := hc.wdAt.Load(); at == 0 || now.Sub(time.Unix(0, at)) >= d/8 {
+	if at := hc.wdAt.Load(); at == 0 || now.Sub(time.Unix(0, at)) >= d/8 {
+		hc.wdAt.Store(now.UnixNano())
+		if hc.conn.OutboundBuffered() > 0 {
 			_ = hc.conn.SetWriteDeadline(now.Add(d))
-			hc.wdAt.Store(now.UnixNano())
+		} else {
+			hc.wdAt.Store(0)
+			if at != 0 {
+				_ = hc.conn.SetWriteDeadline(time.Time{})
+			}
 		}
 	}
 	hc.wdMu.Unlock()
 }
 
-// clearWriteDeadline drops the write deadline once the queue has drained. An
-// observer that read wdAt unset while a gated writer was arming skips it;
-// the piece that writer sends once its wait ends brings the report that does.
+// clearWriteDeadline drops the write deadline once the queue has drained.
+// armWriteDeadline publishes wdAt before rechecking OutboundBuffered, so a
+// draining observer never misses an arming deadline.
 func (hc *httpConn) clearWriteDeadline() {
 	hc.wdMu.Lock()
 	if hc.wdAt.Load() != 0 && hc.conn.OutboundBuffered() == 0 {
@@ -1195,15 +1207,18 @@ func (hc *httpConn) handleConnect() error {
 	}
 	conn := hc.conn
 	timeout := hc.srv.opts.ConnectTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
 	hc.handOver() // the tunnel goroutines own the connection
 	hc.srv.stats.totalResponses.Add(1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if timeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+		}
 		targetConn, err := dial(ctx, target)
-		cancel()
+		if cancel != nil {
+			cancel()
+		}
 		if err != nil {
 			_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 			_ = conn.Close()

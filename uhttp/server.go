@@ -18,6 +18,7 @@ package uhttp
 
 import (
 	"context"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,9 +71,17 @@ func (s *Server) Events() *uio.Events { return s.ev }
 
 // Listen adds a listener. Use uio.WithLayers to stack a transport (http over X).
 func (s *Server) Listen(addr string, opts ...uio.ListenOption) (uio.Listener, error) {
+	if s.shuttingDown.Load() {
+		return nil, net.ErrClosed
+	}
 	ln, err := s.ev.Listen(addr, opts...)
 	if err == nil {
 		s.mu.Lock()
+		if s.shuttingDown.Load() {
+			s.mu.Unlock()
+			_ = ln.Close()
+			return nil, net.ErrClosed
+		}
 		s.listeners = append(s.listeners, ln)
 		s.mu.Unlock()
 	}
@@ -80,7 +89,41 @@ func (s *Server) Listen(addr string, opts ...uio.ListenOption) (uio.Listener, er
 }
 
 // Serve listens on addrs and serves until stopped, returning the cause.
-func (s *Server) Serve(addrs ...string) error { return s.ev.Serve(addrs...) }
+// Addresses passed to Serve are registered through Listen in OnStart so
+// Shutdown stops accepting on them just like listeners added via Listen.
+func (s *Server) Serve(addrs ...string) error {
+	if len(addrs) == 0 {
+		return s.ev.Serve()
+	}
+	prevHooks := s.ev.Hooks
+	var listenErr error
+	s.ev.Hooks = uio.FuncHandler{
+		Start: func(ev *uio.Events) {
+			for _, addr := range addrs {
+				if addr == "" {
+					continue
+				}
+				if _, listenErr = s.Listen(addr); listenErr != nil {
+					_ = ev.Close(listenErr)
+					return
+				}
+			}
+			if prevHooks != nil {
+				prevHooks.OnStart(ev)
+			}
+		},
+		Stop: func(ev *uio.Events) {
+			if prevHooks != nil {
+				prevHooks.OnStop(ev)
+			}
+		},
+	}
+	err := s.ev.Serve()
+	if listenErr != nil {
+		return listenErr
+	}
+	return err
+}
 
 // Close stops the server immediately, ending live connections.
 func (s *Server) Close() error { return s.ev.Close(nil) }

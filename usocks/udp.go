@@ -51,6 +51,7 @@ type udpRelay struct {
 
 	mu        sync.Mutex
 	assocs    map[netip.AddrPort]*udpAssociation // relay listener addr -> association
+	started   bool                               // lazy: loops and sweep start on first UDP ASSOCIATE
 	closed    bool
 	stop      chan struct{}
 	sweepDone chan struct{} // closed when the idle sweep goroutine exits
@@ -113,10 +114,20 @@ func newUDPRelay(opts Options) *udpRelay {
 	}
 	// A SOCKS UDP datagram can carry a full 65535-byte UDP payload; the default
 	// 4 KiB read buffer would truncate it. Read whole datagrams.
+	// Loops and the idle sweep start lazily on the first UDP ASSOCIATE so
+	// constructing a Server (or serving CONNECT-only traffic) spawns nothing.
 	r.ev = &uio.Events{Handler: r, ReadBufferSize: 64 << 10}
+	return r
+}
+
+// start launches the relay's event loops and idle sweep once, under r.mu.
+func (r *udpRelay) startLocked() {
+	if r.started {
+		return
+	}
+	r.started = true
 	go r.ev.Serve()
 	go r.sweep()
-	return r
 }
 
 // associate allocates a relay listener for a UDP ASSOCIATE and returns it with
@@ -133,6 +144,7 @@ func (r *udpRelay) associate(clientTCP uio.Conn, expect netip.AddrPort, username
 		r.mu.Unlock()
 		return nil, netip.AddrPort{}, errTooManyAssociations
 	}
+	r.startLocked()
 	r.mu.Unlock()
 
 	ln, err := r.listen()
@@ -171,6 +183,12 @@ func (r *udpRelay) associate(clientTCP uio.Conn, expect netip.AddrPort, username
 func (r *udpRelay) listen() (uio.PacketListener, error) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
+		r.mu.Lock()
+		closed := r.closed
+		r.mu.Unlock()
+		if closed {
+			return nil, net.ErrClosed
+		}
 		ln, err := r.ev.Listen("udp://:0")
 		if err == nil {
 			return ln.(uio.PacketListener), nil
@@ -203,6 +221,7 @@ func (r *udpRelay) close() {
 		return
 	}
 	r.closed = true
+	started := r.started
 	close(r.stop)
 	assocs := make([]*udpAssociation, 0, len(r.assocs))
 	for _, a := range r.assocs {
@@ -214,13 +233,21 @@ func (r *udpRelay) close() {
 		a.cancel()
 		_ = a.ln.Close()
 	}
-	_ = r.ev.Close(nil)
+	if started {
+		_ = r.ev.Close(nil)
+	}
 }
 
 // wait blocks until the relay's loops, idle sweep and in-flight resolver
 // goroutines have stopped. It is called after close, so the sweep's stop channel
 // is already closed and each association's context is cancelled.
 func (r *udpRelay) wait() {
+	r.mu.Lock()
+	started := r.started
+	r.mu.Unlock()
+	if !started {
+		return
+	}
 	_ = r.ev.Wait()
 	<-r.sweepDone
 	r.dnsWG.Wait()

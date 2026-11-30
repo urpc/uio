@@ -275,3 +275,54 @@ func TestBridgeWithoutUpstreamResetsClient(t *testing.T) {
 		t.Fatal("client read succeeded without an upstream")
 	}
 }
+
+func TestBridgeDialTimeout(t *testing.T) {
+	t.Run("default-zero-no-deadline", func(t *testing.T) {
+		hasDeadline := make(chan bool, 1)
+		br := &Bridge{
+			Dial: func(ctx context.Context, _ uio.Conn, _ DialFunc) (uio.Conn, error) {
+				_, ok := ctx.Deadline()
+				hasDeadline <- ok
+				return nil, errors.New("stop")
+			},
+		}
+		addr := bridgeServe(t, br.Events())
+		conn := bridgeDial(t, addr)
+		defer conn.Close()
+		select {
+		case got := <-hasDeadline:
+			if got {
+				t.Fatal("DialTimeout=0 unexpectedly attached a deadline to ctx")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Dial was never called")
+		}
+	})
+
+	t.Run("positive-cancels-dial", func(t *testing.T) {
+		ctxErr := make(chan error, 1)
+		br := &Bridge{
+			DialTimeout: 60 * time.Millisecond,
+			Dial: func(ctx context.Context, _ uio.Conn, _ DialFunc) (uio.Conn, error) {
+				<-ctx.Done()
+				ctxErr <- ctx.Err()
+				return nil, ctx.Err()
+			},
+		}
+		addr := bridgeServe(t, br.Events())
+		conn := bridgeDial(t, addr)
+		defer conn.Close()
+		select {
+		case err := <-ctxErr:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("dial ctx err = %v, want DeadlineExceeded", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Dial did not time out")
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err := io.ReadFull(conn, make([]byte, 1)); err == nil {
+			t.Fatal("client read succeeded after dial timeout")
+		}
+	})
+}

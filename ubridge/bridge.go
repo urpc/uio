@@ -25,6 +25,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/readcontrol"
@@ -116,6 +117,9 @@ type Bridge struct {
 	// watermark of its destination's queue (default 256 KiB). It also
 	// becomes the Events' MaxInboundBuffered.
 	InboundLimit int
+	// DialTimeout bounds the upstream dial in OnOpen when positive. Zero leaves
+	// the dial without a deadline of its own.
+	DialTimeout time.Duration
 	// GracefulDialError closes the client leg gracefully when Dial fails,
 	// draining whatever the Dial hook queued (a protocol error reply) before
 	// the end, instead of resetting it. The default false resets the client,
@@ -335,16 +339,22 @@ func (b *Bridge) OnOpen(c uio.Conn) {
 		helper = up
 		return up, err
 	}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if b.DialTimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, b.DialTimeout)
+		defer cancel()
+	}
 	var up uio.Conn
 	var err error
 	switch {
 	case b.Dial != nil:
-		up, err = b.Dial(context.Background(), c, dial)
+		up, err = b.Dial(ctx, c, dial)
 		if err != nil {
 			b.dialFailures.Add(1)
 		}
 	case b.Upstream != "":
-		up, err = dial(context.Background(), b.Upstream)
+		up, err = dial(ctx, b.Upstream)
 		if err != nil {
 			b.dialFailures.Add(1)
 		}

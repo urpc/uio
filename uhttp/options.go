@@ -84,7 +84,8 @@ type Options struct {
 	// requested authority, and uhttp answers 200 then relays the two legs
 	// bidirectionally. nil disables CONNECT (answered 501).
 	ConnectDial func(ctx context.Context, target string) (net.Conn, error)
-	// ConnectTimeout bounds the CONNECT target dial; default 30s.
+	// ConnectTimeout bounds the CONNECT target dial when positive; zero disables
+	// the dial timeout.
 	ConnectTimeout time.Duration
 	// ConnectIdleTimeout closes a CONNECT tunnel after this long without bytes
 	// in either direction; default 5m. Negative disables the idle watchdog.

@@ -17,9 +17,30 @@
 package usocks
 
 import (
+	"runtime"
 	"testing"
 	"time"
 )
+
+// Constructing a Server without calling Serve must not spawn background
+// goroutines (the UDP relay starts lazily on first UDP ASSOCIATE).
+func TestNewServerSpawnsNoGoroutines(t *testing.T) {
+	runtime.GC()
+	time.Sleep(10 * time.Millisecond)
+	before := runtime.NumGoroutine()
+	const n = 20
+	servers := make([]*Server, n)
+	for i := range servers {
+		servers[i] = NewServer(Options{})
+	}
+	time.Sleep(10 * time.Millisecond)
+	after := runtime.NumGoroutine()
+	// Keep servers reachable past the measurement, then drop without Serve/Close.
+	runtime.KeepAlive(servers)
+	if after-before > 2 {
+		t.Fatalf("NewServer x%d spawned %d goroutines (before=%d after=%d), want 0", n, after-before, before, after)
+	}
+}
 
 // Wait joins the relay even when the main engine's lifecycle ends without
 // Server.Close: a Serve that fails to initialize must not leave Wait hanging on

@@ -95,21 +95,13 @@ func NewServer(opts Options) *Server {
 	s.ev = &uio.Events{
 		Handler:        s,
 		Observer:       s.bridge,
-		Hooks:          s.bridge, // bridge.OnStart binds the bridge to this Events
+		Hooks:          s, // OnStart binds the bridge; OnStop stops the UDP relay
 		AllowHalfOpen:  true,
 		ReadBufferSize: 64 << 10,
 	}
 	if opts.InboundLimit > 0 {
 		s.ev.MaxInboundBuffered = opts.InboundLimit
 	}
-	// Couple the relay's life to the main engine's: whenever the engine's
-	// lifecycle completes — Close, a Serve that failed to initialize, or a stop
-	// through the Events() escape hatch — the relay stops too, so Wait joins it
-	// rather than hanging on a relay nothing else will close.
-	go func() {
-		_ = s.ev.Wait()
-		s.relay.close()
-	}()
 	return s
 }
 
@@ -139,6 +131,7 @@ func (s *Server) Close() error {
 // including the UDP relay's own loops — and OnStop has returned.
 func (s *Server) Wait() error {
 	err := s.ev.Wait()
+	s.relay.close()
 	s.relay.wait()
 	return err
 }
@@ -258,8 +251,11 @@ func (s *Server) OnClose(c uio.Conn, err error) {
 
 func (s *Server) OnBytesRead(c uio.Conn, n int)    { s.bridge.OnBytesRead(c, n) }
 func (s *Server) OnBytesWritten(c uio.Conn, n int) { s.bridge.OnBytesWritten(c, n) }
-func (s *Server) OnStart(ev *uio.Events)           { s.bridge.OnStart(ev) }
-func (s *Server) OnStop(ev *uio.Events)            { s.bridge.OnStop(ev) }
+func (s *Server) OnStart(ev *uio.Events) { s.bridge.OnStart(ev) }
+func (s *Server) OnStop(ev *uio.Events) {
+	s.relay.close()
+	s.bridge.OnStop(ev)
+}
 
 // step advances the handshake by one message, returning the bytes consumed
 // (0 while more are needed). On the request it completes the handshake.

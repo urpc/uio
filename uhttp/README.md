@@ -116,7 +116,7 @@ read when the server starts.
 | `AllowHalfOpen` | off | Allows responding after the peer half-closes its write side. |
 | `ReadBufferSize` | uio default (4 KiB) | Bytes per socket read. |
 | `ConnectDial` | nil | Enables `CONNECT` tunneling by dialing the requested authority; nil answers 501. |
-| `ConnectTimeout` | 30 s | Bounds the `CONNECT` target dial. |
+| `ConnectTimeout` | off (`0`) | Bounds the `CONNECT` target dial when positive. |
 | `ConnectIdleTimeout` | 5 m | Closes a `CONNECT` tunnel idle this long in either direction; negative disables the watchdog. |
 
 The request-target is limited to 8 KiB (longer is answered 414). Timeouts accept

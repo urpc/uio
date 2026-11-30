@@ -492,3 +492,127 @@ func TestMaxConnsAccounting(t *testing.T) {
 	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 	waitConns(t, srv, 1)
 }
+
+// Shutdown stops accepting on listeners started via Serve(addrs...) while
+// letting in-flight requests complete cleanly.
+func TestShutdownStopsServeListeners(t *testing.T) {
+	// Pick a free ephemeral port and release it right before Serve binds it.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.Addr().String()
+	_ = probe.Close()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		close(entered)
+		<-release
+		_, _ = w.WriteString("done")
+	})
+	srv := NewServer(Options{Handler: h})
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve("tcp://" + addr) }()
+	t.Cleanup(func() { _ = srv.Close(); _ = srv.Wait() })
+
+	// Connect once Serve has bound addr.
+	var c net.Conn
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err = net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Serve never bound %s: %v", addr, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	<-entered
+
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- srv.Shutdown(context.Background()) }()
+
+	// Wait until Shutdown closes the listener so new dials are refused while
+	// the in-flight request is still running.
+	refused := false
+	stopWait := time.Now().Add(3 * time.Second)
+	for time.Now().Before(stopWait) {
+		nc, derr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if derr != nil {
+			refused = true
+			break
+		}
+		_ = nc.Close()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !refused {
+		close(release)
+		t.Fatal("Shutdown did not close the listener started by Serve(addr)")
+	}
+
+	// Release the in-flight request; it must finish and Shutdown must return nil.
+	close(release)
+	resp := readResp(t, bufio.NewReader(c), "GET")
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(body) != "done" {
+		t.Fatalf("in-flight response: status=%d body=%q", resp.StatusCode, body)
+	}
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown returned %v, want nil", err)
+	}
+	select {
+	case <-serveDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not exit after Shutdown")
+	}
+}
+
+// ConnectTimeout defaults to zero (no deadline on ConnectDial's context) and
+// bounds the dial when positive.
+func TestConnectTimeoutDefaultZeroAndPositive(t *testing.T) {
+	t.Run("default-zero-no-deadline", func(t *testing.T) {
+		hasDeadline := make(chan bool, 1)
+		addr := startServer(t, nil, Options{
+			ConnectDial: func(ctx context.Context, target string) (net.Conn, error) {
+				_, ok := ctx.Deadline()
+				hasDeadline <- ok
+				return nil, net.ErrClosed
+			},
+		})
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+		resp := readResp(t, br, "CONNECT")
+		if resp.StatusCode != 502 {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if <-hasDeadline {
+			t.Fatal("ConnectTimeout=0 unexpectedly attached a deadline to ctx")
+		}
+	})
+
+	t.Run("positive-cancels-dial", func(t *testing.T) {
+		ctxErr := make(chan error, 1)
+		addr := startServer(t, nil, Options{
+			ConnectTimeout: 60 * time.Millisecond,
+			ConnectDial: func(ctx context.Context, target string) (net.Conn, error) {
+				<-ctx.Done()
+				ctxErr <- ctx.Err()
+				return nil, ctx.Err()
+			},
+		})
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+		resp := readResp(t, br, "CONNECT")
+		if resp.StatusCode != 502 {
+			t.Fatalf("status = %d, want 502", resp.StatusCode)
+		}
+		if err := <-ctxErr; err != context.DeadlineExceeded {
+			t.Fatalf("dial ctx err = %v, want DeadlineExceeded", err)
+		}
+	})
+}

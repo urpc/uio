@@ -66,13 +66,14 @@ func SendFile(conn Lower, file *os.File, offset, count int64) (int64, error) {
 	if conn == nil {
 		return 0, ErrUnsupported
 	}
-	if sl, ok := conn.(socketLower); ok {
-		conn = sl.Conn
+	base := unwrapBase(conn)
+	if sl, ok := base.(socketLower); ok {
+		base = sl.Conn
 	}
-	if fdc, ok := conn.(*fdConn); ok {
+	if fdc, ok := base.(*fdConn); ok {
 		return fdc.sendFile(file, offset, count)
 	}
-	return sendFileUserspace(conn, file, offset, count)
+	return sendFileUserspace(base, file, offset, count)
 }
 
 func sendFileUserspace(dst Lower, file *os.File, offset, count int64) (int64, error) {
