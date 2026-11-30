@@ -492,10 +492,6 @@ func (l *layerNode) roomMade() {
 // Write enters the layer, once it opened the layers above; the Handler's
 // writes are admitted against MaxOutboundBuffered first.
 func (l *layerNode) Write(p []byte) (int, error) {
-	return l.writeNonBlocking(p)
-}
-
-func (l *layerNode) writeNonBlocking(p []byte) (int, error) {
 	if err := l.enter(len(p)); err != nil {
 		return 0, err
 	}
@@ -513,10 +509,6 @@ func (l *layerNode) writeNonBlocking(p []byte) (int, error) {
 }
 
 func (l *layerNode) Writev(vec [][]byte) (int, error) {
-	return l.writevNonBlocking(vec)
-}
-
-func (l *layerNode) writevNonBlocking(vec [][]byte) (int, error) {
 	size := 0
 	for _, segment := range vec {
 		size += len(segment)
@@ -616,10 +608,6 @@ func (l *layerNode) isTop() bool { return l.index == len(l.stack.layers)-1 }
 // ErrOutboundOverflow leaves the buffer the caller's; any other outcome
 // consumes it, and a partial one reports io.ErrShortWrite.
 func (l *layerNode) WriteOwned(buffer *Buffer) (int, error) {
-	return l.writeOwnedNonBlocking(buffer)
-}
-
-func (l *layerNode) writeOwnedNonBlocking(buffer *Buffer) (int, error) {
 	if buffer == nil {
 		return 0, nil
 	}
@@ -641,7 +629,7 @@ func (l *layerNode) writeOwnedNonBlocking(buffer *Buffer) (int, error) {
 		}
 		return n, err
 	}
-	n, err := l.writeNonBlocking(buffer.Bytes())
+	n, err := l.Write(buffer.Bytes())
 	if err == nil {
 		n = buffer.Len()
 	} else if errors.Is(err, ErrOutboundOverflow) {
@@ -658,7 +646,7 @@ func (l *layerNode) writeOwnedPreservePartial(buffer *Buffer) (int, error) {
 	if buffer == nil {
 		return 0, nil
 	}
-	n, err := l.writeNonBlocking(buffer.Bytes())
+	n, err := l.Write(buffer.Bytes())
 	if err == nil {
 		n = buffer.Len()
 		ReleaseBuffer(buffer)

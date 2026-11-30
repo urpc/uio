@@ -22,7 +22,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -483,8 +482,14 @@ func TestStreamLowerEndAfterBackpressure(t *testing.T) {
 	// The session sees the stream below end while the layer above still
 	// holds its read back: the bytes waiting in the queue must survive it.
 	waitUntil(t, "the lower end to arrive", func() bool {
-		s, ok := uio.FindLayer[interface{ debugLifecycle() string }](conn)
-		return ok && strings.Contains(s.debugLifecycle(), "lower-end")
+		s, ok := findKCPConn(conn)
+		if !ok {
+			return false
+		}
+		s.mu.Lock()
+		ended := s.lowerEnded
+		s.mu.Unlock()
+		return ended
 	})
 	if got := received.Load(); got != 0 {
 		t.Fatalf("read %d bytes before the release: the layer above was not behind", got)
@@ -762,4 +767,8 @@ func TestTinyWritesChargeTheirOwnBytes(t *testing.T) {
 	if _, err := sc.Write([]byte("c")); !errors.Is(err, uio.ErrOutboundOverflow) {
 		t.Fatalf("a third byte past the bound: %v, want ErrOutboundOverflow", err)
 	}
+}
+
+func findKCPConn(c uio.Conn) (*conn, bool) {
+	return uio.FindLayer[*conn](c)
 }

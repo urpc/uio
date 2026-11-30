@@ -279,15 +279,19 @@ func TestHalfCloseThroughKCPAndTLS(t *testing.T) {
 		default:
 			why = append(why, "server conn open")
 		}
-		if s, ok := uio.FindLayer[interface{ debugLifecycle() string }](conn); ok {
-			why = append(why, "client kcp: "+s.debugLifecycle())
+		if s, ok := findKCPConn(conn); ok {
+			s.mu.Lock()
+			why = append(why, fmt.Sprintf("client kcp: fin=%v peerFin=%v lowerEnded=%v ended=%v closed=%v", s.finQueued, s.peerFin, s.lowerEnded, s.ended, s.closed))
+			s.mu.Unlock()
 		}
 		serverConnMu.Lock()
 		sc := serverConn
 		serverConnMu.Unlock()
 		if sc != nil {
-			if s, ok := uio.FindLayer[interface{ debugLifecycle() string }](sc); ok {
-				why = append(why, "server kcp: "+s.debugLifecycle())
+			if s, ok := findKCPConn(sc); ok {
+				s.mu.Lock()
+				why = append(why, fmt.Sprintf("server kcp: fin=%v peerFin=%v lowerEnded=%v ended=%v closed=%v", s.finQueued, s.peerFin, s.lowerEnded, s.ended, s.closed))
+				s.mu.Unlock()
 			}
 		}
 		t.Fatalf("CloseWrite: %v (%s)", err, strings.Join(why, "; "))

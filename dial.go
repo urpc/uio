@@ -24,7 +24,7 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/libp2p/go-reuseport"
+	"github.com/urpc/uio/internal/socket"
 )
 
 // SocketControl runs on a socket's descriptor, for the options the dedicated
@@ -237,13 +237,13 @@ func netListenConfigFor(reusePort bool, control SocketControl) net.ListenConfig 
 	switch {
 	case reusePort && control != nil:
 		config.Control = func(network, address string, conn syscall.RawConn) error {
-			if err := reuseport.Control(network, address, conn); err != nil {
+			if err := socket.ReusePortControl(network, address, conn); err != nil {
 				return err
 			}
 			return rawControl(control)(network, address, conn)
 		}
 	case reusePort:
-		config.Control = reuseport.Control
+		config.Control = socket.ReusePortControl
 	case control != nil:
 		config.Control = rawControl(control)
 	}

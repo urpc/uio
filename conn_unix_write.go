@@ -41,10 +41,6 @@ func (conn *fdConn) WriteString(value string) (int, error) {
 }
 
 func (conn *fdConn) Write(data []byte) (int, error) {
-	return conn.writeNonBlocking(data)
-}
-
-func (conn *fdConn) writeNonBlocking(data []byte) (int, error) {
 	if len(data) == 0 {
 		return 0, nil
 	}
@@ -73,10 +69,6 @@ func (conn *fdConn) writeNonBlocking(data []byte) (int, error) {
 }
 
 func (conn *fdConn) Writev(vec [][]byte) (int, error) {
-	return conn.writevNonBlocking(vec)
-}
-
-func (conn *fdConn) writevNonBlocking(vec [][]byte) (int, error) {
 	total := 0
 	for _, segment := range vec {
 		if len(segment) > int(^uint(0)>>1)-total {
@@ -114,10 +106,6 @@ func (conn *fdConn) writevNonBlocking(vec [][]byte) (int, error) {
 }
 
 func (conn *fdConn) WriteOwned(owned *Buffer) (int, error) {
-	return conn.writeOwnedNonBlocking(owned)
-}
-
-func (conn *fdConn) writeOwnedNonBlocking(owned *Buffer) (int, error) {
 	if owned == nil {
 		return 0, nil
 	}

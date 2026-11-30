@@ -1,3 +1,5 @@
+//go:build windows
+
 /*
  * Copyright 2024 the urpc project
  *
@@ -14,33 +16,21 @@
  * limitations under the License.
  */
 
-package uhttp
+package socket
 
 import (
-	"fmt"
-	"net/http"
+	"syscall"
 
-	"github.com/urpc/uio"
+	"golang.org/x/sys/windows"
 )
 
-func ListenAndServe(addr string, handler http.Handler) error {
-
-	var events uio.Events
-
-	events.Handler = uio.FuncHandler{
-		Open: func(c uio.Conn) {
-			c.SetUserdata(NewHttpConn(c, handler))
-		},
-		Read: func(c uio.Conn) error {
-			hConn := c.Userdata().(*HttpConn)
-			return hConn.ServeHTTP()
-		},
-	}
-
-	if err := events.Serve(addr); nil != err {
-		fmt.Println("server exited with error:", err)
+// ReusePortControl enables SO_REUSEADDR on a listening socket before bind.
+func ReusePortControl(_, _ string, c syscall.RawConn) error {
+	var optErr error
+	if err := c.Control(func(fd uintptr) {
+		optErr = windows.SetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_REUSEADDR, 1)
+	}); err != nil {
 		return err
 	}
-
-	return nil
+	return optErr
 }

@@ -58,15 +58,7 @@ var testHookQueuedSendfile atomic.Pointer[func(*fdConn)]
 // about to duplicate its file's descriptor, outside submitMu.
 var testHookQueueRangeDup atomic.Pointer[func(*fdConn)]
 
-func (conn *fdConn) hasNativeSendFile() bool {
-	return conn != nil && !conn.isDatagram() && socket.SupportsSendfile
-}
-
 func (conn *fdConn) sendFile(file *os.File, offset, count int64) (int64, error) {
-	return conn.sendFileNonBlocking(file, offset, count)
-}
-
-func (conn *fdConn) sendFileNonBlocking(file *os.File, offset, count int64) (int64, error) {
 	if conn == nil || conn.isDatagram() {
 		return 0, ErrUnsupported
 	}

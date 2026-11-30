@@ -14,15 +14,14 @@
  * limitations under the License.
  */
 
-// Command httpsvr serves net/http handlers on uio: uhttp is a small HTTP/1.1
-// server whose connections are uio's, so no goroutine serves a request.
+// Command httpsvr serves net/http handlers on uio using uhttp.AdaptHandler.
 package main
 
 import (
 	"fmt"
 	"net/http"
 
-	"github.com/urpc/uio/examples/httpsvr/uhttp"
+	"github.com/urpc/uio/uhttp"
 )
 
 func main() {
@@ -30,10 +29,11 @@ func main() {
 		_, _ = writer.Write([]byte("hello world!"))
 	})
 
-	// uhttp runs net/http handlers on uio connections: the handler above is
-	// reached with no goroutine and no net/http server of its own.
+	srv := uhttp.NewServer(uhttp.Options{
+		Handler: uhttp.AdaptHandler(http.DefaultServeMux),
+	})
 	fmt.Println("http on :8080")
-	if err := uhttp.ListenAndServe(":8080", nil); err != nil {
+	if err := srv.Serve(":8080"); err != nil {
 		fmt.Println("server exited with error:", err)
 	}
 }

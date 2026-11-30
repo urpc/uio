@@ -86,10 +86,7 @@ func sendFileUserspace(dst Lower, file *os.File, offset, count int64) (int64, er
 	return n, err
 }
 
-func writeOwnedNonBlockingForSendFile(dst Lower, buf *Buffer) (int, error) {
-	if fdc, ok := dst.(*fdConn); ok {
-		return fdc.writeOwnedNonBlocking(buf)
-	}
+func writeOwnedForSendFile(dst Lower, buf *Buffer) (int, error) {
 	if ln, ok := dst.(*layerNode); ok {
 		return ln.writeOwnedPreservePartial(buf)
 	}
@@ -174,7 +171,7 @@ func sendFileBuffered(dst Lower, file *os.File, offset, count int64) (int64, err
 	for len(bufs) > 0 {
 		buf := bufs[0]
 		bufs = bufs[1:]
-		nw, err := writeOwnedNonBlockingForSendFile(dst, buf)
+		nw, err := writeOwnedForSendFile(dst, buf)
 		if errors.Is(err, ErrOutboundOverflow) {
 			bytebuf.ReleaseBuffer(buf)
 		}

@@ -550,10 +550,6 @@ func (st *Stream) WriteTo(w io.Writer) (int64, error) {
 // window is exhausted it returns ErrOutboundOverflow; writers retry once the
 // peer's WindowUpdate wakes the stream.
 func (st *Stream) Write(p []byte) (int, error) {
-	return st.writeNonBlocking(p)
-}
-
-func (st *Stream) writeNonBlocking(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -639,13 +635,9 @@ func (st *Stream) WriteByte(c byte) error {
 
 // Writev writes the buffers as one stream segment.
 func (st *Stream) Writev(vec [][]byte) (int, error) {
-	return st.writevNonBlocking(vec)
-}
-
-func (st *Stream) writevNonBlocking(vec [][]byte) (int, error) {
 	total := 0
 	for _, b := range vec {
-		n, err := st.writeNonBlocking(b)
+		n, err := st.Write(b)
 		total += n
 		if err != nil {
 			return total, err
@@ -658,10 +650,6 @@ func (st *Stream) writevNonBlocking(vec [][]byte) (int, error) {
 }
 
 func (st *Stream) WriteOwned(buffer *uio.Buffer) (int, error) {
-	return st.writeOwnedNonBlocking(buffer)
-}
-
-func (st *Stream) writeOwnedNonBlocking(buffer *uio.Buffer) (int, error) {
 	if buffer == nil {
 		return 0, nil
 	}

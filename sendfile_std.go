@@ -21,17 +21,9 @@ package uio
 import (
 	"net"
 	"os"
-
-	"github.com/urpc/uio/internal/filerange"
 )
 
-func (fc *fdConn) hasNativeSendFile() bool { return false }
-
 func (fc *fdConn) sendFile(file *os.File, offset, count int64) (int64, error) {
-	return fc.sendFileNonBlocking(file, offset, count)
-}
-
-func (fc *fdConn) sendFileNonBlocking(file *os.File, offset, count int64) (int64, error) {
 	if fc == nil || fc.udp != nil {
 		return 0, ErrUnsupported
 	}
@@ -39,12 +31,4 @@ func (fc *fdConn) sendFileNonBlocking(file *os.File, offset, count int64) (int64
 		return 0, net.ErrClosed
 	}
 	return sendFileUserspace(fc, file, offset, count)
-}
-
-// sendFileRange reads r into memory: this backend has no sendfile(2).
-func (fc *fdConn) sendFileRange(file *os.File, r filerange.Range) (int64, error) {
-	if fc.writeSideClosed() || fc.closingOrDraining() {
-		return 0, net.ErrClosed
-	}
-	return sendFileBuffered(fc, file, r.Start, r.Len)
 }

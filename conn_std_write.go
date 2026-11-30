@@ -53,10 +53,6 @@ func (fc *fdConn) coalesceBlockSize() int {
 }
 
 func (fc *fdConn) Write(p []byte) (n int, err error) {
-	return fc.writeNonBlocking(p)
-}
-
-func (fc *fdConn) writeNonBlocking(p []byte) (n int, err error) {
 	if fc.isClosing() {
 		return 0, net.ErrClosed
 	}
@@ -84,7 +80,7 @@ func (fc *fdConn) writeNonBlocking(p []byte) (n int, err error) {
 			return 0, fc.errOutboundOverflow()
 		}
 		owned := bytebuf.CloneBuffer(p)
-		n, err := fc.writeOwnedNonBlocking(owned)
+		n, err := fc.WriteOwned(owned)
 		if errors.Is(err, ErrOutboundOverflow) {
 			// The clone never entered the queue, so Write still owns it.
 			bytebuf.ReleaseBuffer(owned)
@@ -170,10 +166,6 @@ func (fc *fdConn) retireOutboundReports() {
 // fixed writer vector can carry them; larger segment counts collapse into one
 // block to avoid retaining an unbounded pointer list.
 func (fc *fdConn) Writev(vec [][]byte) (n int, err error) {
-	return fc.writevNonBlocking(vec)
-}
-
-func (fc *fdConn) writevNonBlocking(vec [][]byte) (n int, err error) {
 	if fc.isClosing() {
 		return 0, net.ErrClosed
 	}
@@ -266,10 +258,6 @@ func (fc *fdConn) writevNonBlocking(vec [][]byte) (n int, err error) {
 }
 
 func (fc *fdConn) WriteOwned(owned *Buffer) (n int, err error) {
-	return fc.writeOwnedNonBlocking(owned)
-}
-
-func (fc *fdConn) writeOwnedNonBlocking(owned *Buffer) (n int, err error) {
 	if owned == nil {
 		return 0, nil
 	}

@@ -78,17 +78,3 @@ func WriteShared(conn Lower, sb *SharedBuffer) (int, error) {
 	}
 	return n, err
 }
-
-// TryWriteOwned submits buffer to conn without blocking. If conn's outbound
-// queue is full it returns ErrOutboundOverflow without releasing buffer, so the
-// caller can retry or release it.
-func TryWriteOwned(conn Conn, buffer *Buffer) (int, error) {
-	if fdc, ok := conn.(*fdConn); ok {
-		return fdc.writeOwnedNonBlocking(buffer)
-	}
-	if ln, ok := conn.(*layerNode); ok {
-		return ln.writeOwnedPreservePartial(buffer)
-	}
-	ReleaseBuffer(buffer)
-	return 0, ErrUnsupported
-}

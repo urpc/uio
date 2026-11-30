@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,13 +64,9 @@ type conn struct {
 	finQueued  bool // the end of this stream is queued in the engine
 	peerFin    bool // the peer's end arrived and was delivered up
 	lowerEnded bool // the stream below ended; its end goes up once drained
-	ended      bool // no further output or delivery, or the close ran
-	closed     bool // OnClose ran
-
-	debugNotes    []string
-	debugSawInput bool
-	debugSawData  bool
-	writeErr      error // the first write below that failed
+	ended    bool  // no further output or delivery, or the close ran
+	closed   bool  // OnClose ran
+	writeErr error // the first write below that failed
 
 	lastInbound time.Time // the last valid segment heard
 	lastProbe   time.Time // the last keepalive probe sent
@@ -173,7 +168,6 @@ func (c *conn) establish(conv uint32) {
 	c.kcp, c.conv = k, conv
 	c.mss = c.opts.MTU - kcpOverhead
 	c.lastInbound = time.Now()
-	c.debugNote("open")
 	c.stateConv.Store(conv)
 	c.publishState()
 	c.arm(0)
@@ -282,7 +276,6 @@ func (c *conn) armFor(deadline time.Time) {
 }
 
 func (c *conn) fatal(err error) {
-	c.debugNote("fatal: " + err.Error())
 	if c.writeErr == nil {
 		c.writeErr = err
 	}
@@ -442,12 +435,6 @@ func (c *conn) inputPacket(packet []byte) bool {
 	}
 
 	fed := false
-	defer func() {
-		if fed && !c.debugSawInput {
-			c.debugSawInput = true
-			c.debugNote("first input")
-		}
-	}()
 
 	// Fast path when session is already established and every segment in the
 	// datagram belongs to c.conv with frg == 0: feed the entire datagram in one
@@ -489,12 +476,6 @@ func (c *conn) inputPacket(packet []byte) bool {
 
 func (c *conn) inputStream() bool {
 	fed := false
-	defer func() {
-		if fed && !c.debugSawInput {
-			c.debugSawInput = true
-			c.debugNote("first input")
-		}
-	}()
 	consumed := 0
 	for {
 		rest := c.pending[consumed:]
@@ -567,7 +548,6 @@ func (c *conn) deliver() {
 		if len(payload) == 0 {
 			kcp.ReleasePayload(payload)
 			c.peerFin = true
-			c.debugNote("peer-fin")
 			up.End()
 			return
 		}
@@ -575,10 +555,6 @@ func (c *conn) deliver() {
 			kcp.ReleasePayload(payload)
 			c.fatal(errMessageTooLarge)
 			return
-		}
-		if !c.debugSawData {
-			c.debugSawData = true
-			c.debugNote("first data")
 		}
 		_, _ = up.Write(payload)
 		kcp.ReleasePayload(payload)
@@ -597,7 +573,6 @@ func (c *conn) streamLowerEnded(lower uio.Lower) {
 		return
 	}
 	c.lowerEnded = true
-	c.debugNote("lower-end")
 	c.deliver()
 }
 
@@ -606,7 +581,6 @@ func (c *conn) endLower() {
 		return
 	}
 	c.peerFin = true
-	c.debugNote("lower-eof")
 	c.ctx.Upper().End()
 }
 
@@ -653,7 +627,6 @@ func (c *conn) CloseWrite(uio.LayerContext) error {
 		return nil
 	}
 	c.finQueued = true
-	c.debugNote("closewrite")
 	if ret := c.kcp.Send(nil); ret != 0 {
 		return nil
 	}
@@ -669,7 +642,6 @@ func (c *conn) OnClosing(_ uio.LayerContext, cause error) {
 	if !c.ended && !c.closed && c.kcp != nil && graceful {
 		if !c.finQueued {
 			c.finQueued = true
-			c.debugNote("graceful close")
 			if c.kcp.Send(nil) == 0 {
 				c.kcp.Flush()
 				c.sendBatch()
@@ -683,9 +655,8 @@ func (c *conn) OnClosing(_ uio.LayerContext, cause error) {
 	c.stateLive.Store(false)
 }
 
-func (c *conn) OnClose(_ uio.LayerContext, cause error) {
+func (c *conn) OnClose(_ uio.LayerContext, _ error) {
 	c.mu.Lock()
-	c.debugNote("onclose: " + errorText(cause))
 	c.closed, c.ended = true, true
 	c.kcp = nil
 	c.pending = nil
@@ -815,23 +786,4 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
-}
-
-func (c *conn) debugNote(event string) {
-	if len(c.debugNotes) < 24 {
-		c.debugNotes = append(c.debugNotes, event)
-	}
-}
-
-func (c *conn) debugLifecycle() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return strings.Join(c.debugNotes, " | ")
-}
-
-func errorText(err error) string {
-	if err == nil {
-		return "<nil>"
-	}
-	return err.Error()
 }
