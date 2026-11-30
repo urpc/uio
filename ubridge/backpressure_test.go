@@ -240,7 +240,7 @@ func TestBridgePairDoesNotRetainAConnectionClosedBeforePublication(t *testing.T)
 	if err := bridgeAwait(t, done, "pair publication racing close"); !errors.Is(err, ErrPeerGone) {
 		t.Fatalf("Pair = %v, want closed peer", err)
 	}
-	if len(br.pairs) != 0 || b.State()&uio.StateClosed != 0 {
+	if br.Stats().ActiveLegs != 0 || b.State()&uio.StateClosed != 0 {
 		t.Fatal("failed publication retained entries or closed a caller-owned live endpoint")
 	}
 }
@@ -450,7 +450,7 @@ func TestBridgeCloseCannotLeaveALatePauseHeld(t *testing.T) {
 		t.Fatal("orphan did not finish after peer EOF")
 	}
 	br.OnClose(src, io.EOF)
-	if len(br.pairs) != 0 {
+	if br.Stats().ActiveLegs != 0 {
 		t.Fatal("closed pair remained registered")
 	}
 }
@@ -522,7 +522,7 @@ func TestBridgeDialValidationErrorClosesUncommittedUpstream(t *testing.T) {
 			t.Fatalf("close=%v, want validation error", err)
 		}
 	}
-	if pairs.Load() != 0 || len(br.pairs) != 0 {
+	if pairs.Load() != 0 || br.Stats().ActiveLegs != 0 {
 		t.Fatal("failed Dial committed a pair")
 	}
 }

@@ -145,7 +145,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
-	for s.stats.activeConns.Load() > 0 {
+	for s.stats.activeCount() > 0 {
 		select {
 		case <-ctx.Done():
 			_ = s.ev.Close(nil)
@@ -172,18 +172,18 @@ func (s *Server) onOpen(c uio.Conn) {
 	// A connection adopted already handed to a driver (a CONNECT tunnel leg):
 	// its userdata is the driver, not an HTTP conn. Count it; onClose releases it.
 	if _, ok := c.Userdata().(uio.Handler); ok {
-		s.stats.activeConns.Add(1)
+		s.stats.stripe(0).activeConns.Add(1)
 		return
 	}
-	if s.opts.MaxConns > 0 && s.stats.activeConns.Load() >= int64(s.opts.MaxConns) {
-		s.stats.rejected.Add(1)
+	if s.opts.MaxConns > 0 && s.stats.activeCount() >= int64(s.opts.MaxConns) {
+		s.stats.stripe(0).rejected.Add(1)
 		_ = c.Close()
 		return
 	}
 	hc := newHTTPConn(s, c)
 	c.SetUserdata(hc)
 	s.registry.add(hc)
-	s.stats.activeConns.Add(1)
+	s.stats.stripe(hc.key).activeConns.Add(1)
 }
 
 func (s *Server) onRead(c uio.Conn) error {
@@ -226,7 +226,7 @@ func (s *Server) onClose(c uio.Conn, err error) {
 	case uio.Handler:
 		// Hijacked to a driver: counted at open, so release the count here,
 		// then let the driver finish.
-		s.stats.activeConns.Add(-1)
+		s.stats.stripe(0).activeConns.Add(-1)
 		v.OnClose(c, err)
 	}
 	// A nil userdata means the connection was refused at open (MaxConns) and
@@ -234,31 +234,39 @@ func (s *Server) onClose(c uio.Conn, err error) {
 }
 
 func (s *Server) onBytesRead(c uio.Conn, n int) {
-	s.stats.bytesRead.Add(uint64(n))
-	if o, ok := c.Userdata().(uio.TrafficObserver); ok {
-		o.OnBytesRead(c, n)
+	switch v := c.Userdata().(type) {
+	case *httpConn:
+		s.stats.stripe(v.key).bytesRead.Add(uint64(n))
+	case uio.TrafficObserver:
+		s.stats.stripe(0).bytesRead.Add(uint64(n))
+		v.OnBytesRead(c, n)
+	default:
+		s.stats.stripe(0).bytesRead.Add(uint64(n))
 	}
 }
 
 func (s *Server) onBytesWritten(c uio.Conn, n int) {
-	s.stats.bytesWritten.Add(uint64(n))
-	if o, ok := c.Userdata().(uio.TrafficObserver); ok {
-		o.OnBytesWritten(c, n)
-	}
 	// The write deadline bounds a stall in a response's flush. Bytes still
 	// queued after a report are the state it can save: each report of progress
 	// pushes it back, and the flush that drains the last byte clears it, so a
 	// pooled idle connection carries no deadline and the request path never
 	// touches the timer at all.
-	if hc, ok := c.Userdata().(*httpConn); ok {
-		if g := hc.gate.Load(); g != nil {
+	switch v := c.Userdata().(type) {
+	case *httpConn:
+		s.stats.stripe(v.key).bytesWritten.Add(uint64(n))
+		if g := v.gate.Load(); g != nil {
 			g.signal()
 		}
 		if c.OutboundBuffered() > 0 {
-			hc.noteWriteProgress()
-		} else if hc.wdAt.Load() != 0 {
-			hc.clearWriteDeadline()
+			v.noteWriteProgress()
+		} else if v.wdAt.Load() != 0 {
+			v.clearWriteDeadline()
 		}
+	case uio.TrafficObserver:
+		s.stats.stripe(0).bytesWritten.Add(uint64(n))
+		v.OnBytesWritten(c, n)
+	default:
+		s.stats.stripe(0).bytesWritten.Add(uint64(n))
 	}
 }
 

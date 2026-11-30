@@ -95,6 +95,41 @@ func BenchmarkBridgeRelay(b *testing.B) {
 	}
 }
 
+// BenchmarkBridgeRelayParallel measures concurrent multi-connection throughput
+// through one Bridge, exposing lock/observer contention on wide hosts.
+func BenchmarkBridgeRelayParallel(b *testing.B) {
+	for _, size := range []int{128, 1024, 65536} {
+		b.Run(payloadName(size), func(b *testing.B) {
+			addr, cleanup := benchBridge(b)
+			defer cleanup()
+			b.SetBytes(int64(size))
+			b.SetParallelism(8)
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				conn, err := net.Dial("tcp", addr)
+				if err != nil {
+					b.Error(err)
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
+				payload := make([]byte, size)
+				echo := make([]byte, size)
+				for pb.Next() {
+					if _, err := conn.Write(payload); err != nil {
+						b.Error(err)
+						return
+					}
+					if _, err := io.ReadFull(conn, echo); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
+}
+
 func payloadName(size int) string {
 	switch {
 	case size >= 1<<20:

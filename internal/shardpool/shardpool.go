@@ -228,31 +228,63 @@ func New[T any](procs, capacity int, key func(T) uint32, run func(T)) *Pool[T] {
 }
 
 // AddKey and RemoveKey count the keys the pool serves, such as open
-// connections, and switch the number of active shards when the count reaches
-// a threshold.
-// Count and tier updates are one lifecycle operation: a delayed threshold
-// update must not overwrite a later split or merge. Queue submission only
-// reads active and never takes keyMu.
+// connections, and switch the number of active shards when the count crosses
+// a split or merge threshold. The common path is lock-free: keyMu is acquired
+// only when the count crosses a tier boundary. Queue submission only reads
+// active and never takes keyMu.
 func (pool *Pool[T]) AddKey() {
-	pool.keyMu.Lock()
-	switch pool.keys.Add(1) {
-	case int64(pool.base) * SplitKeysPerShard:
-		pool.active.Store(2 * pool.base)
-	case int64(pool.base) * SplitKeysPerShard4:
-		pool.active.Store(int32(len(pool.shards)))
+	n := pool.keys.Add(1)
+	base := int64(pool.base)
+	active := pool.active.Load()
+	if (active == pool.base && n >= base*SplitKeysPerShard) ||
+		(active == 2*pool.base && n >= base*SplitKeysPerShard4) {
+		pool.syncActive()
 	}
-	pool.keyMu.Unlock()
 }
 
 func (pool *Pool[T]) RemoveKey() {
-	pool.keyMu.Lock()
-	switch pool.keys.Add(-1) {
-	case int64(pool.base) * MergeKeysPerShard4:
-		pool.active.Store(2 * pool.base)
-	case int64(pool.base) * MergeKeysPerShard:
-		pool.active.Store(pool.base)
+	n := pool.keys.Add(-1)
+	base := int64(pool.base)
+	active := pool.active.Load()
+	if (active == int32(len(pool.shards)) && n <= base*MergeKeysPerShard4) ||
+		(active == 2*pool.base && n <= base*MergeKeysPerShard) {
+		pool.syncActive()
 	}
-	pool.keyMu.Unlock()
+}
+
+func (pool *Pool[T]) syncActive() {
+	pool.keyMu.Lock()
+	defer pool.keyMu.Unlock()
+	base := int64(pool.base)
+	for {
+		n := pool.keys.Load()
+		active := pool.active.Load()
+		next := active
+		switch active {
+		case pool.base:
+			if n >= base*SplitKeysPerShard4 {
+				next = int32(len(pool.shards))
+			} else if n >= base*SplitKeysPerShard {
+				next = 2 * pool.base
+			}
+		case 2 * pool.base:
+			if n >= base*SplitKeysPerShard4 {
+				next = int32(len(pool.shards))
+			} else if n <= base*MergeKeysPerShard {
+				next = pool.base
+			}
+		default:
+			if n <= base*MergeKeysPerShard {
+				next = pool.base
+			} else if n <= base*MergeKeysPerShard4 {
+				next = 2 * pool.base
+			}
+		}
+		if next == active {
+			return
+		}
+		pool.active.Store(next)
+	}
 }
 
 func (pool *Pool[T]) shard(task T) *shard[T] {

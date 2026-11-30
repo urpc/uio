@@ -156,3 +156,56 @@ func BenchmarkHTTPChunked(b *testing.B) {
 		resp.Body.Close()
 	}
 }
+
+// End-to-end parallel pipelined keep-alive GET across many connections, using a
+// minimal raw client so server-side counter/observer contention dominates.
+func BenchmarkHTTPGetParallel(b *testing.B) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.Header().Set("Content-Length", "5")
+		w.WriteString("hello")
+	})
+	addr := benchServer(b, h, Options{})
+	const batch = 16
+	oneReq := []byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	batchReq := make([]byte, 0, len(oneReq)*batch)
+	for range batch {
+		batchReq = append(batchReq, oneReq...)
+	}
+	// Probe one response length so the parallel loop reads raw bytes without
+	// client-side net/http allocation overhead.
+	probe, err := net.Dial("tcp", addr)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := probe.Write(oneReq); err != nil {
+		b.Fatal(err)
+	}
+	tmp := make([]byte, 256)
+	respLen, err := probe.Read(tmp)
+	_ = probe.Close()
+	if err != nil || respLen <= 0 {
+		b.Fatalf("probe read: %d, %v", respLen, err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			b.Error(err)
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, respLen*batch)
+		for pb.Next() {
+			if _, err := c.Write(batchReq); err != nil {
+				b.Error(err)
+				return
+			}
+			if _, err := io.ReadFull(c, buf); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}

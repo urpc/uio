@@ -21,7 +21,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -55,7 +54,6 @@ type Server struct {
 	ev      *uio.Events
 	opts    Options
 	dialSem chan struct{}
-	states  sync.Map // client leg Conn -> *connState, during the handshake only
 
 	handshakes   atomic.Uint64
 	connects     atomic.Uint64
@@ -94,7 +92,6 @@ func NewServer(opts Options) *Server {
 	s.relay = newUDPRelay(opts)
 	s.ev = &uio.Events{
 		Handler:        s,
-		Observer:       s.bridge,
 		Hooks:          s, // OnStart binds the bridge; OnStop stops the UDP relay
 		AllowHalfOpen:  true,
 		ReadBufferSize: 64 << 10,
@@ -164,21 +161,22 @@ func (s *Server) OnOpen(c uio.Conn) {
 	if _, up := c.Userdata().(upstreamMark); up {
 		return
 	}
-	s.states.Store(c, &connState{})
+	c.SetUserdata(&connState{})
 	_ = c.SetWakeDeadline(time.Now().Add(s.opts.handshakeTimeout()))
 }
 
 // OnRead runs the handshake state machine on a client leg, then hands the
 // connection to the bridge for the relay; a target leg relays directly.
 func (s *Server) OnRead(c uio.Conn) error {
-	if _, up := c.Userdata().(upstreamMark); up {
+	var st *connState
+	switch v := c.Userdata().(type) {
+	case upstreamMark:
 		return s.bridge.OnRead(c)
-	}
-	v, ok := s.states.Load(c)
-	if !ok {
+	case *connState:
+		st = v
+	default:
 		return nil
 	}
-	st := v.(*connState)
 	if st.done {
 		if st.udp != nil {
 			_, _ = c.Discard(-1) // UDP control channel carries no relay data
@@ -227,18 +225,15 @@ func (s *Server) OnRead(c uio.Conn) error {
 
 // OnTimer cuts a handshake that has not completed in time.
 func (s *Server) OnTimer(c uio.Conn) error {
-	if v, ok := s.states.Load(c); ok {
-		if st := v.(*connState); !st.done {
-			_ = c.Close()
-		}
+	if st, ok := c.Userdata().(*connState); ok && !st.done {
+		_ = c.Close()
 	}
 	return nil
 }
 
 // OnClose releases the Limiter slot and lets the bridge tear down its leg.
 func (s *Server) OnClose(c uio.Conn, err error) {
-	if v, ok := s.states.LoadAndDelete(c); ok {
-		st := v.(*connState)
+	if st, ok := c.Userdata().(*connState); ok {
 		if st.release != nil {
 			st.release()
 		}

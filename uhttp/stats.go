@@ -30,7 +30,11 @@ type Stats struct {
 	Timeouts       uint64
 }
 
-type counters struct {
+const statsStripes = 16
+
+// statsStripe keeps one shard's counters on its own 64-byte cache line
+// (8 x 8 bytes), avoiding cross-core cache-line bouncing on hot request paths.
+type statsStripe struct {
 	activeConns    atomic.Int64
 	totalRequests  atomic.Uint64
 	totalResponses atomic.Uint64
@@ -41,15 +45,37 @@ type counters struct {
 	timeouts       atomic.Uint64
 }
 
-func (c *counters) snapshot() Stats {
-	return Stats{
-		ActiveConns:    c.activeConns.Load(),
-		TotalRequests:  c.totalRequests.Load(),
-		TotalResponses: c.totalResponses.Load(),
-		BytesRead:      c.bytesRead.Load(),
-		BytesWritten:   c.bytesWritten.Load(),
-		ProtocolErrors: c.protocolErrors.Load(),
-		Rejected:       c.rejected.Load(),
-		Timeouts:       c.timeouts.Load(),
+type counters struct {
+	stripes [statsStripes]statsStripe
+}
+
+func (c *counters) stripe(key uint32) *statsStripe {
+	return &c.stripes[key&(statsStripes-1)]
+}
+
+func (c *counters) activeCount() int64 {
+	var total int64
+	for i := range c.stripes {
+		total += c.stripes[i].activeConns.Load()
 	}
+	return total
+}
+
+func (c *counters) snapshot() Stats {
+	var st Stats
+	for i := range c.stripes {
+		s := &c.stripes[i]
+		st.ActiveConns += s.activeConns.Load()
+		st.TotalRequests += s.totalRequests.Load()
+		st.TotalResponses += s.totalResponses.Load()
+		st.BytesRead += s.bytesRead.Load()
+		st.BytesWritten += s.bytesWritten.Load()
+		st.ProtocolErrors += s.protocolErrors.Load()
+		st.Rejected += s.rejected.Load()
+		st.Timeouts += s.timeouts.Load()
+	}
+	if st.ActiveConns < 0 {
+		st.ActiveConns = 0
+	}
+	return st
 }

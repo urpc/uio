@@ -20,14 +20,17 @@ import "testing"
 
 func TestStatsSnapshot(t *testing.T) {
 	var c counters
-	c.activeConns.Store(3)
-	c.totalRequests.Store(10)
-	c.totalResponses.Store(9)
-	c.bytesRead.Store(100)
-	c.bytesWritten.Store(200)
-	c.protocolErrors.Store(1)
-	c.rejected.Store(2)
-	c.timeouts.Store(3)
+	c.stripe(0).activeConns.Store(2)
+	c.stripe(5).activeConns.Store(1)
+	c.stripe(1).totalRequests.Store(6)
+	c.stripe(9).totalRequests.Store(4)
+	c.stripe(2).totalResponses.Store(9)
+	c.stripe(3).bytesRead.Store(60)
+	c.stripe(11).bytesRead.Store(40)
+	c.stripe(4).bytesWritten.Store(200)
+	c.stripe(6).protocolErrors.Store(1)
+	c.stripe(7).rejected.Store(2)
+	c.stripe(8).timeouts.Store(3)
 	s := c.snapshot()
 	if s.ActiveConns != 3 || s.TotalRequests != 10 || s.TotalResponses != 9 ||
 		s.BytesRead != 100 || s.BytesWritten != 200 ||

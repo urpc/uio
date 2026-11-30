@@ -21,6 +21,7 @@ package ubridge
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"io"
 	"net"
 	"sync"
@@ -32,6 +33,22 @@ import (
 	"github.com/urpc/uio/internal/relay"
 	"github.com/urpc/uio/internal/writecontrol"
 )
+
+const pairShards = 64
+
+var pairHashSeed = maphash.MakeSeed()
+
+// pairShard holds a slice of the bridge's live leg table on its own cache line,
+// avoiding a single global mutex across every leg's OnRead and OnClose.
+type pairShard struct {
+	mu    sync.RWMutex
+	pairs map[uio.Conn]*bridgePair
+	_     [32]byte // pad to 64-byte cache line
+}
+
+func pairShardIndex(c uio.Conn) int {
+	return int(maphash.Comparable(pairHashSeed, c) & (pairShards - 1))
+}
 
 // defaultBridgeInbound is a leg's default receive bound and its destination
 // queue's high watermark.
@@ -129,7 +146,7 @@ type Bridge struct {
 
 	mu           sync.Mutex
 	events       *uio.Events
-	pairs        map[uio.Conn]*bridgePair
+	shards       [pairShards]pairShard
 	totalPaired  atomic.Uint64
 	dialFailures atomic.Uint64
 }
@@ -160,22 +177,28 @@ func (b *Bridge) Stats() Stats {
 	}
 	b.mu.Lock()
 	ev := b.events
-	legs := len(b.pairs)
+	b.mu.Unlock()
+	legs := 0
 	activePairs := 0
 	pausedLegs := 0
-	for conn, p := range b.pairs {
-		if p.a.conn == conn {
-			if !p.closed.Load() {
-				activePairs++
-			}
-			if p.a.pause.Paused() {
+	for i := range b.shards {
+		sh := &b.shards[i]
+		sh.mu.RLock()
+		legs += len(sh.pairs)
+		for conn, p := range sh.pairs {
+			if p.a.conn == conn {
+				if !p.closed.Load() {
+					activePairs++
+				}
+				if p.a.pause.Paused() {
+					pausedLegs++
+				}
+			} else if p.b.pause.Paused() {
 				pausedLegs++
 			}
-		} else if p.b.pause.Paused() {
-			pausedLegs++
 		}
+		sh.mu.RUnlock()
 	}
-	b.mu.Unlock()
 	var tr uio.Stats
 	if ev != nil {
 		tr = ev.Stats()
@@ -216,6 +239,22 @@ func resolveControlConn(c uio.Conn) uio.Conn {
 	return nil
 }
 
+func (b *Bridge) lockTwoShards(i, j int) (unlock func()) {
+	if i == j {
+		b.shards[i].mu.Lock()
+		return b.shards[i].mu.Unlock
+	}
+	if i > j {
+		i, j = j, i
+	}
+	b.shards[i].mu.Lock()
+	b.shards[j].mu.Lock()
+	return func() {
+		b.shards[j].mu.Unlock()
+		b.shards[i].mu.Unlock()
+	}
+}
+
 // Pair links two connections the bridge already receives the callbacks of:
 // both must be handled by this bridge's Events or by a umux session whose
 // Handler is this bridge. A Dial override's returned connection is paired
@@ -231,40 +270,47 @@ func (b *Bridge) Pair(a, c uio.Conn) error {
 		a: bridgeLeg{conn: a, pause: readcontrol.NewPause(a)},
 		b: bridgeLeg{conn: c, pause: readcontrol.NewPause(c)},
 	}
-	b.mu.Lock()
-	if b.pairs == nil {
-		b.pairs = make(map[uio.Conn]*bridgePair)
-	}
-	if old := b.pairs[a]; old != nil || b.pairs[c] != nil {
-		same := old != nil && old == b.pairs[c] && !old.closed.Load()
-		b.mu.Unlock()
+	ia, ic := pairShardIndex(a), pairShardIndex(c)
+	unlock := b.lockTwoShards(ia, ic)
+	sa, sc := &b.shards[ia], &b.shards[ic]
+	if old := sa.pairs[a]; old != nil || sc.pairs[c] != nil {
+		same := old != nil && old == sc.pairs[c] && !old.closed.Load()
+		unlock()
 		if same {
 			return nil
 		}
 		return ErrAlreadyPaired
 	}
 	if bridgeConnGone(a) || bridgeConnGone(c) {
-		b.mu.Unlock()
+		unlock()
 		return ErrPeerGone
 	}
-	b.pairs[a], b.pairs[c] = p, p
-	b.mu.Unlock()
+	if sa.pairs == nil {
+		sa.pairs = make(map[uio.Conn]*bridgePair)
+	}
+	if sc.pairs == nil {
+		sc.pairs = make(map[uio.Conn]*bridgePair)
+	}
+	sa.pairs[a], sc.pairs[c] = p, p
+	unlock()
 	// A close that completed before the pair was published could not find
 	// it, and its OnClose does not repeat: look again now that it is. If
 	// OnClose already claimed p.closed after publication, let OnClose finish.
 	if (bridgeConnGone(a) || bridgeConnGone(c)) && p.closed.CompareAndSwap(false, true) {
-		b.mu.Lock()
-		delete(b.pairs, a)
-		delete(b.pairs, c)
-		b.mu.Unlock()
+		unlock := b.lockTwoShards(ia, ic)
+		delete(sa.pairs, a)
+		delete(sc.pairs, c)
+		unlock()
 		return ErrPeerGone
 	}
 	b.totalPaired.Add(1)
 	if b.OnPair != nil {
 		b.OnPair(a, c)
 	}
-	writecontrol.Watch(a, func(int) { b.resumeSource(a) })
-	writecontrol.Watch(c, func(int) { b.resumeSource(c) })
+	// Watch callbacks capture the partner leg directly: zero map lookup and
+	// zero mutex on the write-progress hot path.
+	writecontrol.Watch(a, func(int) { b.resumeLeg(a, &p.b) })
+	writecontrol.Watch(c, func(int) { b.resumeLeg(c, &p.a) })
 	relay.EnableSplicePair(a, c)
 	// Bytes either leg received before the pairing wait for a turn.
 	_ = a.Wake()
@@ -273,9 +319,12 @@ func (b *Bridge) Pair(a, c uio.Conn) error {
 }
 
 func (b *Bridge) pairOf(c uio.Conn) *bridgePair {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.pairs[resolveControlConn(c)]
+	c = resolveControlConn(c)
+	sh := &b.shards[pairShardIndex(c)]
+	sh.mu.RLock()
+	p := sh.pairs[c]
+	sh.mu.RUnlock()
+	return p
 }
 
 func (b *Bridge) inboundLimit() int {
@@ -286,21 +335,24 @@ func (b *Bridge) inboundLimit() int {
 }
 
 // Events returns the Events the bridge needs: the bridge is its Handler,
-// Observer and Hooks, half-open connections are on, and its inbound bound is
-// InboundLimit. Configure Pollers, ReusePort and the rest on the returned
-// value before Serve.
+// Observer (when b.Observer is set) and Hooks, half-open connections are on,
+// and its inbound bound is InboundLimit. Configure Pollers, ReusePort and the
+// rest on the returned value before Serve.
 func (b *Bridge) Events() *uio.Events {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.events == nil {
-		b.events = &uio.Events{
+		ev := &uio.Events{
 			Handler:            b,
-			Observer:           b,
 			Hooks:              b,
 			AllowHalfOpen:      true,
 			ReadBufferSize:     64 << 10,
 			MaxInboundBuffered: b.inboundLimit(),
 		}
+		if b.Observer != nil {
+			ev.Observer = b
+		}
+		b.events = ev
 	}
 	return b.events
 }
@@ -466,9 +518,25 @@ func (b *Bridge) hold(leg *bridgeLeg) {
 	}
 }
 
-// resumeSource hears a destination's queue drain to half the limit or below
-// and lets the leg that waited on it go on: a paused one through the
-// pause's release, which runs the callback with what it retained.
+// resumeLeg wakes source once destination's queue drains to half the limit or
+// below. Called directly from writecontrol.Watch without looking up b.shards.
+func (b *Bridge) resumeLeg(destination uio.Conn, source *bridgeLeg) {
+	if destination.OutboundBuffered() > b.inboundLimit()/2 {
+		return
+	}
+	source.drains.Add(1)
+	if !source.waiting.Load() || !source.waiting.CompareAndSwap(true, false) {
+		return
+	}
+	if source.pause.Paused() {
+		_ = source.pause.Resume()
+	} else {
+		_ = source.conn.Wake()
+	}
+}
+
+// resumeSource is the OnBytesWritten fallback for custom Conns without
+// writecontrol support.
 func (b *Bridge) resumeSource(destination uio.Conn) {
 	if destination.OutboundBuffered() > b.inboundLimit()/2 {
 		return
@@ -478,15 +546,7 @@ func (b *Bridge) resumeSource(destination uio.Conn) {
 		return
 	}
 	_, source := p.legs(destination)
-	source.drains.Add(1)
-	if !source.waiting.CompareAndSwap(true, false) {
-		return
-	}
-	if source.pause.Paused() {
-		_ = source.pause.Resume()
-	} else {
-		_ = source.conn.Wake()
-	}
+	b.resumeLeg(destination, source)
 }
 
 // bridgePrefixWriter halves a write an empty destination refuses whole until
@@ -516,10 +576,11 @@ func (b *Bridge) OnTimer(uio.Conn) error { return nil }
 // the gone leg and closes once it ended too.
 func (b *Bridge) OnClose(c uio.Conn, err error) {
 	c = resolveControlConn(c)
-	b.mu.Lock()
-	p := b.pairs[c]
-	delete(b.pairs, c)
-	b.mu.Unlock()
+	sh := &b.shards[pairShardIndex(c)]
+	sh.mu.Lock()
+	p := sh.pairs[c]
+	delete(sh.pairs, c)
+	sh.mu.Unlock()
 	if p == nil || p.closed.Swap(true) {
 		return
 	}
@@ -570,9 +631,12 @@ func (b *Bridge) OnBytesRead(c uio.Conn, n int) {
 	}
 }
 
-// OnBytesWritten lets a leg waiting on this one's queue go on, then reports.
+// OnBytesWritten lets a custom Conn without writecontrol wake its partner leg,
+// then forwards to Observer. Built-in Conns already notify via writecontrol.Watch.
 func (b *Bridge) OnBytesWritten(c uio.Conn, n int) {
-	b.resumeSource(c)
+	if writecontrol.ControlOf(c) == nil {
+		b.resumeSource(c)
+	}
 	if b.Observer != nil {
 		b.Observer.OnBytesWritten(c, n)
 	}

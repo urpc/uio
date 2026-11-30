@@ -367,17 +367,18 @@ func (hc *httpConn) startRequest() error {
 		RemoteAddr: hc.remote,
 	}
 	if err := parseHead(hc.head, &hc.req, hc.lim); err != nil {
-		hc.srv.stats.protocolErrors.Add(1)
+		st := hc.srv.stats.stripe(hc.key)
+		st.protocolErrors.Add(1)
 		status := StatusBadRequest
 		switch err {
 		case ErrHeaderTooLarge, ErrTooManyHeaders:
 			status = StatusHeaderTooLarge
-			hc.srv.stats.rejected.Add(1)
+			st.rejected.Add(1)
 		case ErrURITooLong:
 			status = StatusURITooLong
 		case ErrBodyTooLarge:
 			status = StatusContentTooLarge
-			hc.srv.stats.rejected.Add(1)
+			st.rejected.Add(1)
 		case ErrExpectationFailed:
 			status = StatusExpectationFailed
 		case ErrUnsupported:
@@ -387,12 +388,12 @@ func (hc *httpConn) startRequest() error {
 		return err
 	}
 	hc.req.head = hc.head // zero-copy raw head for a protocol handoff
-	hc.srv.stats.totalRequests.Add(1)
+	hc.srv.stats.stripe(hc.key).totalRequests.Add(1)
 
 	// Reject an oversized declared body before acknowledging 100-continue, so a
 	// known 413 is not preceded by a wasted 100 Continue.
 	if !hc.req.Chunked && hc.req.ContentLength > hc.maxBody {
-		hc.srv.stats.rejected.Add(1)
+		hc.srv.stats.stripe(hc.key).rejected.Add(1)
 		hc.replyError(StatusContentTooLarge)
 		return ErrBodyTooLarge
 	}
@@ -584,7 +585,7 @@ func (hc *httpConn) bodyReady() (bool, error) {
 			return false, nil
 		}
 		if int64(n) > hc.maxBody {
-			hc.srv.stats.rejected.Add(1)
+			hc.srv.stats.stripe(hc.key).rejected.Add(1)
 			hc.replyError(StatusContentTooLarge)
 			return false, ErrBodyTooLarge
 		}
@@ -602,11 +603,11 @@ func (hc *httpConn) bodyReady() (bool, error) {
 		end, done, err := hc.chunks.advance(buf, hc.lim.maxHeaderBytes)
 		switch {
 		case err == ErrHeaderTooLarge:
-			hc.srv.stats.rejected.Add(1)
+			hc.srv.stats.stripe(hc.key).rejected.Add(1)
 			hc.replyError(StatusHeaderTooLarge)
 			return false, err
 		case err != nil:
-			hc.srv.stats.protocolErrors.Add(1)
+			hc.srv.stats.stripe(hc.key).protocolErrors.Add(1)
 			hc.replyError(StatusBadRequest)
 			return false, err
 		case !done:
@@ -678,7 +679,7 @@ func (hc *httpConn) dispatch() error {
 	}
 	finishErr := hc.rw.finish()
 	hc.respBuf = hc.rw.buf
-	hc.srv.stats.totalResponses.Add(1)
+	hc.srv.stats.stripe(hc.key).totalResponses.Add(1)
 
 	// Drain unread body so the next request parses cleanly (bounded).
 	drainErr := hc.drainBody()
@@ -823,7 +824,7 @@ func (hc *httpConn) onTimer() error {
 		_ = hc.conn.SetWakeDeadline(time.Unix(0, due))
 		return nil
 	}
-	hc.srv.stats.timeouts.Add(1)
+	hc.srv.stats.stripe(hc.key).timeouts.Add(1)
 	if hc.state == stateAsync {
 		// The handler owns the response: its body read fails, and the
 		// connection closes once it returns (the body was not read whole).
@@ -878,7 +879,7 @@ func (hc *httpConn) handOver() {
 
 func (hc *httpConn) onClose() {
 	hc.closed = true
-	hc.srv.stats.activeConns.Add(-1)
+	hc.srv.stats.stripe(hc.key).activeConns.Add(-1)
 	// Unblock an async handler parked on the body: the turn will not run
 	// again, so it would otherwise never be released (a goroutine +
 	// window-buffer leak, triggerable by any client that hangs up).
@@ -964,7 +965,7 @@ func (hc *httpConn) dispatchAsync() error {
 			handler.ServeHTTP(&a.rw, &a.req)
 		}
 		a.broken = a.rw.finish() != nil
-		hc.srv.stats.totalResponses.Add(1)
+		hc.srv.stats.stripe(hc.key).totalResponses.Add(1)
 		// Signal done BEFORE Wake: a turn that runs between Wake and close(done)
 		// would otherwise miss the completion and stall until the next byte.
 		// Release the window's pause between them: a paused turn runs no
@@ -1151,7 +1152,7 @@ func (hc *httpConn) finalizeAsync() error {
 func (hc *httpConn) finalizeDeferred() error {
 	finishErr := hc.rw.finish()
 	hc.respBuf = hc.rw.buf
-	hc.srv.stats.totalResponses.Add(1)
+	hc.srv.stats.stripe(hc.key).totalResponses.Add(1)
 	drainErr := hc.drainBody()
 	if hc.rw.hijacked {
 		hc.handOver()
@@ -1208,7 +1209,7 @@ func (hc *httpConn) handleConnect() error {
 	conn := hc.conn
 	timeout := hc.srv.opts.ConnectTimeout
 	hc.handOver() // the tunnel goroutines own the connection
-	hc.srv.stats.totalResponses.Add(1)
+	hc.srv.stats.stripe(hc.key).totalResponses.Add(1)
 	go func() {
 		ctx := context.Background()
 		var cancel context.CancelFunc

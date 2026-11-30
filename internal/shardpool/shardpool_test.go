@@ -957,3 +957,58 @@ func TestPoolStatsSnapshotZeroAlloc(t *testing.T) {
 	}
 	pool.Stop()
 }
+
+// Concurrent AddKey/RemoveKey storms crossing all split and merge thresholds
+// must converge active shards to match the final key count without races.
+func TestAddRemoveKeyConcurrentThresholds(t *testing.T) {
+	const procs = 4
+	pool := New(procs, 16, taskKey, func(*task) {})
+	defer pool.Stop()
+
+	const workers = 16
+	const perWorker = procs * SplitKeysPerShard4 / workers * 2
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				pool.AddKey()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := pool.active.Load(); got != 4*procs {
+		t.Fatalf("after burst: keys=%d active=%d, want %d", pool.keys.Load(), got, 4*procs)
+	}
+
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range perWorker {
+				pool.RemoveKey()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := pool.active.Load(); got != procs {
+		t.Fatalf("after drain: keys=%d active=%d, want %d", pool.keys.Load(), got, procs)
+	}
+	if keys := pool.keys.Load(); keys != 0 {
+		t.Fatalf("keys=%d, want 0", keys)
+	}
+}
+
+func BenchmarkPoolAddRemoveKeyParallel(b *testing.B) {
+	pool := New(48, 64, taskKey, func(*task) {})
+	defer pool.Stop()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			pool.AddKey()
+			pool.RemoveKey()
+		}
+	})
+}
