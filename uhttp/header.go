@@ -84,8 +84,22 @@ func (h *Header) Values(key string) []string {
 
 // Set replaces all values for key with one. No copy of key/value.
 func (h *Header) Set(key, value string) {
-	h.Del(key)
-	h.Add(key, value)
+	for i := range h.kv {
+		if equalFoldStr(h.kv[i].key, key) {
+			h.kv[i].key = key
+			h.kv[i].value = value
+			// Drop any duplicate entries after the first match.
+			out := h.kv[:i+1]
+			for j := i + 1; j < len(h.kv); j++ {
+				if !equalFoldStr(h.kv[j].key, key) {
+					out = append(out, h.kv[j])
+				}
+			}
+			h.kv = out
+			return
+		}
+	}
+	h.kv = append(h.kv, headerKV{key: key, value: value})
 }
 
 // Add appends a field. No copy of key/value.
@@ -179,6 +193,36 @@ func equalFold(b []byte, s string) bool {
 	return true
 }
 
+// equalFoldLower reports whether b equals the ASCII-lowercase string lower
+// (whose letters are all 'a'..'z') case-insensitively, without allocation.
+func equalFoldLower(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := b[i]
+		if c != lower[i] && (c|0x20 != lower[i] || c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// equalFoldStrLower reports whether s equals the ASCII-lowercase string lower
+// case-insensitively.
+func equalFoldStrLower(s, lower string) bool {
+	if len(s) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := s[i]
+		if c != lower[i] && (c|0x20 != lower[i] || c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
 // URI is a parsed request-target whose fields alias the head buffer.
 type URI struct {
 	Raw      []byte // the full request-target
@@ -199,6 +243,15 @@ var (
 // percent-decode; Path/RawQuery alias raw. justAuthority is CONNECT's form.
 func parseURI(raw []byte, method string) URI {
 	u := URI{Raw: raw}
+	if len(raw) > 0 && raw[0] == '/' && method != MethodConnect {
+		// Origin-form (the common case): /path?query
+		if q := bytes.IndexByte(raw, '?'); q >= 0 {
+			u.Path, u.RawQuery = raw[:q], raw[q+1:]
+		} else {
+			u.Path = raw
+		}
+		return u
+	}
 	switch {
 	case method == MethodConnect:
 		u.Host = raw // authority-form: host:port
@@ -222,7 +275,6 @@ func parseURI(raw []byte, method string) URI {
 	case len(raw) > 0 && raw[0] == '*':
 		u.Path = raw // asterisk-form (OPTIONS *)
 	default:
-		// origin-form: /path?query
 		if q := bytes.IndexByte(raw, '?'); q >= 0 {
 			u.Path, u.RawQuery = raw[:q], raw[q+1:]
 		} else {

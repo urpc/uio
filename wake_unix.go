@@ -105,15 +105,23 @@ func (conn *fdConn) SetWakeInterval(interval time.Duration) error {
 	return nil
 }
 
+// wakeBundle co-allocates wakeState and its timewheel entry in one heap block
+// while keeping wakeState itself within its 96-byte budget.
+type wakeBundle struct {
+	wake  wakeState
+	entry timewheel.Entry[*fdConn]
+}
+
 // wakeState publishes fully initialized cold state once. CAS avoids taking
 // submitMu from read-control setters called inside a connection callback.
 func (conn *fdConn) wakeState() *wakeState {
 	if w := conn.wake.Load(); w != nil {
 		return w
 	}
-	w := &wakeState{entry: &timewheel.Entry[*fdConn]{Val: conn}}
-	if conn.wake.CompareAndSwap(nil, w) {
-		return w
+	b := &wakeBundle{entry: timewheel.Entry[*fdConn]{Val: conn}}
+	b.wake.entry = &b.entry
+	if conn.wake.CompareAndSwap(nil, &b.wake) {
+		return &b.wake
 	}
 	return conn.wake.Load()
 }

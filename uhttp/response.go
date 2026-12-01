@@ -190,8 +190,19 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return w.writeGated(p)
 	}
 	if w.headPending {
-		// Coalesce head + body into one write (one sendmsg instead of two).
+		// Coalesce head + body into one write. Short bodies append straight
+		// into the pooled head buffer (single Write, avoiding Writev loop);
+		// larger bodies stay zero-copy via Writev.
 		w.headPending = false
+		if len(p) <= 384 {
+			b := append(w.buf, p...)
+			w.buf = b
+			if _, err := w.conn.Write(b); err != nil {
+				return 0, err
+			}
+			w.wrote += int64(len(p))
+			return len(p), nil
+		}
 		w.vec[0], w.vec[1] = w.buf, p
 		if _, err := w.conn.Writev(w.vec[:2]); err != nil {
 			return 0, err
@@ -475,14 +486,45 @@ func (w *responseWriter) ensureHeader() error {
 	w.noBody = w.req.Method == MethodHead ||
 		w.status < 200 || w.status == StatusNoContent || w.status == StatusNotModified
 
-	// Framing decision.
-	if cl, ok := w.header.Lookup("Content-Length"); ok {
-		if n, err := parseContentLength(cl); err == nil {
+	// Framing and header presence decision in a single pass over w.header.kv.
+	var (
+		clVal   string
+		teVal   string
+		hasCL   bool
+		hasTE   bool
+		hasDate bool
+		hasConn bool
+	)
+	for i := range w.header.kv {
+		k := w.header.kv[i].key
+		switch len(k) {
+		case 4:
+			if !hasDate && equalFoldStrLower(k, "date") {
+				hasDate = true
+			}
+		case 10:
+			if !hasConn && equalFoldStrLower(k, "connection") {
+				hasConn = true
+			}
+		case 14:
+			if !hasCL && equalFoldStrLower(k, "content-length") {
+				hasCL = true
+				clVal = w.header.kv[i].value
+			}
+		case 17:
+			if !hasTE && equalFoldStrLower(k, "transfer-encoding") {
+				hasTE = true
+				teVal = w.header.kv[i].value
+			}
+		}
+	}
+	if hasCL {
+		if n, err := parseContentLength(s2b(clVal)); err == nil {
 			w.hasCL = true
 			w.contentLen = n
 		}
 	}
-	if te, ok := w.header.Lookup("Transfer-Encoding"); ok && equalFold(trimOWS(te), "chunked") {
+	if hasTE && equalFoldLower(trimOWS(s2b(teVal)), "chunked") {
 		w.chunked = true
 		w.hasCL = false
 	}
@@ -490,6 +532,7 @@ func (w *responseWriter) ensureHeader() error {
 		if w.req.ProtoMinor == 1 {
 			w.chunked = true
 			w.header.Set("Transfer-Encoding", "chunked")
+			hasTE = true
 		} else {
 			w.req.Close = true // HTTP/1.0 close-delimited
 		}
@@ -499,84 +542,89 @@ func (w *responseWriter) ensureHeader() error {
 	// wire never carries contradictory fields (RFC 9112 §6.1, RFC 9110 §6.4.1):
 	// no Content-Length alongside chunked or when it was not accepted, and none
 	// on 1xx/204. HEAD/304 keep a valid Content-Length (the would-be body size).
-	if w.chunked || !w.hasCL {
+	if hasCL && (w.chunked || !w.hasCL || w.status < 200 || w.status == StatusNoContent) {
 		w.header.Del("Content-Length")
 	}
-	if w.status < 200 || w.status == StatusNoContent {
-		w.header.Del("Content-Length")
+	if hasTE && (w.status < 200 || w.status == StatusNoContent) {
 		w.header.Del("Transfer-Encoding")
 	}
 
-	w.serializeHead()
+	w.serializeHead(hasDate, hasConn)
 	w.headPending = true // sent with the first body write (or Flush/finish)
 	return nil
 }
 
 // serializeHead builds the status line and headers into w.buf (zero-alloc
 // beyond the pooled buffer's growth).
-func (w *responseWriter) serializeHead() {
+func (w *responseWriter) serializeHead(hasDate, hasConn bool) {
 	b := w.buf
-	b = append(b, "HTTP/1.1 "...)
-	b = strconv.AppendInt(b, int64(w.status), 10)
-	b = append(b, ' ')
-	if t := statusText(w.status); t != "" {
-		b = append(b, t...)
+	if w.status == StatusOK {
+		b = append(b, "HTTP/1.1 200 OK\r\n"...)
+	} else {
+		b = append(b, "HTTP/1.1 "...)
+		b = strconv.AppendInt(b, int64(w.status), 10)
+		b = append(b, ' ')
+		if t := statusText(w.status); t != "" {
+			b = append(b, t...)
+		}
+		b = append(b, crlf...)
 	}
-	b = append(b, crlf...)
 
 	// Connection: close when the request or framing requires it; an HTTP/1.0
 	// keep-alive response must advertise keep-alive (1.0 closes by default).
 	if w.req.Close {
 		b = append(b, "Connection: close\r\n"...)
-	} else if w.req.ProtoMinor == 0 {
-		if _, ok := w.header.Lookup("Connection"); !ok {
-			b = append(b, "Connection: keep-alive\r\n"...)
-		}
+	} else if w.req.ProtoMinor == 0 && !hasConn {
+		b = append(b, "Connection: keep-alive\r\n"...)
 	}
 	// Date (cached per second).
-	if _, ok := w.header.Lookup("Date"); !ok {
+	if !hasDate {
 		b = append(b, "Date: "...)
 		b = append(b, cachedDate()...)
 		b = append(b, crlf...)
 	}
 	// Handler headers in order, sanitized against CRLF injection.
-	w.header.Range(func(key, value []byte) bool {
-		b = appendSanitizedHeader(b, key, value)
-		return true
-	})
+	for i := range w.header.kv {
+		b = appendSanitizedHeaderStr(b, w.header.kv[i].key, w.header.kv[i].value)
+	}
 	b = append(b, crlf...)
 	w.buf = b
 }
 
-// appendSanitizedHeader appends "key: value\r\n", dropping a field whose name is
-// not a token and stripping CRLF/control bytes from the value, so a handler
-// reflecting user input into a header cannot inject extra fields (response
-// splitting, RFC 9112 §5.2).
-func appendSanitizedHeader(b, key, value []byte) []byte {
-	if !validToken(key) {
+// appendSanitizedHeaderStr appends "key: value\r\n", dropping a field whose
+// name is not a token and stripping CRLF/control bytes from the value, so a
+// handler reflecting user input into a header cannot inject extra fields
+// (response splitting, RFC 9112 §5.2).
+func appendSanitizedHeaderStr(b []byte, key, value string) []byte {
+	if len(key) == 0 {
 		return b
 	}
-	b = append(b, key...)
-	b = append(b, ':', ' ')
-	b = appendSanitizedValue(b, value)
-	return append(b, crlf...)
-}
-
-// appendSanitizedValue appends value with CR/LF and control bytes (except HTAB)
-// removed. The common clean case appends in one copy.
-func appendSanitizedValue(b, value []byte) []byte {
-	for _, c := range value {
-		if c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7f {
-			for _, c := range value {
-				if c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7f {
-					continue
-				}
-				b = append(b, c)
-			}
+	for i := 0; i < len(key); i++ {
+		if !tokenTable[key[i]] {
 			return b
 		}
 	}
-	return append(b, value...)
+	b = append(b, key...)
+	b = append(b, ':', ' ')
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7f {
+			for j := 0; j < len(value); j++ {
+				ch := value[j]
+				if ch == '\r' || ch == '\n' || (ch < 0x20 && ch != '\t') || ch == 0x7f {
+					continue
+				}
+				b = append(b, ch)
+			}
+			return append(b, crlf...)
+		}
+	}
+	b = append(b, value...)
+	return append(b, crlf...)
+}
+
+func appendSanitizedHeader(b, key, value []byte) []byte {
+	return appendSanitizedHeaderStr(b, b2s(key), b2s(value))
 }
 
 // writeChunk writes p as one HTTP chunk, or for an async handler as chunks of
@@ -706,6 +754,9 @@ type cachedDateValue struct {
 }
 
 func cachedDate() string {
+	if s := coarseState.Load(); s != nil {
+		return s.date
+	}
 	now := time.Now()
 	sec := now.Unix()
 	if v := dateCache.Load(); v != nil && v.sec == sec {

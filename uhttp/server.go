@@ -101,6 +101,8 @@ func (s *Server) Listen(addr string, opts ...uio.ListenOption) (uio.Listener, er
 // Addresses passed to Serve are registered through Listen in OnStart so
 // Shutdown stops accepting on them just like listeners added via Listen.
 func (s *Server) Serve(addrs ...string) error {
+	releaseClock := acquireCoarseClock()
+	defer releaseClock()
 	if len(addrs) == 0 {
 		return s.ev.Serve()
 	}

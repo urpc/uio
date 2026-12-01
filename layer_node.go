@@ -70,6 +70,7 @@ func opsOf(h LayerHandler) layerOps {
 type layerNode struct {
 	readControlAccess
 	writeControlAccess
+	peerAddrAccess
 	readControl  atomic.Pointer[readcontrol.Control]  // this node's delivered input consumer gate
 	writeControl atomic.Pointer[writecontrol.Control] // optional write-progress watchers
 	files        atomic.Pointer[layerFileQueue]       // lazy SendFile range queue; nil unless used
@@ -289,6 +290,7 @@ func (l *layerNode) ensureRoom(need int) {
 type socketLower struct {
 	readControlAccess
 	writeControlAccess
+	peerAddrAccess
 	Conn
 	stack *stack
 }

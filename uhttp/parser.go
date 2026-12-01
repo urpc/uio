@@ -32,28 +32,42 @@ type limits struct {
 // protocol error on malformed or ambiguous input (the connection must close).
 func parseHead(head []byte, req *Request, lim limits) error {
 	// Request line ends at the first CRLF.
-	i := bytes.Index(head, crlf)
-	if i < 0 {
+	i := bytes.IndexByte(head, '\n')
+	if i <= 0 || head[i-1] != '\r' {
 		return ErrBadRequest
 	}
-	if err := parseRequestLine(head[:i], req, lim); err != nil {
+	if err := parseRequestLine(head[:i-1], req, lim); err != nil {
 		return err
 	}
-	rest := head[i+2:]
+	rest := head[i+1:]
 
 	req.Header.reset()
 	count := 0
+	var (
+		hostCount  int
+		hostEmpty  bool
+		teCount    int
+		teFirst    []byte
+		clCount    int
+		clFirst    []byte
+		hasExpect  bool
+		expectVal  []byte
+		hasConn    bool
+		connVal    []byte
+		hasUpgrade bool
+		upgradeVal []byte
+	)
 	for {
 		// An empty line terminates the head.
 		if len(rest) >= 2 && rest[0] == '\r' && rest[1] == '\n' {
 			break
 		}
-		j := bytes.Index(rest, crlf)
-		if j < 0 {
+		j := bytes.IndexByte(rest, '\n')
+		if j <= 0 || rest[j-1] != '\r' {
 			return ErrBadRequest // head must be complete (ends CRLFCRLF)
 		}
-		line := rest[:j]
-		rest = rest[j+2:]
+		line := rest[:j-1]
+		rest = rest[j+1:]
 
 		// obs-fold (continuation line starting with SP/HTAB) is obsolete and a
 		// smuggling vector: reject (RFC 9112 §5.2).
@@ -81,9 +95,48 @@ func parseHead(head []byte, req *Request, lim limits) error {
 			return ErrTooManyHeaders
 		}
 		req.Header.addParsed(key, value)
+
+		// Capture protocol-significant headers in the same pass so framing and
+		// connection checks avoid rescanning req.Header.kv.
+		switch len(key) {
+		case 4:
+			if equalFoldLower(key, "host") {
+				hostCount++
+				hostEmpty = len(value) == 0
+			}
+		case 6:
+			if !hasExpect && equalFoldLower(key, "expect") {
+				hasExpect = true
+				expectVal = value
+			}
+		case 7:
+			if !hasUpgrade && equalFoldLower(key, "upgrade") {
+				hasUpgrade = true
+				upgradeVal = value
+			}
+		case 10:
+			if !hasConn && equalFoldLower(key, "connection") {
+				hasConn = true
+				connVal = value
+			}
+		case 14:
+			if equalFoldLower(key, "content-length") {
+				if clCount == 0 {
+					clFirst = value
+				}
+				clCount++
+			}
+		case 17:
+			if equalFoldLower(key, "transfer-encoding") {
+				if teCount == 0 {
+					teFirst = value
+				}
+				teCount++
+			}
+		}
 	}
 
-	return determineFraming(req)
+	return resolveFraming(req, hostCount, hostEmpty, teCount, teFirst, clCount, clFirst, hasExpect, expectVal, hasConn, connVal, hasUpgrade, upgradeVal)
 }
 
 func parseRequestLine(line []byte, req *Request, lim limits) error {
@@ -92,9 +145,13 @@ func parseRequestLine(line []byte, req *Request, lim limits) error {
 	if sp1 <= 0 {
 		return ErrBadRequest
 	}
-	method := line[:sp1]
-	if !validToken(method) {
-		return ErrBadRequest
+	methodBytes := line[:sp1]
+	method, standard := standardMethod(methodBytes)
+	if !standard {
+		if !validToken(methodBytes) {
+			return ErrBadRequest
+		}
+		method = string(methodBytes)
 	}
 	rest := line[sp1+1:]
 	sp2 := bytes.LastIndexByte(rest, ' ')
@@ -109,73 +166,77 @@ func parseRequestLine(line []byte, req *Request, lim limits) error {
 	if !validTarget(target) {
 		return ErrBadRequest
 	}
-	switch {
-	case bytes.Equal(version, []byte("HTTP/1.1")):
+	if len(version) != 8 {
+		return ErrBadRequest
+	}
+	switch string(version) {
+	case "HTTP/1.1":
 		req.ProtoMajor, req.ProtoMinor = 1, 1
-	case bytes.Equal(version, []byte("HTTP/1.0")):
+	case "HTTP/1.0":
 		req.ProtoMajor, req.ProtoMinor = 1, 0
 	default:
 		return ErrBadRequest
 	}
-	req.Method = canonicalMethod(method)
-	req.URI = parseURI(target, req.Method)
+	req.Method = method
+	req.URI = parseURI(target, method)
 	return nil
 }
 
-// determineFraming resolves Content-Length / Transfer-Encoding and rejects
-// ambiguous framing (request smuggling, RFC 9112 §6.1).
-func determineFraming(req *Request) error {
-	te, hasTE := req.Header.Lookup("Transfer-Encoding")
-	cl, hasCL := req.Header.Lookup("Content-Length")
-
-	if hasTE {
+// resolveFraming validates Content-Length / Transfer-Encoding, Host, Expect,
+// Connection and Upgrade using the fields captured during parseHead.
+func resolveFraming(
+	req *Request,
+	hostCount int, hostEmpty bool,
+	teCount int, teFirst []byte,
+	clCount int, clFirst []byte,
+	hasExpect bool, expectVal []byte,
+	hasConn bool, connVal []byte,
+	hasUpgrade bool, upgradeVal []byte,
+) error {
+	if teCount > 0 {
 		// CL + TE together is ambiguous: reject rather than guess.
-		if hasCL {
+		if clCount > 0 {
 			return ErrSmuggling
 		}
 		// Multiple Transfer-Encoding fields frame ambiguously against a
 		// front-end that combines them (RFC 9112 §6.3): reject. A valid request
 		// carries a single Transfer-Encoding field.
-		teCount := 0
-		for i := range req.Header.kv {
-			if equalFoldStr(req.Header.kv[i].key, "Transfer-Encoding") {
-				teCount++
-			}
-		}
 		if teCount > 1 {
 			return ErrSmuggling
 		}
 		// chunked must be the final coding (RFC 9112 §6.3).
-		last := te
-		if k := bytes.LastIndexByte(te, ','); k >= 0 {
-			last = trimOWS(te[k+1:])
+		last := teFirst
+		if k := bytes.LastIndexByte(teFirst, ','); k >= 0 {
+			last = trimOWS(teFirst[k+1:])
 		}
-		if !equalFold(last, "chunked") {
+		if !equalFoldLower(last, "chunked") {
 			// chunked present but not final → 400 (ambiguous framing);
 			// chunked absent → 501 (unsupported transfer coding).
-			if containsToken(te, "chunked") {
+			if containsToken(teFirst, "chunked") {
 				return ErrBadRequest
 			}
 			return ErrUnsupported
 		}
 		// A coding before chunked we do not understand (e.g. gzip) → 501.
-		if bytes.IndexByte(te, ',') >= 0 {
+		if bytes.IndexByte(teFirst, ',') >= 0 {
 			return ErrUnsupported
 		}
 		req.Chunked = true
 		req.ContentLength = -1
-	} else if hasCL {
+	} else if clCount > 0 {
 		// Multiple Content-Length values (comma list or repeated fields) must
 		// all agree, else smuggling.
-		n, err := parseContentLength(cl)
+		n, err := parseContentLength(clFirst)
 		if err != nil {
 			return err
 		}
-		for i := range req.Header.kv {
-			if equalFoldStr(req.Header.kv[i].key, "Content-Length") {
-				m, err := parseContentLength(s2b(req.Header.kv[i].value))
-				if err != nil || m != n {
-					return ErrSmuggling
+		if clCount > 1 {
+			for i := range req.Header.kv {
+				if equalFoldStr(req.Header.kv[i].key, "Content-Length") {
+					m, err := parseContentLength(s2b(req.Header.kv[i].value))
+					if err != nil || m != n {
+						return ErrSmuggling
+					}
 				}
 			}
 		}
@@ -186,41 +247,35 @@ func determineFraming(req *Request) error {
 	}
 
 	// Host validation (RFC 9112 §3.2): an HTTP/1.1 request must carry exactly
-	// one Host field; missing or repeated Host is a 400 (also a Host-header
-	// attack surface).
-	if req.ProtoMinor == 1 {
-		hostCount := 0
-		var hostVal string
-		for i := range req.Header.kv {
-			if equalFoldStr(req.Header.kv[i].key, "Host") {
-				hostCount++
-				hostVal = req.Header.kv[i].value
-			}
-		}
-		// Exactly one Host, and a non-empty value (RFC 9112 §3.2).
-		if hostCount != 1 || len(trimOWS(s2b(hostVal))) == 0 {
-			return ErrBadRequest
-		}
+	// one non-empty Host field; missing or repeated Host is a 400.
+	if req.ProtoMinor == 1 && (hostCount != 1 || hostEmpty) {
+		return ErrBadRequest
 	}
 
 	// Expect (RFC 9110 §10.1.1): only 100-continue is understood; any other
-	// expectation is refused with 417. HTTP/1.0 MUST ignore the expectation
-	// (and must not receive a 1xx), so it is skipped entirely for 1.0.
-	if req.ProtoMinor == 1 {
-		if v, ok := req.Header.Lookup("Expect"); ok {
-			if equalFold(trimOWS(v), "100-continue") {
-				req.ExpectContinue = true
-			} else {
-				return ErrExpectationFailed
-			}
+	// expectation is refused with 417. HTTP/1.0 MUST ignore the expectation.
+	if req.ProtoMinor == 1 && hasExpect {
+		if equalFoldLower(expectVal, "100-continue") {
+			req.ExpectContinue = true
+		} else {
+			return ErrExpectationFailed
 		}
 	}
-	req.Close = connectionClose(req)
-	// Upgrade (RFC 9110 §7.8): Connection: upgrade plus an Upgrade protocol.
-	if conn, ok := req.Header.Lookup("Connection"); ok {
-		req.Upgrade = containsToken(conn, "upgrade")
+
+	if hasConn {
+		hasClose := containsToken(connVal, "close")
+		if req.ProtoMinor == 0 {
+			req.Close = hasClose || !containsToken(connVal, "keep-alive")
+		} else {
+			req.Close = hasClose
+		}
+		req.Upgrade = containsToken(connVal, "upgrade")
+	} else if req.ProtoMinor == 0 {
+		req.Close = true
 	}
-	if up, ok := req.Header.Lookup("Upgrade"); ok {
+
+	if hasUpgrade {
+		up := upgradeVal
 		if k := bytes.IndexByte(up, ','); k >= 0 {
 			up = up[:k]
 		}
@@ -269,17 +324,6 @@ func parseContentLength(b []byte) (int64, error) {
 	return want, nil
 }
 
-// connectionClose reports whether the connection should close after the
-// response (Connection: close, or HTTP/1.0 without keep-alive).
-func connectionClose(req *Request) bool {
-	conn, _ := req.Header.Lookup("Connection")
-	hasClose := containsToken(conn, "close")
-	if req.ProtoMinor == 0 {
-		return hasClose || !containsToken(conn, "keep-alive")
-	}
-	return hasClose
-}
-
 // containsToken reports whether the comma-separated header list s contains
 // token (case-insensitive). Zero-allocation.
 func containsToken(s []byte, token string) bool {
@@ -310,30 +354,37 @@ func trimOWS(b []byte) []byte {
 	return b
 }
 
+// tokenTable marks RFC 9110 tchar bytes (no separators or controls).
+var tokenTable = [256]bool{
+	'!': true, '#': true, '$': true, '%': true, '&': true, '\'': true,
+	'*': true, '+': true, '-': true, '.': true, '^': true, '_': true,
+	'`': true, '|': true, '~': true,
+	'0': true, '1': true, '2': true, '3': true, '4': true,
+	'5': true, '6': true, '7': true, '8': true, '9': true,
+	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true,
+	'H': true, 'I': true, 'J': true, 'K': true, 'L': true, 'M': true, 'N': true,
+	'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true, 'U': true,
+	'V': true, 'W': true, 'X': true, 'Y': true, 'Z': true,
+	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true, 'g': true,
+	'h': true, 'i': true, 'j': true, 'k': true, 'l': true, 'm': true, 'n': true,
+	'o': true, 'p': true, 'q': true, 'r': true, 's': true, 't': true, 'u': true,
+	'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
+}
+
 // validToken reports whether b is an RFC 9110 token (no separators/controls).
 func validToken(b []byte) bool {
 	if len(b) == 0 {
 		return false
 	}
 	for _, c := range b {
-		if !isTokenChar(c) {
+		if !tokenTable[c] {
 			return false
 		}
 	}
 	return true
 }
 
-func isTokenChar(c byte) bool {
-	switch {
-	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
-		return true
-	}
-	switch c {
-	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		return true
-	}
-	return false
-}
+func isTokenChar(c byte) bool { return tokenTable[c] }
 
 // validTarget rejects control characters and spaces in the request-target.
 func validTarget(b []byte) bool {
@@ -355,26 +406,26 @@ func validHeaderValue(b []byte) bool {
 	return true
 }
 
-// canonicalMethod maps a method token to a canonical constant string (no
-// allocation for the standard methods).
-func canonicalMethod(b []byte) string {
+// standardMethod matches standard HTTP method tokens without allocating or
+// scanning them through validToken.
+func standardMethod(b []byte) (string, bool) {
 	switch string(b) {
 	case MethodGet:
-		return MethodGet
-	case MethodHead:
-		return MethodHead
+		return MethodGet, true
 	case MethodPost:
-		return MethodPost
+		return MethodPost, true
+	case MethodHead:
+		return MethodHead, true
 	case MethodPut:
-		return MethodPut
+		return MethodPut, true
 	case MethodDelete:
-		return MethodDelete
+		return MethodDelete, true
 	case MethodConnect:
-		return MethodConnect
+		return MethodConnect, true
 	case MethodOptions:
-		return MethodOptions
+		return MethodOptions, true
 	case MethodTrace:
-		return MethodTrace
+		return MethodTrace, true
 	}
-	return string(b) // extension method
+	return "", false
 }

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -81,6 +82,7 @@ type fdConn struct {
 	readControlAccess
 	writeControlAccess
 	relayAccess
+	peerAddrAccess
 	fd int32
 	// taskState coalesces readiness and synthetic events in its low bits and
 	// carries, in its top bit, the claim that exactly one task is queued or
@@ -375,6 +377,13 @@ func (conn *fdConn) pendingSocketError() error {
 // RemoteAddr builds the net.Addr on demand: the connection keeps only the
 // 32-byte value, so an accepted connection allocates nothing for its peer
 // address. Datagram connections report it as a UDP address, streams as TCP.
+func (conn *fdConn) connRemoteAddrPort() (netip.AddrPort, bool) {
+	if conn == nil || !conn.remoteAddr.IsValid() {
+		return netip.AddrPort{}, false
+	}
+	return conn.remoteAddr, true
+}
+
 func (conn *fdConn) RemoteAddr() net.Addr {
 	if conn.remoteAddr.IsValid() {
 		if conn.isDatagram() {

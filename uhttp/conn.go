@@ -18,7 +18,6 @@ package uhttp
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"math/bits"
 	"net"
@@ -30,6 +29,7 @@ import (
 	"unsafe"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/peeraddr"
 	"github.com/urpc/uio/internal/readcontrol"
 )
 
@@ -119,7 +119,12 @@ type httpConn struct {
 // connection's final callback — uio runs nothing of it afterwards, its
 // observer's reports included — so the state its close releases is free.
 var connPool = sync.Pool{New: func() any {
-	return &httpConn{head: make([]byte, 0, 1024), respBuf: make([]byte, 0, 512)}
+	return &httpConn{
+		head:    make([]byte, 0, 1024),
+		respBuf: make([]byte, 0, 512),
+		req:     Request{Header: Header{kv: make([]headerKV, 0, 8)}},
+		rw:      responseWriter{header: Header{kv: make([]headerKV, 0, 4)}},
+	}
 }}
 
 // maxPooledBuffer bounds the head and response buffers a recycled connection
@@ -141,22 +146,31 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	hc.lim = srv.opts.limits()
 	hc.maxBody = srv.opts.maxBodyBytes()
 	hc.key = connKey(hc)
-	if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+	if ap, ok := peeraddr.RemoteAddrPort(c); ok {
+		hc.remote = ap
+	} else if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
 		hc.remote = ta.AddrPort()
 	}
 	// The first head is bounded by the header timeout from the connection's
 	// start, so a connection that never sends a byte is cut too. A later
 	// head's clock starts with its first byte; the idle clock covers the wait
 	// before it (awaitNext), so a timer per request is never needed.
-	now := time.Now()
-	hc.headSince = now.UnixNano()
-	if d := hc.srv.opts.headerTimeout(); d > 0 {
-		due := now.Add(d)
-		hc.wakeArmedDue = due.UnixNano()
-		_ = hc.conn.SetWakeDeadline(due)
+	headerTimeout := hc.srv.opts.headerTimeout()
+	idleTimeout := hc.srv.opts.idleTimeout()
+	var nowNano int64
+	if (headerTimeout <= 0 || headerTimeout >= time.Second) && (idleTimeout <= 0 || idleTimeout >= time.Second) {
+		nowNano = coarseNowNano()
+	} else {
+		nowNano = time.Now().UnixNano()
+	}
+	hc.headSince = nowNano
+	if headerTimeout > 0 {
+		due := nowNano + int64(headerTimeout)
+		hc.wakeArmedDue = due
+		_ = hc.conn.SetWakeDeadline(time.Unix(0, due))
 	}
 	hc.idle.Store(true)
-	hc.lastActive.Store(now.UnixNano())
+	hc.lastActive.Store(nowNano)
 	return hc
 }
 
@@ -295,13 +309,23 @@ func (hc *httpConn) accumulateHead() (bool, error) {
 		if len(chunk) == 0 {
 			return false, nil
 		}
-		// The prior head holds no terminator; its last <=3 bytes may complete a
-		// CRLFCRLF that spans into this chunk.
-		overlap := hc.head
-		if len(overlap) > 3 {
-			overlap = overlap[len(overlap)-3:]
+		var n int
+		if len(hc.head) == 0 {
+			if idx := bytes.Index(chunk, crlf2); idx >= 0 {
+				n = idx + 4
+			} else {
+				n = -1
+			}
+		} else {
+			// The prior head holds no terminator; its last <=3 bytes may
+			// complete a CRLFCRLF that spans into this chunk.
+			overlap := hc.head
+			if len(overlap) > 3 {
+				overlap = overlap[len(overlap)-3:]
+			}
+			n = indexHeadEnd(overlap, chunk)
 		}
-		if n := indexHeadEnd(overlap, chunk); n >= 0 {
+		if n >= 0 {
 			if len(hc.head)+n > hc.lim.maxHeaderBytes {
 				hc.replyError(StatusHeaderTooLarge)
 				return false, ErrHeaderTooLarge
@@ -345,15 +369,10 @@ var respContinue = []byte("HTTP/1.1 100 Continue\r\n\r\n")
 // startRequest parses the completed head and transitions to body wait or
 // dispatch.
 func (hc *httpConn) startRequest() error {
-	hc.deferDone.Store(false) // a stale completion must not finalize this request
-	// Reuse the Header/Trailer backing arrays across requests (parseHead resets
-	// them to [:0]); a fresh Request would drop the capacity and re-allocate.
-	hc.req = Request{
-		ctx:        context.Background(),
-		Header:     hc.req.Header,
-		Trailer:    hc.req.Trailer,
-		RemoteAddr: hc.remote,
+	if hc.deferDone.Load() {
+		hc.deferDone.Store(false) // a stale completion must not finalize this request
 	}
+	hc.req.reset(hc.remote)
 	if err := parseHead(hc.head, &hc.req, hc.lim); err != nil {
 		st := hc.srv.stats.local()
 		st.protocolErrors.Add(1)
@@ -641,16 +660,16 @@ func (hc *httpConn) dispatch() error {
 	if hc.srv.opts.Executor != nil {
 		return hc.dispatchAsync()
 	}
-	// Body reader over inbound.
-	hc.body = bodyReader{
-		conn:       hc.conn,
-		remaining:  hc.req.ContentLength,
-		chunked:    hc.req.Chunked,
-		trailer:    &hc.req.Trailer,
-		trailerBuf: &hc.trailerBuf,
-		maxBody:    hc.maxBody,
-	}
+	// Body reader over inbound (skip initialization for bodyless requests).
 	if hc.req.hasBody() {
+		hc.body = bodyReader{
+			conn:       hc.conn,
+			remaining:  hc.req.ContentLength,
+			chunked:    hc.req.Chunked,
+			trailer:    &hc.req.Trailer,
+			trailerBuf: &hc.trailerBuf,
+			maxBody:    hc.maxBody,
+		}
 		hc.req.Body = &hc.body
 	} else {
 		hc.req.Body = noBody
@@ -711,7 +730,11 @@ func (hc *httpConn) awaitNext() {
 	hc.head = hc.head[:0]
 	hc.headSince, hc.bodySince = 0, 0
 	hc.req.Trailer.reset()
-	hc.lastActive.Store(time.Now().UnixNano())
+	if d := hc.srv.opts.idleTimeout(); d >= time.Second {
+		hc.lastActive.Store(coarseNowNano())
+	} else if d > 0 {
+		hc.lastActive.Store(time.Now().UnixNano())
+	}
 	hc.scheduleWake()
 	// Idle only when no pipelined request is already waiting.
 	hc.idle.Store(hc.conn.InboundBuffered() == 0)

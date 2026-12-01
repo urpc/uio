@@ -50,6 +50,23 @@ type Request struct {
 	bodyClaim bool // ReceiveFile/SpliceTo claim the body once (handler goroutine only)
 }
 
+// reset clears per-request fields before parseHead while preserving the
+// pooled Header/Trailer backing slices and avoiding zeroing fields parseHead
+// immediately overwrites.
+func (r *Request) reset(remote netip.AddrPort) {
+	r.Body = nil
+	r.RemoteAddr = remote
+	r.ContentLength = 0
+	r.Chunked = false
+	r.ExpectContinue = false
+	r.Close = false
+	r.Upgrade = false
+	r.UpgradeProtocol = ""
+	r.head = nil
+	r.ctx = nil
+	r.bodyClaim = false
+}
+
 // Context returns the request's context, cancelled when the connection closes.
 func (r *Request) Context() context.Context {
 	if r.ctx == nil {
