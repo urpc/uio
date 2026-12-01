@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/petermattis/goid"
+	"github.com/urpc/uio/internal/goid"
 )
 
 type task struct {

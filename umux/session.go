@@ -26,8 +26,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/petermattis/goid"
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/goid"
 	"github.com/urpc/uio/internal/writecontrol"
 )
 

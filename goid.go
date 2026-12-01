@@ -19,7 +19,7 @@ package uio
 import (
 	"sync"
 
-	"github.com/petermattis/goid"
+	"github.com/urpc/uio/internal/goid"
 )
 
 // Only long-lived event loops are registered. This is queried by rare
