@@ -33,10 +33,9 @@ type Server struct {
 	opts     Options
 	h        Handler // resolved once: native handler, net/http adapter, or nil
 	ev       *uio.Events
+	_        [64]byte // keep read-mostly server fields off stats stripes
 	stats    counters
 	registry connRegistry // the connections serving HTTP, for Shutdown
-
-	nextKey atomic.Uint32 // assigns each connection a stable executor shard key
 
 	mu           sync.Mutex
 	listeners    []uio.Listener
@@ -182,18 +181,18 @@ func (s *Server) onOpen(c uio.Conn) {
 	// A connection adopted already handed to a driver (a CONNECT tunnel leg):
 	// its userdata is the driver, not an HTTP conn. Count it; onClose releases it.
 	if _, ok := c.Userdata().(uio.Handler); ok {
-		s.stats.stripe(0).activeConns.Add(1)
+		s.stats.local().activeConns.Add(1)
 		return
 	}
 	if s.opts.MaxConns > 0 && s.stats.activeCount() >= int64(s.opts.MaxConns) {
-		s.stats.stripe(0).rejected.Add(1)
+		s.stats.local().rejected.Add(1)
 		_ = c.Close()
 		return
 	}
 	hc := newHTTPConn(s, c)
 	c.SetUserdata(hc)
 	s.registry.add(hc)
-	s.stats.stripe(hc.key).activeConns.Add(1)
+	s.stats.local().activeConns.Add(1)
 }
 
 func (s *Server) onRead(c uio.Conn) error {
@@ -240,7 +239,7 @@ func (s *Server) onClose(c uio.Conn, err error) {
 	case uio.Handler:
 		// Hijacked to a driver: counted at open, so release the count here,
 		// then let the driver finish.
-		s.stats.stripe(0).activeConns.Add(-1)
+		s.stats.local().activeConns.Add(-1)
 		v.OnClose(c, err)
 	}
 	// A nil userdata means the connection was refused at open (MaxConns) and
@@ -248,14 +247,11 @@ func (s *Server) onClose(c uio.Conn, err error) {
 }
 
 func (s *Server) onBytesRead(c uio.Conn, n int) {
+	s.stats.local().bytesRead.Add(uint64(n))
 	switch v := c.Userdata().(type) {
 	case *httpConn:
-		s.stats.stripe(v.key).bytesRead.Add(uint64(n))
 	case uio.TrafficObserver:
-		s.stats.stripe(0).bytesRead.Add(uint64(n))
 		v.OnBytesRead(c, n)
-	default:
-		s.stats.stripe(0).bytesRead.Add(uint64(n))
 	}
 }
 
@@ -265,9 +261,9 @@ func (s *Server) onBytesWritten(c uio.Conn, n int) {
 	// pushes it back, and the flush that drains the last byte clears it, so a
 	// pooled idle connection carries no deadline and the request path never
 	// touches the timer at all.
+	s.stats.local().bytesWritten.Add(uint64(n))
 	switch v := c.Userdata().(type) {
 	case *httpConn:
-		s.stats.stripe(v.key).bytesWritten.Add(uint64(n))
 		if g := v.gate.Load(); g != nil {
 			g.signal()
 		}
@@ -277,10 +273,7 @@ func (s *Server) onBytesWritten(c uio.Conn, n int) {
 			v.clearWriteDeadline()
 		}
 	case uio.TrafficObserver:
-		s.stats.stripe(0).bytesWritten.Add(uint64(n))
 		v.OnBytesWritten(c, n)
-	default:
-		s.stats.stripe(0).bytesWritten.Add(uint64(n))
 	}
 }
 

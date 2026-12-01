@@ -187,14 +187,16 @@ const flushEvery = 16
 // same one.
 type eventLoop struct {
 	// Read-mostly state consulted by connection turns on every CPU.
-	events      *Events
-	poller      *poller.Poller
-	fdMap       *fdmap.Map[fdConn]
-	ioPool      *ioTaskPool
-	ioPoolOwner bool
-	stopping    atomic.Bool
-	ioStop      atomic.Bool                 // set once shutdown refuses new turns
-	listeners   atomic.Pointer[[]*listener] // stream listeners this loop accepts on
+	events          *Events
+	poller          *poller.Poller
+	fdMap           *fdmap.Map[fdConn]
+	ioPool          *ioTaskPool
+	ioPoolOwner     bool
+	stopping        atomic.Bool
+	ioStop          atomic.Bool                            // set once shutdown refuses new turns
+	wakeTimerActive atomic.Bool                            // fallback runtime timer is armed
+	listeners       atomic.Pointer[[]*listener]            // stream listeners this loop accepts on
+	wake            atomic.Pointer[timewheel.Wheel[*fdConn]]
 
 	_       [cacheLineSize]byte
 	ioTurns [ioStripes]ioStripe // scheduled connection turns, summed over stripes
@@ -210,12 +212,16 @@ type eventLoop struct {
 	count uint32
 
 	// wakeMu guards the wake wheel's lazy construction and, on a loop whose
-	// poller has no kernel timer, the runtime fallback timer; wake holds the
-	// wheel once a connection of this loop has armed a wake timer. See
-	// wake_unix.go.
+	// poller has no kernel timer, the runtime fallback timer. See wake_unix.go.
 	wakeMu    sync.Mutex
-	wake      *timewheel.Wheel[*fdConn]
 	wakeTimer *time.Timer
+
+	// tagMu guards this loop's local chunk of the process-wide watchTags space,
+	// refilled every watchTagChunk registrations to avoid cross-loop contention
+	// on a single global atomic.
+	tagMu   sync.Mutex
+	tagNext uint32
+	tagEnd  uint32
 
 	// UDP lifetime ownership starts before poller registration. Keeping it
 	// separate from fdMap also keeps stale untagged kqueue events from
@@ -304,7 +310,7 @@ func newEventLoop(events *Events) (*eventLoop, error) {
 // schedules a loop's turns and the workers that end them mostly write lines
 // of their own. Only the sum means anything: a turn may be counted on one
 // stripe and uncounted on another.
-const ioStripes = 16
+const ioStripes = 64
 
 type ioStripe struct {
 	turns atomic.Int64
@@ -821,6 +827,7 @@ func (loop *eventLoop) shutdown(err error) {
 		loop.wakeTimer.Stop()
 		loop.wakeTimer = nil
 	}
+	loop.wakeTimerActive.Store(false)
 	loop.wakeMu.Unlock()
 	loop.udpMu.Lock()
 	for server := range loop.udpServers {

@@ -111,7 +111,7 @@ func waitTask(t *testing.T, ran <-chan *task, want *task) {
 // parked worker comes back for the task, and the rescue reports it.
 func TestRescueThatFindsNoWorkerLeavesNoTaskBehind(t *testing.T) {
 	ran := make(chan *task, 4)
-	pool := New(1, 16, func(*task) uint32 { return 0 }, func(one *task) { ran <- one })
+	pool := New(2, 16, func(*task) uint32 { return 0 }, func(one *task) { ran <- one })
 	// Every shard has its maximum of workers and none is idle, so neither
 	// waking nor starting nor borrowing one succeeds. No goroutines stand
 	// behind these counts.

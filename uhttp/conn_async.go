@@ -121,7 +121,7 @@ func (hc *httpConn) dispatchAsync() error {
 			handler.ServeHTTP(&a.rw, &a.req)
 		}
 		a.broken = a.rw.finish() != nil
-		hc.srv.stats.stripe(hc.key).totalResponses.Add(1)
+		hc.srv.stats.local().totalResponses.Add(1)
 		// Signal done BEFORE Wake: a turn that runs between Wake and close(done)
 		// would otherwise miss the completion and stall until the next byte.
 		// Release the window's pause between them: a paused turn runs no
@@ -308,7 +308,7 @@ func (hc *httpConn) finalizeAsync() error {
 func (hc *httpConn) finalizeDeferred() error {
 	finishErr := hc.rw.finish()
 	hc.respBuf = hc.rw.buf
-	hc.srv.stats.stripe(hc.key).totalResponses.Add(1)
+	hc.srv.stats.local().totalResponses.Add(1)
 	drainErr := hc.drainBody()
 	if hc.rw.hijacked {
 		hc.handOver()

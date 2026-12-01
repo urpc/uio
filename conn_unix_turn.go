@@ -116,8 +116,32 @@ var testHookTaskClaimed func(*fdConn)
 // Tests use it to pin the writable-edge race window; it is nil outside tests.
 var testHookDirectSendRefused func(*fdConn)
 
-// watchTags generates registration tags. Zero means untagged.
+// watchTags generates process-wide registration tags in chunks per loop.
+// Zero means untagged. watchTagChunk must divide 2^32 so 32-bit wraparound
+// stays aligned across chunks.
+const watchTagChunk = 4096
+
 var watchTags atomic.Uint32
+
+// nextWatchTag returns a non-zero process-wide unique registration tag from
+// this loop's local chunk, refilling from watchTags once every watchTagChunk
+// registrations.
+func (loop *eventLoop) nextWatchTag() uint32 {
+	loop.tagMu.Lock()
+	for {
+		if loop.tagNext == loop.tagEnd {
+			end := watchTags.Add(watchTagChunk)
+			loop.tagNext = end - watchTagChunk
+			loop.tagEnd = end
+		}
+		tag := loop.tagNext
+		loop.tagNext++
+		if tag != 0 {
+			loop.tagMu.Unlock()
+			return tag
+		}
+	}
+}
 
 // watcher returns the poller watching this descriptor.
 func (conn *fdConn) watcher() *poller.Poller { return conn.loop.poller }
@@ -126,10 +150,7 @@ func (conn *fdConn) watcher() *poller.Poller { return conn.loop.poller }
 // for an earlier connection on the same descriptor number is not delivered to
 // this one.
 func (conn *fdConn) assignWatchTag() uint32 {
-	tag := watchTags.Add(1)
-	if tag == 0 {
-		tag = watchTags.Add(1)
-	}
+	tag := conn.loop.nextWatchTag()
 	conn.pollTag.Store(tag)
 	return tag
 }

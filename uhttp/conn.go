@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/readcontrol"
@@ -126,12 +127,20 @@ var connPool = sync.Pool{New: func() any {
 // hold onto its peak.
 const maxPooledBuffer = 64 << 10
 
+func connKey(hc *httpConn) uint32 {
+	// Mix the heap address with a 64-bit golden-ratio multiplier so allocator
+	// size-class alignment spreads evenly across registry and executor shards
+	// without a shared atomic counter.
+	p := uint64(uintptr(unsafe.Pointer(hc)))
+	return uint32(((p >> 6) * 0x9e3779b97f4a7c15) >> 32)
+}
+
 func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	hc := connPool.Get().(*httpConn)
 	hc.srv, hc.conn = srv, c
 	hc.lim = srv.opts.limits()
 	hc.maxBody = srv.opts.maxBodyBytes()
-	hc.key = srv.nextKey.Add(1)
+	hc.key = connKey(hc)
 	if ta, ok := c.RemoteAddr().(*net.TCPAddr); ok {
 		hc.remote = ta.AddrPort()
 	}
@@ -346,7 +355,7 @@ func (hc *httpConn) startRequest() error {
 		RemoteAddr: hc.remote,
 	}
 	if err := parseHead(hc.head, &hc.req, hc.lim); err != nil {
-		st := hc.srv.stats.stripe(hc.key)
+		st := hc.srv.stats.local()
 		st.protocolErrors.Add(1)
 		status := StatusBadRequest
 		switch err {
@@ -367,12 +376,12 @@ func (hc *httpConn) startRequest() error {
 		return err
 	}
 	hc.req.head = hc.head // zero-copy raw head for a protocol handoff
-	hc.srv.stats.stripe(hc.key).totalRequests.Add(1)
+	hc.srv.stats.local().totalRequests.Add(1)
 
 	// Reject an oversized declared body before acknowledging 100-continue, so a
 	// known 413 is not preceded by a wasted 100 Continue.
 	if !hc.req.Chunked && hc.req.ContentLength > hc.maxBody {
-		hc.srv.stats.stripe(hc.key).rejected.Add(1)
+		hc.srv.stats.local().rejected.Add(1)
 		hc.replyError(StatusContentTooLarge)
 		return ErrBodyTooLarge
 	}
@@ -575,7 +584,7 @@ func (hc *httpConn) bodyReady() (bool, error) {
 			return false, nil
 		}
 		if int64(n) > hc.maxBody {
-			hc.srv.stats.stripe(hc.key).rejected.Add(1)
+			hc.srv.stats.local().rejected.Add(1)
 			hc.replyError(StatusContentTooLarge)
 			return false, ErrBodyTooLarge
 		}
@@ -593,11 +602,11 @@ func (hc *httpConn) bodyReady() (bool, error) {
 		end, done, err := hc.chunks.advance(buf, hc.lim.maxHeaderBytes)
 		switch {
 		case err == ErrHeaderTooLarge:
-			hc.srv.stats.stripe(hc.key).rejected.Add(1)
+			hc.srv.stats.local().rejected.Add(1)
 			hc.replyError(StatusHeaderTooLarge)
 			return false, err
 		case err != nil:
-			hc.srv.stats.stripe(hc.key).protocolErrors.Add(1)
+			hc.srv.stats.local().protocolErrors.Add(1)
 			hc.replyError(StatusBadRequest)
 			return false, err
 		case !done:
@@ -669,7 +678,7 @@ func (hc *httpConn) dispatch() error {
 	}
 	finishErr := hc.rw.finish()
 	hc.respBuf = hc.rw.buf
-	hc.srv.stats.stripe(hc.key).totalResponses.Add(1)
+	hc.srv.stats.local().totalResponses.Add(1)
 
 	// Drain unread body so the next request parses cleanly (bounded).
 	drainErr := hc.drainBody()
@@ -814,7 +823,7 @@ func (hc *httpConn) onTimer() error {
 		_ = hc.conn.SetWakeDeadline(time.Unix(0, due))
 		return nil
 	}
-	hc.srv.stats.stripe(hc.key).timeouts.Add(1)
+	hc.srv.stats.local().timeouts.Add(1)
 	if hc.state == stateAsync {
 		// The handler owns the response: its body read fails, and the
 		// connection closes once it returns (the body was not read whole).
@@ -869,7 +878,7 @@ func (hc *httpConn) handOver() {
 
 func (hc *httpConn) onClose() {
 	hc.closed = true
-	hc.srv.stats.stripe(hc.key).activeConns.Add(-1)
+	hc.srv.stats.local().activeConns.Add(-1)
 	// Unblock an async handler parked on the body: the turn will not run
 	// again, so it would otherwise never be released (a goroutine +
 	// window-buffer leak, triggerable by any client that hangs up).

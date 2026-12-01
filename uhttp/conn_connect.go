@@ -57,7 +57,7 @@ func (hc *httpConn) handleConnect() error {
 	conn := hc.conn
 	timeout := hc.srv.opts.ConnectTimeout
 	hc.handOver() // the tunnel goroutines own the connection
-	hc.srv.stats.stripe(hc.key).totalResponses.Add(1)
+	hc.srv.stats.local().totalResponses.Add(1)
 	go func() {
 		ctx := context.Background()
 		var cancel context.CancelFunc

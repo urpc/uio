@@ -1300,3 +1300,35 @@ func TestUDPPanicRecoveryClearsBatchState(t *testing.T) {
 	case <-time.After(2 * time.Second):
 	}
 }
+
+func TestWatchTagsUniqueAcrossLoopsAndChunks(t *testing.T) {
+	const loops = 4
+	const perLoop = watchTagChunk + 128
+	results := make([][]uint32, loops)
+	var wg sync.WaitGroup
+	wg.Add(loops)
+	for i := range loops {
+		go func(idx int) {
+			defer wg.Done()
+			var loop eventLoop
+			got := make([]uint32, perLoop)
+			for j := range perLoop {
+				got[j] = loop.nextWatchTag()
+			}
+			results[idx] = got
+		}(i)
+	}
+	wg.Wait()
+	seen := make(map[uint32]struct{}, loops*perLoop)
+	for _, tags := range results {
+		for _, tag := range tags {
+			if tag == 0 {
+				t.Fatal("nextWatchTag returned zero")
+			}
+			if _, dup := seen[tag]; dup {
+				t.Fatalf("duplicate watch tag %d across loops", tag)
+			}
+			seen[tag] = struct{}{}
+		}
+	}
+}

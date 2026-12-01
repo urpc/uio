@@ -236,17 +236,22 @@ var dueEntries = sync.Pool{New: func() any {
 }}
 
 // wakeWheel returns the loop's wheel, built on first use: a loop whose
-// connections arm no wake timers holds none. The wheel's arm callback runs
-// under the wheel's own mutex; the fallback timer it may use lives under
-// wakeMu, so a runtime-timer wake and the wheel it serves cannot cross.
+// connections arm no wake timers holds none. The wheel pointer is published
+// atomically so steady-state arm/cancel/expire paths never touch wakeMu. The
+// fallback timer a loop without kernel timers uses lives under wakeMu, so a
+// runtime-timer wake and the wheel it serves cannot cross.
 func (loop *eventLoop) wakeWheel() *timewheel.Wheel[*fdConn] {
+	if w := loop.wake.Load(); w != nil {
+		return w
+	}
 	loop.wakeMu.Lock()
 	defer loop.wakeMu.Unlock()
-	if loop.wake != nil {
-		return loop.wake
+	if w := loop.wake.Load(); w != nil {
+		return w
 	}
-	loop.wake = timewheel.New[*fdConn](wheelTick, wheelBuckets, time.Now(), loop.armWakeTimerLocked)
-	return loop.wake
+	w := timewheel.New[*fdConn](wheelTick, wheelBuckets, time.Now(), loop.armWakeTimerLocked)
+	loop.wake.Store(w)
+	return w
 }
 
 // armWakeTimerLocked aims the kernel timer that wakes the loop at the
@@ -290,11 +295,15 @@ func armKernelTimer(loop *eventLoop, delay time.Duration) error {
 // stopRuntimeWakeTimer retires a fallback timer after a kernel arm
 // succeeded: it may fire once more, harmlessly, before this stops it.
 func (loop *eventLoop) stopRuntimeWakeTimer() {
+	if !loop.wakeTimerActive.Load() {
+		return
+	}
 	loop.wakeMu.Lock()
 	if loop.wakeTimer != nil {
 		loop.wakeTimer.Stop()
 		loop.wakeTimer = nil
 	}
+	loop.wakeTimerActive.Store(false)
 	loop.wakeMu.Unlock()
 }
 
@@ -309,8 +318,10 @@ func (loop *eventLoop) armRuntimeWakeTimer(delay time.Duration) {
 			loop.wakeTimer.Stop()
 			loop.wakeTimer = nil
 		}
+		loop.wakeTimerActive.Store(false)
 		return
 	}
+	loop.wakeTimerActive.Store(true)
 	if loop.wakeTimer == nil {
 		loop.wakeTimer = time.AfterFunc(delay, loop.expireWakeTimers)
 		return

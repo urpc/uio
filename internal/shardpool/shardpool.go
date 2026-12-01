@@ -80,7 +80,7 @@ const (
 	MaxWorkers = 512
 	// MaxIdle is how long a parked worker beyond the first of its shard
 	// waits for work before it exits.
-	MaxIdle = 30 * time.Second
+	MaxIdle = 5 * time.Second
 	// The keys per base shard at which the pool doubles its active shards,
 	// and the counts it goes back at. SplitKeysPerShard and MergeKeysPerShard
 	// are the first doubling, SplitKeysPerShard4 and MergeKeysPerShard4 the
@@ -91,8 +91,8 @@ const (
 	// (417 per base shard), the second doubling cut the median round trip from
 	// 3.1ms to 1.6ms and raised throughput 2%; at 6000 connections, and on
 	// four and eight Ps at the same connections per shard, it was a wash,
-	// which is why it waits for 256. Every tier's queues are allocated up
-	// front, 16 KiB per shard.
+	// which is why it waits for 256. Higher-tier queues are allocated on demand
+	// when the active shard count first grows into them.
 	SplitKeysPerShard  = 64
 	MergeKeysPerShard  = 32
 	SplitKeysPerShard4 = 256
@@ -116,13 +116,21 @@ type Pool[T any] struct {
 	shards []shard[T]
 	key    func(T) uint32
 	run    func(T)
-	// active is the number of shards keys are spread over: base, or every
-	// shard once the keys are many (see AddKey).
-	active atomic.Int32
 	base   int32
-	keys   atomic.Int64
-	keyMu  sync.Mutex // orders key count changes with their active-tier updates
-	_      [cacheLineSize]byte
+	// active is the number of shards keys are spread over: base, or up to
+	// 4*base once the keys are many (see AddKey). everActive is the high-water
+	// mark of active; higher-tier queues are initialized before everActive and
+	// active advance, so scans and teardown stay within initialized shards
+	// without adding a nil check to push or pop.
+	active     atomic.Int32
+	everActive atomic.Int32
+	capacity   int
+	_          [cacheLineSize]byte
+	// keys and keyMu live off the read-mostly header line so connection
+	// open/close churn never invalidates active on Submit/SubmitBatch paths.
+	keys  atomic.Int64
+	keyMu sync.Mutex // orders key count changes with their active-tier updates
+	_     [cacheLineSize]byte
 	// starving is set when a shard with queued tasks found no worker
 	// anywhere; the next worker to park clears it and notifies every shard.
 	starving atomic.Bool
@@ -191,11 +199,12 @@ type worker[T any] struct {
 	parked int64          // janitor clock when it last parked; guarded by home.mu
 }
 
-// New creates a pool for procs Ps: procs shards, and as many more for when
-// the keys are many, each queueing up to capacity tasks, rounded up to a
-// power of two; DefaultCapacity when capacity is not positive. Every shard's
-// queue is allocated up front. key picks a task's shard, run runs it. A panic
-// in run is not recovered.
+// New creates a pool for procs Ps: procs base shards, and room to grow to 4×
+// as many when the keys are many, each queueing up to capacity tasks, rounded
+// up to a power of two; DefaultCapacity when capacity is not positive. Only
+// the base tier's queues are allocated up front; higher tiers initialize on
+// first split. key picks a task's shard, run runs it. A panic in run is not
+// recovered.
 func New[T any](procs, capacity int, key func(T) uint32, run func(T)) *Pool[T] {
 	base := max(procs, 1)
 	if capacity <= 0 {
@@ -203,28 +212,36 @@ func New[T any](procs, capacity int, key func(T) uint32, run func(T)) *Pool[T] {
 	}
 	capacity = 1 << bits.Len(uint(max(capacity, 2)-1))
 	pool := &Pool[T]{
-		shards: make([]shard[T], 4*base),
-		key:    key,
-		run:    run,
-		base:   int32(base),
-		done:   make(chan struct{}),
-		tick:   watchTick,
+		shards:   make([]shard[T], 4*base),
+		key:      key,
+		run:      run,
+		base:     int32(base),
+		capacity: capacity,
+		done:     make(chan struct{}),
+		tick:     watchTick,
 
 		janitorEvery: janitorTick,
 		idleAfter:    idleTicks,
 	}
-	pool.active.Store(int32(base))
 	for i := range pool.shards {
 		s := &pool.shards[i]
 		s.owner = pool
 		s.index = i
-		s.slots = make([]slot[T], capacity)
-		for j := range s.slots {
-			s.slots[j].seq.Store(uint64(j))
-		}
-		s.mask = uint64(capacity - 1)
 	}
+	for i := range base {
+		pool.initShardQueue(&pool.shards[i])
+	}
+	pool.everActive.Store(int32(base))
+	pool.active.Store(int32(base))
 	return pool
+}
+
+func (pool *Pool[T]) initShardQueue(s *shard[T]) {
+	s.slots = make([]slot[T], pool.capacity)
+	for j := range s.slots {
+		s.slots[j].seq.Store(uint64(j))
+	}
+	s.mask = uint64(pool.capacity - 1)
 }
 
 // AddKey and RemoveKey count the keys the pool serves, such as open
@@ -282,6 +299,12 @@ func (pool *Pool[T]) syncActive() {
 		}
 		if next == active {
 			return
+		}
+		if ever := pool.everActive.Load(); next > ever {
+			for i := ever; i < next; i++ {
+				pool.initShardQueue(&pool.shards[i])
+			}
+			pool.everActive.Store(next)
 		}
 		pool.active.Store(next)
 	}
@@ -350,7 +373,7 @@ func (pool *Pool[T]) monitor() {
 	ticker := time.NewTicker(pool.tick)
 	defer ticker.Stop()
 	heads := make([]uint64, len(pool.shards))
-	for i := range pool.shards {
+	for i := range pool.shards[:pool.everActive.Load()] {
 		heads[i] = pool.shards[i].head.Load()
 	}
 	idle := 0
@@ -362,7 +385,7 @@ func (pool *Pool[T]) monitor() {
 		case <-ticker.C:
 		}
 		queued := false
-		for i := range pool.shards {
+		for i := range pool.shards[:pool.everActive.Load()] {
 			s := &pool.shards[i]
 			head := s.head.Load()
 			if s.hasTask() {
@@ -391,7 +414,7 @@ func (pool *Pool[T]) monitor() {
 }
 
 func (pool *Pool[T]) anyQueued() bool {
-	for i := range pool.shards {
+	for i := range pool.shards[:pool.everActive.Load()] {
 		if pool.shards[i].hasTask() {
 			return true
 		}
@@ -563,7 +586,7 @@ func (pool *Pool[T]) Rescue(now int64) bool {
 		return false
 	}
 	woke := false
-	for i := range pool.shards[:pool.active.Load()] {
+	for i := range pool.shards[:pool.everActive.Load()] {
 		s := &pool.shards[i]
 		head := s.head.Load()
 		if head != s.rescueHead {
@@ -644,7 +667,7 @@ func (s *shard[T]) start(target *shard[T]) bool {
 // borrow finds target a worker in another shard: an idle one, or a new one
 // in a shard with room.
 func (pool *Pool[T]) borrow(target *shard[T]) bool {
-	count := len(pool.shards)
+	count := int(pool.everActive.Load())
 	first := target.index + 1
 	for i := range count {
 		if s := &pool.shards[(first+i)%count]; s != target && s.wakeIdle(target) {
@@ -660,7 +683,7 @@ func (pool *Pool[T]) borrow(target *shard[T]) bool {
 }
 
 func (pool *Pool[T]) hasIdle() bool {
-	for i := range pool.shards {
+	for i := range pool.shards[:pool.everActive.Load()] {
 		if pool.shards[i].idleCount.Load() != 0 {
 			return true
 		}
@@ -728,7 +751,7 @@ func (w *worker[T]) park(pool *Pool[T]) *shard[T] {
 		home.notify()
 	}
 	if pool.starving.Load() && pool.starving.CompareAndSwap(true, false) {
-		for i := range pool.shards {
+		for i := range pool.shards[:pool.everActive.Load()] {
 			pool.shards[i].notify()
 		}
 	}
@@ -773,7 +796,7 @@ func (pool *Pool[T]) retireIdleWorkers() {
 		case <-ticker.C:
 		}
 		now := pool.clock.Add(1)
-		for i := range pool.shards {
+		for i := range pool.shards[:pool.everActive.Load()] {
 			pool.shards[i].retireIdle(now - pool.idleAfter)
 		}
 	}
@@ -819,7 +842,7 @@ func (pool *Pool[T]) Stop() {
 	pool.overflowMu.Unlock()
 	if !stopped {
 		close(pool.done)
-		for i := range pool.shards {
+		for i := range pool.shards[:pool.everActive.Load()] {
 			s := &pool.shards[i]
 			s.mu.Lock()
 			parked := s.idle
@@ -836,7 +859,7 @@ func (pool *Pool[T]) Stop() {
 	// An overflow goroutine runs its task, and whatever it finds queued
 	// behind it, before it exits.
 	pool.overflow.Wait()
-	for i := range pool.shards {
+	for i := range pool.shards[:pool.everActive.Load()] {
 		s := &pool.shards[i]
 		for task, ok := s.pop(); ok; task, ok = s.pop() {
 			pool.run(task)
@@ -864,7 +887,7 @@ func (pool *Pool[T]) Stats() Stats {
 	var st Stats
 	st.ActiveShards = int(pool.active.Load())
 	st.Keys = max(pool.keys.Load(), 0)
-	for i := range pool.shards {
+	for i := range pool.shards[:pool.everActive.Load()] {
 		s := &pool.shards[i]
 		if q := int64(s.tail.Load() - s.head.Load()); q > 0 {
 			st.Queued += q

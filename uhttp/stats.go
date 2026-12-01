@@ -16,7 +16,11 @@
 
 package uhttp
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+
+	"github.com/urpc/uio/internal/goid"
+)
 
 // Stats is a point-in-time, zero-allocation snapshot of a Server.
 type Stats struct {
@@ -30,7 +34,11 @@ type Stats struct {
 	Timeouts       uint64
 }
 
-const statsStripes = 16
+// statsStripes sizes the counter table for wide hosts (up to 128 threads):
+// each goroutine updates one cache-line-isolated stripe selected by its id, so
+// steady-state workers keep their own stripe warm in L1 without bouncing lines
+// across CPUs.
+const statsStripes = 128
 
 // statsStripe keeps one shard's counters on its own 64-byte cache line
 // (8 x 8 bytes), avoiding cross-core cache-line bouncing on hot request paths.
@@ -51,6 +59,10 @@ type counters struct {
 
 func (c *counters) stripe(key uint32) *statsStripe {
 	return &c.stripes[key&(statsStripes-1)]
+}
+
+func (c *counters) local() *statsStripe {
+	return c.stripe(uint32(goid.Get()))
 }
 
 func (c *counters) activeCount() int64 {
