@@ -603,7 +603,7 @@ func TestUnopenedConnectionObservationsAndLateDeadlines(t *testing.T) {
 		t.Fatal("plain transport has TLS")
 	}
 	c.fireDeadline(deadlineKindHandshake, 1)
-	c.closed.Store(true)
+	c.state.Or(stateClosed)
 	c.fireDeadline(deadlineKindClose, 0)
 	if c.raw.(*scriptedConn).closes != 0 {
 		t.Fatal("late deadline closed an already closed connection")
@@ -718,7 +718,7 @@ func TestWebSocketLayerStagedFramesAndTransportEnd(t *testing.T) {
 			c := testServerConn(ctx.down.scriptedConn)
 			c.raw = ctx.down
 			c.handler = layerSink{w}
-			c.closing.Store(tc.closing)
+			if tc.closing { c.state.Or(stateClosing) }
 			w.conn.Store(c)
 			if tc.wire == nil {
 				ctx.down.state = uio.StateReadEnded
@@ -791,14 +791,14 @@ func TestLifecycleOptionsAndClosedControlContracts(t *testing.T) {
 		t.Fatal("unattached output")
 	}
 	c := testServerConn(newScriptedConn())
-	c.closed.Store(true)
+	c.state.Or(stateClosed)
 	if !errors.Is(c.notifyMessage(Message{}), ErrClosed) {
 		t.Fatal("message delivered to closed connection")
 	}
 	if !errors.Is(c.acceptFrame(frame.Frame{}), ErrClosed) {
 		t.Fatal("closed connection accepted frame")
 	}
-	c.closing.Store(true)
+	c.state.Or(stateClosing)
 	c.ensureReadPauses()
 	if err := c.Close(1000, ""); err != nil {
 		t.Fatal(err)
@@ -830,7 +830,7 @@ func TestDeferredClientClosePreservesMaskAndSentState(t *testing.T) {
 	raw := newScriptedConn()
 	c := &Conn{raw: raw, config: testDialerConfig(nil)}
 	c.setRaw(raw)
-	c.opened.Store(true)
+	c.state.Or(stateOpened)
 	c.writes.close.deferClose([]byte{3, 232})
 	c.sendDeferredClose()
 	if len(raw.written) != 1 {

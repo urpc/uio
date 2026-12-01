@@ -21,23 +21,42 @@ import (
 	"unsafe"
 )
 
-// Fast-path header names and request-line shape. Package-level slices keep the
-// comparisons with bytes.EqualFold allocation-free.
+// Fast-path request-line shape and ASCII lookup tables.
 var (
 	fastRequestMethod = []byte("GET ")
 	fastRequestProto  = []byte(" HTTP/1.1")
 
-	fastHeaderHost           = []byte("host")
-	fastHeaderUpgrade        = []byte("upgrade")
-	fastHeaderConnection     = []byte("connection")
-	fastHeaderVersion        = []byte("sec-websocket-version")
-	fastHeaderKey            = []byte("sec-websocket-key")
-	fastHeaderProtocol       = []byte("sec-websocket-protocol")
-	fastHeaderExtensions     = []byte("sec-websocket-extensions")
-	fastHeaderContentLength  = []byte("content-length")
-	fastHeaderTransferEncode = []byte("transfer-encoding")
-	fastHeaderExpect         = []byte("expect")
+	fastTokenTable  [256]bool
+	fastTargetTable [256]bool
+	fastHostTable   [256]bool
 )
+
+func init() {
+	for c := byte('a'); c <= 'z'; c++ {
+		fastTokenTable[c] = true
+		fastTargetTable[c] = true
+		fastHostTable[c] = true
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		fastTokenTable[c] = true
+		fastTargetTable[c] = true
+		fastHostTable[c] = true
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		fastTokenTable[c] = true
+		fastTargetTable[c] = true
+		fastHostTable[c] = true
+	}
+	for _, c := range []byte("!#$%&'*+-.^_`|~") {
+		fastTokenTable[c] = true
+	}
+	for _, c := range []byte("-._~!$&'()*+,;=:@/?") {
+		fastTargetTable[c] = true
+	}
+	for _, c := range []byte(".-:[]") {
+		fastHostTable[c] = true
+	}
+}
 
 // parseServerRequestFast validates one complete upgrade header block (ending
 // in \r\n\r\n) without net/http and extracts the fields the upgrade response
@@ -96,7 +115,7 @@ func parseServerRequestFast(block []byte, options ServerOptions) (Request, bool)
 		}
 		name := line[:colon]
 		for i := 0; i < len(name); i++ {
-			if !fastTokenByte(name[i]) {
+			if !fastTokenTable[name[i]] {
 				return Request{}, false
 			}
 		}
@@ -106,42 +125,60 @@ func parseServerRequestFast(block []byte, options ServerOptions) (Request, bool)
 				return Request{}, false
 			}
 		}
-		switch {
-		case bytes.EqualFold(name, fastHeaderHost):
-			if hostSeen || !validFastHost(value) {
+		switch len(name) {
+		case 4:
+			if fastEqualFoldASCII(name, "host") {
+				if hostSeen || !validFastHost(value) {
+					return Request{}, false
+				}
+				hostSeen = true
+			}
+		case 6:
+			if fastEqualFoldASCII(name, "expect") {
+				// A non-empty Expect is rejected by the net/http path; an empty
+				// one passes and may stay on the fast path.
+				if len(value) != 0 {
+					return Request{}, false
+				}
+			}
+		case 7:
+			if fastEqualFoldASCII(name, "upgrade") {
+				upgradeOK = upgradeOK || fastValueHasToken(value, "websocket")
+			}
+		case 10:
+			if fastEqualFoldASCII(name, "connection") {
+				connectionOK = connectionOK || fastValueHasToken(value, "upgrade")
+			}
+		case 14:
+			if fastEqualFoldASCII(name, "content-length") {
+				// Zero is what net/http exposes as ContentLength 0, which the
+				// upgrade check accepts; anything else is left to net/http.
+				if lengthSeen || len(value) != 1 || value[0] != '0' {
+					return Request{}, false
+				}
+				lengthSeen = true
+			}
+		case 17:
+			if fastEqualFoldASCII(name, "sec-websocket-key") {
+				keySeen++
+				key = unsafe.String(unsafe.SliceData(value), len(value))
+			} else if fastEqualFoldASCII(name, "transfer-encoding") {
+				// Any encoding, chunked included, fails the upgrade check in the
+				// net/http path; let it decide.
 				return Request{}, false
 			}
-			hostSeen = true
-		case bytes.EqualFold(name, fastHeaderUpgrade):
-			upgradeOK = upgradeOK || fastValueHasToken(value, "websocket")
-		case bytes.EqualFold(name, fastHeaderConnection):
-			connectionOK = connectionOK || fastValueHasToken(value, "upgrade")
-		case bytes.EqualFold(name, fastHeaderVersion):
-			versionSeen++
-			versionOK = bytes.Equal(value, []byte("13"))
-		case bytes.EqualFold(name, fastHeaderKey):
-			keySeen++
-			key = unsafe.String(unsafe.SliceData(value), len(value))
-		case bytes.EqualFold(name, fastHeaderProtocol):
-			protocols = append(protocols, string(value))
-		case bytes.EqualFold(name, fastHeaderExtensions):
-			extensions = append(extensions, string(value))
-		case bytes.EqualFold(name, fastHeaderContentLength):
-			// Zero is what net/http exposes as ContentLength 0, which the
-			// upgrade check accepts; anything else is left to net/http.
-			if lengthSeen || !bytes.Equal(value, []byte("0")) {
-				return Request{}, false
+		case 21:
+			if fastEqualFoldASCII(name, "sec-websocket-version") {
+				versionSeen++
+				versionOK = len(value) == 2 && value[0] == '1' && value[1] == '3'
 			}
-			lengthSeen = true
-		case bytes.EqualFold(name, fastHeaderTransferEncode):
-			// Any encoding, chunked included, fails the upgrade check in the
-			// net/http path; let it decide.
-			return Request{}, false
-		case bytes.EqualFold(name, fastHeaderExpect):
-			// A non-empty Expect is rejected by the net/http path; an empty
-			// one passes and may stay on the fast path.
-			if len(value) != 0 {
-				return Request{}, false
+		case 22:
+			if fastEqualFoldASCII(name, "sec-websocket-protocol") {
+				protocols = append(protocols, string(value))
+			}
+		case 24:
+			if fastEqualFoldASCII(name, "sec-websocket-extensions") {
+				extensions = append(extensions, string(value))
 			}
 		}
 	}
@@ -210,20 +247,6 @@ func fastEqualFoldASCII(value []byte, want string) bool {
 	return true
 }
 
-// fastTokenByte accepts exactly the token bytes an HTTP header name may
-// contain.
-func fastTokenByte(c byte) bool {
-	switch {
-	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
-		return true
-	}
-	switch c {
-	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		return true
-	}
-	return false
-}
-
 // validFastTarget accepts the origin-form request targets net/http is known to
 // parse: an absolute path and a query, both over unreserved bytes and
 // sub-delimiters. Everything else — percent escapes included — falls back.
@@ -232,14 +255,7 @@ func validFastTarget(target []byte) bool {
 		return false
 	}
 	for i := 0; i < len(target); i++ {
-		c := target[i]
-		switch {
-		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
-		case c == '-' || c == '.' || c == '_' || c == '~': // unreserved
-		case c == '!' || c == '$' || c == '&' || c == '\'' || c == '(' || c == ')' ||
-			c == '*' || c == '+' || c == ',' || c == ';' || c == '=': // sub-delims
-		case c == ':' || c == '@' || c == '/' || c == '?':
-		default:
+		if !fastTargetTable[target[i]] {
 			return false
 		}
 	}
@@ -254,11 +270,7 @@ func validFastHost(host []byte) bool {
 		return false
 	}
 	for i := 0; i < len(host); i++ {
-		c := host[i]
-		switch {
-		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
-		case c == '.' || c == '-' || c == ':' || c == '[' || c == ']':
-		default:
+		if !fastHostTable[host[i]] {
 			return false
 		}
 	}

@@ -25,7 +25,7 @@ func newBackpressureConn(_, _ int) (*limitedWire, *Conn, *Server) {
 	raw := &limitedWire{}
 	conn := &Conn{raw: raw, handler: &batchEchoHandler{}, config: testServerConfig(server)}
 	conn.setRaw(raw)
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	return raw, conn, server
 }
 
@@ -48,8 +48,10 @@ func TestBackpressureBoundsInbound(t *testing.T) {
 
 type turnReserveMock struct {
 	writeProbeConn
-	buf [64]byte
-	err error
+	buf      [64]byte
+	borrow   *uio.Buffer
+	committed int
+	err      error
 }
 
 func (m *turnReserveMock) ReserveTurnWrite(n int) ([]byte, bool, error) {
@@ -57,6 +59,17 @@ func (m *turnReserveMock) ReserveTurnWrite(n int) ([]byte, bool, error) {
 		return nil, true, m.err
 	}
 	return m.buf[:n], true, nil
+}
+
+func (m *turnReserveMock) BorrowTurnWrite(minCap int) (*uio.Buffer, bool) {
+	if m.borrow == nil || m.borrow.Available() < minCap {
+		return nil, false
+	}
+	return m.borrow, true
+}
+
+func (m *turnReserveMock) CommitTurnWrite(n int) {
+	m.committed += n
 }
 
 func (echoAllHandler) OnOpen(*Conn) {
@@ -167,7 +180,7 @@ func maskedFrames(payloads ...string) []byte {
 
 func newBatchConn(raw uio.Conn, handler Handler) *Conn {
 	conn := &Conn{raw: raw, handler: handler, config: testServerConfig(NewServer(Options{}))}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	return conn
 }
 
@@ -194,8 +207,8 @@ func TestRefusedBatchHandoffAbortsInsteadOfDroppingFrames(t *testing.T) {
 	if err := conn.readAvailable(); err != nil {
 		t.Fatal(err)
 	}
-	if raw.closes != 1 || !conn.closing.Load() {
-		t.Fatalf("refused hand-off = closes:%d closing:%v, want 1/true", raw.closes, conn.closing.Load())
+	if raw.closes != 1 || !conn.isClosing() {
+		t.Fatalf("refused hand-off = closes:%d closing:%v, want 1/true", raw.closes, conn.isClosing())
 	}
 	if info := conn.closeInfo(); !errors.Is(info.Err, errBatchRefused) {
 		t.Fatalf("close error = %v, want %v", info.Err, errBatchRefused)
@@ -212,8 +225,8 @@ func TestPongAtLimitIsDroppedNotClosed(t *testing.T) {
 	if err := conn.readAvailable(); err != nil {
 		t.Fatalf("ping at limit closed the read: %v", err)
 	}
-	if raw.closes != 0 || conn.closing.Load() {
-		t.Fatalf("dropped Pong closed the connection: closes:%d closing:%v", raw.closes, conn.closing.Load())
+	if raw.closes != 0 || conn.isClosing() {
+		t.Fatalf("dropped Pong closed the connection: closes:%d closing:%v", raw.closes, conn.isClosing())
 	}
 }
 
@@ -445,7 +458,7 @@ func newLimitedConn(raw *limitedWire, closeTimeout time.Duration) *Conn {
 	server.Options.MaxOutboundBuffered = raw.limit
 	server.CloseTimeout = closeTimeout
 	conn := &Conn{raw: raw, config: testServerConfig(server)}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	return conn
 }
 
@@ -798,7 +811,7 @@ func TestReadPauseAPIsRejectUnavailableConnections(t *testing.T) {
 		}
 	}
 	_, c, _ := newBackpressureConn(64, 16)
-	c.closed.Store(true)
+	c.state.Or(stateClosed)
 	if err := c.PauseRead(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("PauseRead after close = %v", err)
 	}
@@ -806,7 +819,7 @@ func TestReadPauseAPIsRejectUnavailableConnections(t *testing.T) {
 		t.Fatalf("ResumeRead after close = %v", err)
 	}
 	_, closing, _ := newBackpressureConn(64, 16)
-	closing.closing.Store(true)
+	closing.state.Or(stateClosing)
 	if err := closing.PauseRead(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("PauseRead while closing = %v", err)
 	}
@@ -832,7 +845,7 @@ func TestOutboundBufferedAndResumeReadsAreSafeInASynchronousWriteReport(t *testi
 	raw, c, _ := newBackpressureConn(64, 16)
 	wire := &externalObserveWriteWire{limitedWire: raw}
 	c.raw = wire
-	c.round.Store(roundBatching)
+	c.state.Or(stateBatching)
 	if err := c.PauseRead(); err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +860,7 @@ func TestOutboundBufferedAndResumeReadsAreSafeInASynchronousWriteReport(t *testi
 	}
 	done := make(chan struct{})
 	go func() {
-		c.endRound(c.round.Load())
+		c.endRound(c.state.Load())
 		close(done)
 	}()
 	select {
@@ -898,10 +911,11 @@ func TestDeferredOutboundReportsKeepTheirTotalAndDoNotOverlap(t *testing.T) {
 			c.observeOutbound(1)
 		}
 	}()
+	md := c.ensureMetadata()
 	for range 1000 {
-		c.batchHandoff.Store(-1)
+		md.batchHandoff.Store(-1)
 		c.observeOutbound(2)
-		c.batchHandoff.Store(0)
+		md.batchHandoff.Store(0)
 		c.flushOutboundObservation()
 	}
 	reports.Wait()
@@ -1064,7 +1078,7 @@ func TestReadPausedAndStartupGuardContracts(t *testing.T) {
 	if err := c.PauseRead(); err != nil || !c.ReadPaused() {
 		t.Fatalf("PauseRead = %v, ReadPaused = %v", err, c.ReadPaused())
 	}
-	c.closing.Store(true)
+	c.state.Or(stateClosing)
 	if c.ReadPaused() {
 		t.Fatal("closing Conn reported ReadPaused")
 	}
@@ -1082,8 +1096,8 @@ func TestReadPausedAndStartupGuardContracts(t *testing.T) {
 	}
 	_ = d.Close(nil)
 	closingPing := &Conn{raw: newScriptedConn(), heartbeat: &heartbeatState{}}
-	closingPing.opened.Store(true)
-	closingPing.closing.Store(true)
+	closingPing.state.Or(stateOpened)
+	closingPing.state.Or(stateClosing)
 	if err := closingPing.sendHeartbeatPing(time.Now()); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closing sendHeartbeatPing = %v", err)
 	}
@@ -1109,7 +1123,7 @@ func TestReadPausedAndStartupGuardContracts(t *testing.T) {
 	hc.handshake.Store(hs)
 	hc.watchHandshakeContext(ctx)
 	hc.watchHandshakeContext(ctx) // replaces previous stop
-	hc.closed.Store(true)
+	hc.state.Or(stateClosed)
 	hc.watchHandshakeContext(ctx)
 	hc.expireHandshake(hs, 0, nil)
 
@@ -1121,13 +1135,30 @@ func TestReadPausedAndStartupGuardContracts(t *testing.T) {
 	trMock := &turnReserveMock{}
 	trConn := &Conn{config: testServerConfig(nil)}
 	trConn.setRaw(trMock)
-	trConn.opened.Store(true)
+	trConn.state.Or(stateOpened)
 	if err := trConn.SendBinary([]byte("fast")); err != nil {
 		t.Fatalf("TurnReserver SendBinary = %v", err)
 	}
 	trMock.err = uio.ErrOutboundOverflow
 	if err := trConn.SendBinary([]byte("full")); !errors.Is(err, ErrBackpressure) {
 		t.Fatalf("TurnReserver overflow = %v", err)
+	}
+
+	// Exercise borrowed turn-write batching path (fast pipelined batch + commit).
+	trMock.err = nil
+	trMock.borrow = uio.AcquireBuffer(128)
+	defer uio.ReleaseBuffer(trMock.borrow)
+	trConn.initFastSend()
+	trConn.beginWriteBatch()
+	if err := trConn.SendText("pipelined-1"); err != nil {
+		t.Fatalf("borrowed batch SendText 1 = %v", err)
+	}
+	if err := trConn.SendText("pipelined-2"); err != nil {
+		t.Fatalf("borrowed batch SendText 2 = %v", err)
+	}
+	trConn.endRound(trConn.state.Load())
+	if trMock.committed != (2+len("pipelined-1"))+(2+len("pipelined-2")) {
+		t.Fatalf("committed = %d, want %d", trMock.committed, (2+len("pipelined-1"))+(2+len("pipelined-2")))
 	}
 }
 

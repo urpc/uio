@@ -81,7 +81,7 @@ func (c *Conn) PauseRead() error {
 	if err := pauses.external.Pause(); err != nil {
 		return readControlError(err)
 	}
-	c.readPaused.Or(readPauseExternal)
+	c.state.Or(stateReadPaused)
 	return nil
 }
 
@@ -103,17 +103,21 @@ func (c *Conn) ResumeRead() error {
 	if err := c.checkReadControl(); err != nil {
 		return err
 	}
-	if c.readPaused.Load()&readPauseExternal == 0 {
+	if c.state.Load()&stateReadPaused == 0 {
 		return nil
 	}
-	c.readPaused.And(^readPauseExternal) // cleared first: the turn the release schedules must see it
+	c.state.And(^stateReadPaused) // cleared first: the turn the release schedules must see it
 	return readControlError(pauses.external.Resume())
 }
 
 // ReadPaused reports whether PauseRead currently holds incoming WebSocket
 // frames.
 func (c *Conn) ReadPaused() bool {
-	return c != nil && !c.closed.Load() && !c.closing.Load() && c.externalReadPaused()
+	if c == nil {
+		return false
+	}
+	st := c.state.Load()
+	return st&(stateClosed|stateClosing) == 0 && st&stateReadPaused != 0
 }
 
 func readControlError(err error) error {
@@ -133,12 +137,19 @@ func readControlError(err error) error {
 // remains the hard admission limit. The method takes no write lock and is
 // safe from any goroutine, including TrafficObserver.OnBytesWritten. An unattached
 // connection reports zero.
+func (c *Conn) batchHandoffActive() bool {
+	if metadata := c.metadata.Load(); metadata != nil {
+		return metadata.batchHandoff.Load() < 0
+	}
+	return false
+}
+
 func (c *Conn) OutboundBuffered() int {
 	if c == nil || c.raw == nil {
 		return 0
 	}
 	batch := 0
-	if c.batchHandoff.Load() >= 0 && c.writes.mu.TryLock() {
+	if !c.batchHandoffActive() && c.writes.mu.TryLock() {
 		if c.batch != nil {
 			batch = c.batch.Len()
 		}
@@ -154,9 +165,9 @@ func (c *Conn) observeOutbound(n int) {
 		return
 	}
 	metadata := c.ensureMetadata()
-	if c.batchHandoff.Load() < 0 {
+	if metadata.batchHandoff.Load() < 0 {
 		metadata.outboundDeferred.Add(int64(n))
-		if c.batchHandoff.Load() >= 0 {
+		if metadata.batchHandoff.Load() >= 0 {
 			c.flushOutboundObservation()
 		}
 		return
@@ -170,7 +181,7 @@ func (c *Conn) observeOutbound(n int) {
 
 func (c *Conn) flushOutboundObservation() {
 	metadata := c.metadata.Load()
-	if metadata == nil || c.batchHandoff.Load() < 0 {
+	if metadata == nil || metadata.batchHandoff.Load() < 0 {
 		return
 	}
 	if n := metadata.outboundDeferred.Swap(0); n != 0 {
@@ -186,16 +197,17 @@ func (c *Conn) checkReadControl() error {
 	if c == nil || c.raw == nil {
 		return ErrNotReady
 	}
-	if c.closed.Load() || c.closing.Load() {
+	st := c.state.Load()
+	if st&(stateClosed|stateClosing) != 0 {
 		return ErrClosed
 	}
-	if !c.opened.Load() {
+	if st&stateOpened == 0 {
 		return ErrNotReady
 	}
 	return nil
 }
 
-func (c *Conn) externalReadPaused() bool { return c.readPaused.Load()&readPauseExternal != 0 }
+func (c *Conn) externalReadPaused() bool { return c.state.Load()&stateReadPaused != 0 }
 
 // releaseReadPauses lets the Close handshake consume again.
 func (c *Conn) releaseReadPauses() {
@@ -204,7 +216,7 @@ func (c *Conn) releaseReadPauses() {
 		return
 	}
 	pauses.mu.Lock()
-	c.readPaused.Store(0)
+	c.state.And(^stateReadPaused)
 	_ = pauses.external.Resume()
 	pauses.mu.Unlock()
 }

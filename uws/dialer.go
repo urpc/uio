@@ -514,9 +514,9 @@ func (d *Dialer) onClose(raw uio.Conn, err error) {
 		raw.SetUserdata(conn)
 	}
 	conn.releaseReadState()
-	if !conn.opened.Load() {
+	if !conn.isOpened() {
 		conn.stopHandshakeTimer()
-		if !conn.closed.CompareAndSwap(false, true) {
+		if !conn.claimClosed() {
 			return
 		}
 		if conn.config != nil {
@@ -533,7 +533,7 @@ func (d *Dialer) onClose(raw uio.Conn, err error) {
 		conn.notifyClose(info)
 		return
 	}
-	if !conn.closed.CompareAndSwap(false, true) {
+	if !conn.claimClosed() {
 		return
 	}
 	if conn.config != nil {

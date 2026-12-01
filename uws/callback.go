@@ -16,26 +16,23 @@
 
 package uws
 
-import "github.com/petermattis/goid"
-
 // UIO connection tasks serialize the complete protocol and application
 // callback path for one connection. UWS therefore invokes handlers directly:
 // no second mailbox, payload copy, or runner state is required here.
 func (c *Conn) notifyOpen() {
 	state := c.handshake.Load()
 	defer c.releaseHandshakeState(state)
-	c.turnGoid.Store(goid.Get())
-	defer c.turnGoid.Store(0)
 	if handler := c.handler; handler != nil {
 		handler.OnOpen(c)
 	}
 }
 
 func (c *Conn) notifyMessage(message Message) error {
-	if c.closed.Load() {
+	st := c.state.Load()
+	if st&stateClosed != 0 {
 		return ErrClosed
 	}
-	if c.closing.Load() {
+	if st&stateClosing != 0 {
 		// A close in progress drops the message without a callback; the read
 		// round keeps consuming so the peer's Close completes the handshake.
 		return nil

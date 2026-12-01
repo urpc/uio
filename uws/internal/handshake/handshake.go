@@ -168,11 +168,12 @@ func BuildServerResponse(req Request, selectedSubprotocol string, extensions str
 
 const sha1Base64Size = 28
 
-const baseServerResponseSize = len("HTTP/1.1 101 Switching Protocols\r\n") +
-	len("Upgrade: websocket\r\n") +
-	len("Connection: Upgrade\r\n") +
-	len("Sec-WebSocket-Accept: ") + sha1Base64Size +
-	len("\r\n") + len("\r\n")
+const serverResponsePrefix = "HTTP/1.1 101 Switching Protocols\r\n" +
+	"Upgrade: websocket\r\n" +
+	"Connection: Upgrade\r\n" +
+	"Sec-WebSocket-Accept: "
+
+const baseServerResponseSize = len(serverResponsePrefix) + sha1Base64Size + len("\r\n\r\n")
 
 // ServerResponseSize returns the exact number of bytes appended by
 // AppendServerResponse.
@@ -189,10 +190,18 @@ func ServerResponseSize(selectedSubprotocol, extensions string) int {
 
 // AppendServerResponse appends an RFC 6455 upgrade response to dst.
 func AppendServerResponse(dst []byte, req Request, selectedSubprotocol, extensions string) []byte {
-	dst = append(dst, "HTTP/1.1 101 Switching Protocols\r\n"...)
-	dst = append(dst, "Upgrade: websocket\r\n"...)
-	dst = append(dst, "Connection: Upgrade\r\n"...)
-	dst = append(dst, "Sec-WebSocket-Accept: "...)
+	if selectedSubprotocol == "" && extensions == "" && cap(dst)-len(dst) >= baseServerResponseSize {
+		off := len(dst)
+		dst = dst[:off+baseServerResponseSize]
+		copy(dst[off:], serverResponsePrefix)
+		writeAcceptKey(dst[off+len(serverResponsePrefix):off+len(serverResponsePrefix)+sha1Base64Size], req.Key)
+		dst[off+baseServerResponseSize-4] = '\r'
+		dst[off+baseServerResponseSize-3] = '\n'
+		dst[off+baseServerResponseSize-2] = '\r'
+		dst[off+baseServerResponseSize-1] = '\n'
+		return dst
+	}
+	dst = append(dst, serverResponsePrefix...)
 	dst = appendAcceptKey(dst, req.Key)
 	dst = append(dst, "\r\n"...)
 	if selectedSubprotocol != "" {
@@ -338,25 +347,42 @@ func acceptKey(key string) string {
 	return string(result)
 }
 
-func appendAcceptKey(dst []byte, key string) []byte {
+func writeAcceptKey(out []byte, key string) {
 	var challenge [64]byte
 	if len(key)+len(webSocketGUID) > len(challenge) {
 		h := sha1.New()
 		_, _ = io.WriteString(h, key)
 		_, _ = io.WriteString(h, webSocketGUID)
-		return appendBase64SHA1(dst, h.Sum(nil))
+		base64.StdEncoding.Encode(out, h.Sum(nil))
+		return
 	}
 	n := copy(challenge[:], key)
 	n += copy(challenge[n:], webSocketGUID)
 	sum := sha1.Sum(challenge[:n])
-	return appendBase64SHA1(dst, sum[:])
+	base64.StdEncoding.Encode(out, sum[:])
 }
 
-func appendBase64SHA1(dst, sum []byte) []byte {
+func appendAcceptKey(dst []byte, key string) []byte {
 	var encoded [sha1Base64Size]byte
-	base64.StdEncoding.Encode(encoded[:], sum)
+	writeAcceptKey(encoded[:], key)
 	return append(dst, encoded[:]...)
 }
+
+var base64CharTable = func() [256]bool {
+	var t [256]bool
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = true
+	}
+	t['+'] = true
+	t['/'] = true
+	return t
+}()
 
 func validKey(key string) bool {
 	key = strings.TrimSpace(key)
@@ -365,9 +391,15 @@ func validKey(key string) bool {
 		decoded, err := base64.StdEncoding.DecodeString(key)
 		return err == nil && len(decoded) == 16
 	}
-	var decoded [18]byte
-	n, err := base64.StdEncoding.Decode(decoded[:], []byte(key))
-	return err == nil && n == 16
+	if key[22] != '=' || key[23] != '=' {
+		return false
+	}
+	for i := 0; i < 22; i++ {
+		if !base64CharTable[key[i]] {
+			return false
+		}
+	}
+	return true
 }
 
 func parseTokens(values []string) ([]string, error) {

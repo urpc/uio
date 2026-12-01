@@ -82,7 +82,7 @@ func TestReadAvailableCompleteFrameDoesNotAllocate(t *testing.T) {
 	wire := frame.Append(nil, frame.Frame{Fin: true, Opcode: frame.Binary, Masked: true, Payload: make([]byte, 1024)}, [4]byte{1, 2, 3, 4})
 	raw := &bufferedProbeConn{}
 	conn := &Conn{raw: raw, config: testServerConfig(NewServer(Options{}))}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	read := func() {
 		raw.inbound = wire
 		if err := conn.readAvailable(); err != nil {
@@ -150,7 +150,7 @@ func TestRefusedLargeFrameIsNotBuilt(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := &Conn{raw: &limitedWire{limit: 1024}, config: newDialerConnConfig(opts)}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	payload := make([]byte, 1<<20)
 	if err := conn.SendBinary(payload); !errors.Is(err, ErrBackpressure) {
 		t.Fatalf("SendBinary past the limit = %v, want ErrBackpressure", err)

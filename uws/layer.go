@@ -247,7 +247,7 @@ func (w *wsLayerHandler) OnRead(ctx uio.LayerContext) error {
 	if conn == nil {
 		return nil
 	}
-	wasOpen := conn.opened.Load()
+	wasOpen := conn.isOpened()
 	err := conn.readAvailable()
 	if protocolCloseOwnsTransport(err) {
 		return nil
@@ -255,18 +255,18 @@ func (w *wsLayerHandler) OnRead(ctx uio.LayerContext) error {
 	if err != nil {
 		return err
 	}
-	if !wasOpen && conn.opened.Load() && ctx.Lower().InboundBuffered() > 0 {
+	if !wasOpen && conn.isOpened() && ctx.Lower().InboundBuffered() > 0 {
 		// Frames arrived behind a handshake that settled this round: the
 		// layers above open after this callback returns, and the round asked
 		// for here feeds them up then.
 		_ = ctx.Wake()
 		return nil
 	}
-	if ctx.Lower().State()&uio.StateReadEnded != 0 && !conn.closed.Load() {
+	if ctx.Lower().State()&uio.StateReadEnded != 0 && !conn.isClosed() {
 		// The stream below ended without the peer's Close: an abnormal end,
 		// unless this end's Close went out and waits for the transport.
 		cause := io.ErrUnexpectedEOF
-		if conn.closing.Load() {
+		if conn.isClosing() {
 			cause = io.EOF
 		}
 		return cause
@@ -319,7 +319,7 @@ func (w *wsLayerHandler) OnTimer(ctx uio.LayerContext) error {
 // graceful close, 1011 for an abort.
 func (w *wsLayerHandler) OnClosing(_ uio.LayerContext, cause error) {
 	conn := w.conn.Load()
-	if conn == nil || !conn.opened.Load() {
+	if conn == nil || !conn.isOpened() {
 		return
 	}
 	code := uint16(1000)
@@ -335,10 +335,10 @@ func (w *wsLayerHandler) OnClose(uio.LayerContext, error) {
 		return
 	}
 	conn.releaseReadState()
-	if !conn.opened.Load() {
+	if !conn.isOpened() {
 		conn.stopHandshakeTimer()
 	}
-	if conn.closed.CompareAndSwap(false, true) {
+	if conn.claimClosed() {
 		conn.stopCloseTimer()
 	}
 }

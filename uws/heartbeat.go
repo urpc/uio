@@ -61,10 +61,11 @@ func (c *Conn) armHeartbeatWake(next time.Time) {
 // unparsed reports input waiting for this connection's parser.
 func (c *Conn) timerTick(now time.Time, unparsed bool) {
 	heartbeat := c.heartbeat
-	if heartbeat == nil || c.closed.Load() || c.closing.Load() {
+	st := c.state.Load()
+	if heartbeat == nil || st&(stateClosed|stateClosing) != 0 {
 		return
 	}
-	if unparsed && c.readPaused.Load() == 0 && heartbeat.deferExpiry(now, c.config.heartbeatTimeout, true) {
+	if unparsed && st&stateReadPaused == 0 && heartbeat.deferExpiry(now, c.config.heartbeatTimeout, true) {
 		c.armHeartbeatWake(now)
 		return
 	}
@@ -78,7 +79,7 @@ func (c *Conn) timerTick(now time.Time, unparsed bool) {
 // next.
 func (c *Conn) heartbeatTick(now time.Time) {
 	heartbeat := c.heartbeat
-	if heartbeat == nil || c.closed.Load() || c.closing.Load() {
+	if heartbeat == nil || c.state.Load()&(stateClosed|stateClosing) != 0 {
 		return
 	}
 	// The steady case of a busy connection — no Ping in flight or stalled,
@@ -116,9 +117,9 @@ func (c *Conn) heartbeatTick(now time.Time) {
 			// The Ping is not outstanding, so what ends this attempt is the
 			// stall deadline noted here — and the interval moves on.
 			heartbeat.noteSendStall(now)
-		case !c.closed.Load() && !c.closing.Load():
+		case c.state.Load()&(stateClosed|stateClosing) == 0:
 			c.setCloseError(err)
-			c.closing.Store(true)
+			c.state.Or(stateClosing)
 			c.abortTransport(err)
 			return
 		}

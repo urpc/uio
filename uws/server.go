@@ -208,7 +208,7 @@ func (s *Server) resolveConfigLocked() (*connConfig, error) {
 }
 
 func (c *Conn) expireHeartbeat() {
-	if c.closed.Load() || c.closing.Load() {
+	if c.state.Load()&(stateClosed|stateClosing) != 0 {
 		return
 	}
 	c.sendHeartbeatClose(1001, "heartbeat timeout")
@@ -246,6 +246,7 @@ func (s *Server) newConnection(raw uio.Conn) *Conn {
 		conn.heartbeat = &heartbeatState{}
 	}
 	conn.setRaw(raw)
+	conn.initFastSend()
 	return conn
 }
 
@@ -302,9 +303,9 @@ func (s *Server) onClose(raw uio.Conn, err error) {
 // driver calls it for a connection another server's loops drive.
 func (s *Server) closeConn(conn *Conn, err error) {
 	conn.releaseReadState()
-	if !conn.opened.Load() {
+	if !conn.isOpened() {
 		conn.stopHandshakeTimer()
-		if !conn.closed.CompareAndSwap(false, true) {
+		if !conn.claimClosed() {
 			return
 		}
 		if conn.config != nil {
@@ -313,7 +314,7 @@ func (s *Server) closeConn(conn *Conn, err error) {
 		conn.stopCloseTimer()
 		return
 	}
-	if !conn.closed.CompareAndSwap(false, true) {
+	if !conn.claimClosed() {
 		return
 	}
 	if conn.config != nil {

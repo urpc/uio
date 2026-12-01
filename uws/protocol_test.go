@@ -336,7 +336,7 @@ func (c *scriptedConn) Close() error {
 
 func testServerConn(raw *scriptedConn) *Conn {
 	conn := &Conn{raw: raw, config: testServerConfig(&Server{Options: Options{MaxFramePayload: 1024, MaxMessageSize: 1024}})}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	return conn
 }
 
@@ -368,7 +368,7 @@ func TestRejectHandshakeServerAndClientPaths(t *testing.T) {
 	}
 	openedRaw := newScriptedConn()
 	openedConn := &Conn{raw: openedRaw}
-	openedConn.opened.Store(true)
+	openedConn.state.Or(stateOpened)
 	if err := openedConn.rejectHandshake(cause); err != cause {
 		t.Fatalf("opened rejection = %v, want %v", err, cause)
 	}
@@ -395,7 +395,7 @@ func TestConnectionAccessorsAndUserdata(t *testing.T) {
 	if conn.Userdata() != nil {
 		t.Fatalf("cleared userdata = %v, want nil", conn.Userdata())
 	}
-	conn.closed.Store(true)
+	conn.state.Or(stateClosed)
 	if !conn.IsClosed() {
 		t.Fatal("closed connection reported open")
 	}
@@ -455,7 +455,7 @@ func TestServerDisableUTF8CheckAllowsIncomingText(t *testing.T) {
 		t.Fatal("server did not attach connection")
 	}
 	conn.stopHandshakeTimer()
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	if err := conn.acceptFrame(frame.Frame{Fin: true, Opcode: frame.Text, Payload: []byte{0xff}}); err != nil {
 		t.Fatalf("incoming text with validation disabled = %v", err)
 	}
@@ -565,7 +565,7 @@ func TestSendCloseAndLimitStateBranches(t *testing.T) {
 		t.Fatalf("not-ready Close = %v, closes %d", err, notReadyRaw.closes)
 	}
 	closed := testServerConn(newScriptedConn())
-	closed.closed.Store(true)
+	closed.state.Or(stateClosed)
 	if err := closed.SendBinary(nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed SendBinary error = %v", err)
 	}
@@ -573,7 +573,7 @@ func TestSendCloseAndLimitStateBranches(t *testing.T) {
 		t.Fatalf("closed Close error = %v", err)
 	}
 	closing := testServerConn(newScriptedConn())
-	closing.closing.Store(true)
+	closing.state.Or(stateClosing)
 	if err := closing.Close(1000, ""); err != nil {
 		t.Fatalf("repeated Close error = %v", err)
 	}
@@ -622,8 +622,8 @@ func TestCloseUnderBackpressureIsDeferred(t *testing.T) {
 	if err := conn.Close(1000, ""); err != nil {
 		t.Fatalf("backpressured Close() = %v, want the frame deferred", err)
 	}
-	if conn.writes.close.closeFrameWasSent() || !conn.writes.close.closeIsDeferred() || !conn.closing.Load() {
-		t.Fatalf("close state: sent=%v deferred=%v closing=%v", conn.writes.close.closeFrameWasSent(), conn.writes.close.closeIsDeferred(), conn.closing.Load())
+	if conn.writes.close.closeFrameWasSent() || !conn.writes.close.closeIsDeferred() || !conn.isClosing() {
+		t.Fatalf("close state: sent=%v deferred=%v closing=%v", conn.writes.close.closeFrameWasSent(), conn.writes.close.closeIsDeferred(), conn.isClosing())
 	}
 	if err := conn.Close(1000, ""); err != nil {
 		t.Fatalf("repeated Close() = %v", err)
@@ -765,8 +765,8 @@ func TestAdoptedUpgradeWriteFailuresNeverPublishOpen(t *testing.T) {
 			state := &handshakeState{expired: tc.expired, upgrade: &httpUpgrade{request: handshake.Request{Key: testKey}}}
 			c.handshake.Store(state)
 			new(Server).openHTTPConnection(c, state)
-			if c.opened.Load() || len(h.events) != 0 || raw.closes != 1 {
-				t.Fatalf("opened=%v events=%v closes=%d", c.opened.Load(), h.events, raw.closes)
+			if c.isOpened() || len(h.events) != 0 || raw.closes != 1 {
+				t.Fatalf("opened=%v events=%v closes=%d", c.isOpened(), h.events, raw.closes)
 			}
 			c.stopHandshakeTimer()
 		})
@@ -895,7 +895,7 @@ func TestReadAvailableParsesHandshakeAcrossInboundSegments(t *testing.T) {
 	if err := conn.readAvailable(); err != nil {
 		t.Fatal(err)
 	}
-	if !conn.opened.Load() {
+	if !conn.isOpened() {
 		t.Fatal("segmented handshake did not open connection")
 	}
 	if raw.InboundBuffered() != 0 {
@@ -930,7 +930,7 @@ func TestReadBudgetDoesNotReplayIncrementalFrame(t *testing.T) {
 	raw := newSegmentedProbeConn(segments...)
 	handler := &recordingHandler{}
 	conn := &Conn{raw: raw, handler: handler, config: testServerConfig(NewServer(Options{}))}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	if err := conn.readAvailable(); err != nil {
 		t.Fatal(err)
 	}
@@ -965,7 +965,7 @@ func TestReadBudgetWakeFailureIsReturned(t *testing.T) {
 	raw := newSegmentedProbeConn(wire)
 	raw.wakeErr = wakeErr
 	conn := &Conn{raw: raw, handler: &recordingHandler{}, config: testServerConfig(NewServer(Options{}))}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	if err := conn.readAvailable(); !errors.Is(err, wakeErr) {
 		t.Fatalf("read error = %v, want wrapped %v", err, wakeErr)
 	}
@@ -976,7 +976,7 @@ func TestReadBudgetWakeFailureIsReturned(t *testing.T) {
 
 func TestClosedConnectionDoesNotCreateCloseTimer(t *testing.T) {
 	conn := &Conn{raw: &writeProbeConn{}}
-	conn.closed.Store(true)
+	conn.state.Or(stateClosed)
 	conn.startCloseTimer()
 	conn.ensureCloseTimer()
 	if metadata := conn.metadata.Load(); metadata != nil && metadata.closeTimer != nil {
@@ -988,7 +988,7 @@ func TestPingRejectedAfterCloseStarts(t *testing.T) {
 	raw := &writeProbeConn{}
 	server := &Server{Options: Options{MaxFramePayload: 1024, MaxMessageSize: 1024, CloseTimeout: time.Second}}
 	conn := &Conn{raw: raw, config: testServerConfig(server)}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	if err := conn.Close(1000, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -1007,13 +1007,13 @@ func TestClientHandshakeAcceptsSplitResponse(t *testing.T) {
 	if _, err := conn.consumeHandshake(response[:split]); err != nil {
 		t.Fatalf("first handshake fragment = %v", err)
 	}
-	if conn.opened.Load() {
+	if conn.isOpened() {
 		t.Fatal("connection opened before complete handshake")
 	}
 	if _, err := conn.consumeHandshake(response[split:]); err != nil {
 		t.Fatalf("second handshake fragment = %v", err)
 	}
-	if !conn.opened.Load() {
+	if !conn.isOpened() {
 		t.Fatal("connection did not open after complete handshake")
 	}
 	if protocol := conn.Subprotocol(); protocol != "chat" {
@@ -1030,7 +1030,7 @@ func deliverText(t testing.TB, payload []byte, path string) ([]Message, bool) {
 	server.config = testServerConfig(server)
 	raw := &echoPathConn{}
 	conn := server.newConnection(raw)
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	raw.userdata = conn
 	defer server.onClose(raw, io.EOF)
 	raw.out = make([]byte, 0, 64)
@@ -1040,7 +1040,7 @@ func deliverText(t testing.TB, payload []byte, path string) ([]Message, bool) {
 		return frame.Append(nil, f, key)
 	}
 	read := func(wire []byte, size int) bool {
-		for len(wire) > 0 && !conn.closing.Load() {
+		for len(wire) > 0 && !conn.isClosing() {
 			n := min(size, len(wire))
 			raw.inbound = wire[:n]
 			if err := server.onData(raw); err != nil {
@@ -1048,7 +1048,7 @@ func deliverText(t testing.TB, payload []byte, path string) ([]Message, bool) {
 			}
 			wire = wire[n:]
 		}
-		return conn.closing.Load()
+		return conn.isClosing()
 	}
 	switch path {
 	case "frame":
@@ -1149,11 +1149,11 @@ func FuzzConnConsumeFramesNeverPanics(f *testing.F) {
 				decoder: compress.NewDecoder(true),
 			}
 		}
-		c.opened.Store(true)
+		c.state.Or(stateOpened)
 		defer c.releaseReadState()
 
 		step := int(chunkSeed%32) + 1
-		for len(raw.inbound) > 0 && !c.closed.Load() && !c.closing.Load() {
+		for len(raw.inbound) > 0 && !c.isClosed() && !c.isClosing() {
 			n := min(step, len(raw.inbound))
 			consumed, err := c.consumeFrames(raw.inbound[:n])
 			if consumed > 0 {
@@ -1617,7 +1617,7 @@ func TestTransportBackpressureMapsToUWSError(t *testing.T) {
 	raw.writeErr = uio.ErrOutboundOverflow
 	server := &Server{Options: Options{MaxFramePayload: 1024, MaxMessageSize: 1024}}
 	conn := &Conn{raw: raw, config: testServerConfig(server)}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	payload := bytes.Repeat([]byte("x"), 50)
 	if err := conn.SendBinary(payload); !errors.Is(err, ErrBackpressure) {
 		t.Fatalf("SendBinary() error = %v, want %v", err, ErrBackpressure)
@@ -1635,7 +1635,7 @@ func TestServerFrameCoalescesOnlyBelowWriteBufferThreshold(t *testing.T) {
 	raw := &writeProbeConn{}
 	server := &Server{Options: Options{WriteCoalesce: 64, MaxFramePayload: 1024, MaxMessageSize: 1024}}
 	conn := &Conn{raw: raw, config: testServerConfig(server)}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	if err := conn.SendBinary(make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
@@ -1650,7 +1650,7 @@ func TestServerFrameCoalescesOnlyBelowWriteBufferThreshold(t *testing.T) {
 	}
 	disabledRaw := &writeProbeConn{}
 	disabled := &Conn{raw: disabledRaw, config: testServerConfig(&Server{Options: Options{WriteCoalesce: -1, MaxFramePayload: 1024, MaxMessageSize: 1024}})}
-	disabled.opened.Store(true)
+	disabled.state.Or(stateOpened)
 	if err := disabled.SendBinary(make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
@@ -1663,7 +1663,7 @@ func TestSendValidatesTextAndMessageLimit(t *testing.T) {
 	raw := &writeProbeConn{}
 	server := &Server{Options: Options{MaxFramePayload: 1024, MaxMessageSize: 4}}
 	conn := &Conn{raw: raw, config: testServerConfig(server)}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	if err := conn.SendText(string([]byte{0xff})); err != nil {
 		t.Fatalf("SendText(unvalidated byte) = %v, want nil", err)
 	}
@@ -1681,15 +1681,15 @@ func TestFragmentedMessageAdmittedWholeOrNotAtAll(t *testing.T) {
 	server.Options.MaxOutboundBuffered = raw.limit
 	server.MaxFramePayload = 4
 	conn := &Conn{raw: raw, config: testServerConfig(server)}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	if err := conn.SendBinary([]byte("12345678")); err != nil {
 		t.Fatal(err)
 	}
 	if err := conn.SendBinary([]byte("abcdefgh")); !errors.Is(err, ErrBackpressure) {
 		t.Fatalf("SendBinary beyond the limit = %v, want ErrBackpressure", err)
 	}
-	if frames := raw.frames(t); len(frames) != 2 || conn.closing.Load() {
-		t.Fatalf("frames = %d closing = %v, want the first message only and an open connection", len(frames), conn.closing.Load())
+	if frames := raw.frames(t); len(frames) != 2 || conn.isClosing() {
+		t.Fatalf("frames = %d closing = %v, want the first message only and an open connection", len(frames), conn.isClosing())
 	}
 	raw.retire(conn, raw.queuedBytes())
 	if err := conn.SendBinary([]byte("abcdefgh")); err != nil {
@@ -1714,7 +1714,7 @@ func TestCompressedFragmentRefusedPartWayAbortsConnection(t *testing.T) {
 	writeErr := errors.New("compressed write failed")
 	raw := &failNthWriteConn{scriptedConn: newScriptedConn(), failAt: 2, err: writeErr}
 	conn := &Conn{raw: raw, config: testServerConfig(&Server{Options: Options{MaxFramePayload: 4, MaxMessageSize: 1024}}), compression: &compressionState{encoder: compress.NewEncoder(-1, true)}}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	payload := bytes.Repeat([]byte("abcdefgh"), 64)
 	if err := conn.SendBinary(payload); !errors.Is(err, writeErr) {
 		t.Fatalf("SendBinary = %v, want %v", err, writeErr)
@@ -1722,8 +1722,8 @@ func TestCompressedFragmentRefusedPartWayAbortsConnection(t *testing.T) {
 	if len(raw.written) != 2 || raw.written[0][0] != 0x40|byte(frame.Binary) || raw.written[1][0] != byte(frame.Continuation) {
 		t.Fatalf("written = %x, want the first compressed fragment and the failed continuation, neither final", raw.written)
 	}
-	if raw.closes != 1 || !conn.closing.Load() {
-		t.Fatalf("transport closes/closing = %d/%v, want 1/true", raw.closes, conn.closing.Load())
+	if raw.closes != 1 || !conn.isClosing() {
+		t.Fatalf("transport closes/closing = %d/%v, want 1/true", raw.closes, conn.isClosing())
 	}
 	if err := conn.SendBinary(payload); !errors.Is(err, ErrClosed) {
 		t.Fatalf("send after the broken stream = %v, want %v", err, ErrClosed)
@@ -1764,7 +1764,7 @@ func TestShortPathSixteenBitLengthHonorsFrameLimit(t *testing.T) {
 	server.config.parser.MaxFramePayload = 2048
 	raw := &echoPathConn{}
 	conn := server.newConnection(raw)
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	raw.userdata = conn
 	t.Cleanup(func() {
 		server.onClose(raw, io.EOF)
@@ -1775,7 +1775,7 @@ func TestShortPathSixteenBitLengthHonorsFrameLimit(t *testing.T) {
 	if err := server.onData(raw); err != nil {
 		return
 	}
-	if !conn.closing.Load() {
+	if !conn.isClosing() {
 		t.Fatal("a frame over MaxFramePayload was accepted")
 	}
 	if len(raw.out) != 4 {
@@ -1815,7 +1815,7 @@ func TestBatchedRepliesEncodeEveryLengthAsTheGenericEncoder(t *testing.T) {
 	server.config.maxOutbound = 0
 	raw := &echoPathConn{}
 	conn := server.newConnection(raw)
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	raw.userdata = conn
 	var wire, want []byte
 	for i, size := range sizes {

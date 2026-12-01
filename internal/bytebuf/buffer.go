@@ -72,6 +72,18 @@ func (b *Buffer) CommitWrite(n int) {
 	b.buf = b.buf[:len(b.buf)+n]
 }
 
+// TryReserve extends the readable length by n bytes when unused capacity
+// permits and returns the newly reserved slice. It reports false without
+// modifying the buffer when n is negative or exceeds Available().
+func (b *Buffer) TryReserve(n int) ([]byte, bool) {
+	l := len(b.buf)
+	if n < 0 || n > cap(b.buf)-l {
+		return nil, false
+	}
+	b.buf = b.buf[:l+n]
+	return b.buf[l : l+n : l+n], true
+}
+
 // Discard drops the next n unread bytes. n <= 0 drops all of them, Discard(0)
 // included, so a caller that may have nothing to drop must check for it.
 func (b *Buffer) Discard(n int) {

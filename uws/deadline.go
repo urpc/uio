@@ -20,8 +20,8 @@ import (
 	"context"
 	"io"
 	"sync"
-	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // Handshake and close deadlines are kept in a sharded registry that a scanner
@@ -33,8 +33,9 @@ import (
 // timeout still fires within about its scheduled moment, and at most one sweep
 // interval late for a deadline armed while the scanner sleeps.
 const (
-	// deadlineShards spreads registration traffic across independent locks.
-	deadlineShards = 16
+	// deadlineShards spreads registration traffic across independent cache-line
+	// isolated locks (power of two for cheap masking).
+	deadlineShards = 64
 	// deadlineMaxSweep bounds how long a newly armed deadline can wait for a
 	// sweep; sooner deadlines wake the scanner directly.
 	deadlineMaxSweep = time.Second
@@ -60,15 +61,18 @@ type deadlineShard struct {
 	nextWake int64 // unixnano the scanner will next look, 0 while it scans
 	poke     chan struct{}
 	started  bool
+	_        [24]byte // pad to 64B cache line to prevent cross-shard false sharing
 }
 
 var deadlineSet [deadlineShards]deadlineShard
 
-// deadlineShardIndex chooses a shard for a new deadline, round-robin.
-var deadlineShardPick atomic.Uint32
-
-func deadlineShardIndex() uint8 {
-	return uint8(deadlineShardPick.Add(1) % deadlineShards)
+// deadlineShardIndex hashes c's pointer to a shard without a shared atomic
+// counter that would contend across cores under short-lived connection churn.
+func deadlineShardIndexFor(c *Conn) uint8 {
+	x := uintptr(unsafe.Pointer(c))
+	x ^= x >> 16
+	x *= 0x9e3779b9
+	return uint8((x >> 16) & (deadlineShards - 1))
 }
 
 func deadlineShardAt(index uint8) *deadlineShard { return &deadlineSet[index] }
@@ -192,7 +196,7 @@ func (c *Conn) fireDeadline(kind uint8, epoch uint64) {
 		}
 		c.expireHandshake(state, epoch, context.DeadlineExceeded)
 	case deadlineKindClose:
-		if c.closed.Load() {
+		if c.isClosed() {
 			return
 		}
 		c.abortTransport(io.ErrClosedPipe)

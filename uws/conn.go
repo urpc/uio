@@ -45,30 +45,21 @@ type Conn struct {
 	parser      *frame.Parser    // retained only while a frame spans input reads
 	assembler   *frame.Assembler // retained only while a fragmented message is open
 	compression *compressionState
-
-	opened  atomic.Bool
-	closed  atomic.Bool
-	closing atomic.Bool
+	heartbeat   *heartbeatState
+	batch       *uio.Buffer // small frames batched during a read round (borrowed from reserver or owned); guarded by writes.mu
+	userData    any
+	metadata    atomic.Pointer[connMetadata]
+	handshake   atomic.Pointer[handshakeState]
+	writes      connWriteState
 
 	readFrames int32 // frames delivered in the current read round
-	// round is non-zero (roundBatching) while a multi-frame read round batches
-	// the small frames sent during it.
-	round atomic.Uint32
-	// readPaused mirrors whether the application's pause is held so a read
-	// round checks it between frames with one load.
-	readPaused atomic.Uint32
-
-	batch *uio.Buffer // small frames accepted but not yet handed over; guarded by writes.mu
-	// batchHandoff holds the byte size of a batch while flushBatchLocked hands
-	// it to the transport when TrafficObserver is enabled.
-	batchHandoff atomic.Int64
-	heartbeat    *heartbeatState
-	writes       connWriteState
-
-	userData  any
-	turnGoid  atomic.Int64 // goroutine ID of active OnOpen / readAvailable turn
-	metadata  atomic.Pointer[connMetadata]
-	handshake atomic.Pointer[handshakeState]
+	// turnBasePlusOne is 0 when batch is nil or owned by Conn; when positive,
+	// batch is borrowed from reserver and bytes before turnBasePlusOne-1 were
+	// already committed to the transport. Guarded by writes.mu.
+	turnBasePlusOne int32
+	// state packs connection lifecycle, round batching, read pause, and fast-send
+	// eligibility bits into one word so hot paths pay a single atomic load.
+	state atomic.Uint32
 }
 
 // setRaw installs the transport the connection runs on and subscribes to
@@ -80,6 +71,7 @@ func (c *Conn) setRaw(raw uio.Lower) {
 	if !asLayer && uio.LayerOf(raw) == nil {
 		return
 	}
+	c.state.And(^stateFastSend)
 	ctrl := writecontrol.ControlOf(raw)
 	if ctrl.Inexact() {
 		c.writes.close.flags.Or(inexactWireFlag)
@@ -100,12 +92,33 @@ func (c *Conn) ensureCloseWatch() {
 	if c == nil || c.raw == nil {
 		return
 	}
+	c.state.And(^stateFastSend)
 	if c.writes.close.flags.Or(closeWatchArmed)&closeWatchArmed == 0 {
 		writecontrol.Watch(c.raw, func(sent int) {
 			c.onTransportProgress(sent)
 		})
 	}
 }
+
+func (c *Conn) initFastSend() {
+	cfg := c.config
+	if cfg == nil || cfg.client || c.heartbeat != nil || c.compression != nil ||
+		cfg.shortSendLimit < 125 || cfg.writeBufferedThreshold <= 127 || cfg.maxOutbound > 0 {
+		return
+	}
+	if _, asLayer := c.handler.(layerSink); asLayer {
+		return
+	}
+	if c.raw != nil && uio.LayerOf(c.raw) != nil {
+		return
+	}
+	c.state.Or(stateFastSend)
+}
+
+func (c *Conn) isOpened() bool    { return c.state.Load()&stateOpened != 0 }
+func (c *Conn) isClosing() bool   { return c.state.Load()&stateClosing != 0 }
+func (c *Conn) isClosed() bool    { return c.state.Load()&stateClosed != 0 }
+func (c *Conn) claimClosed() bool { return c.state.Or(stateClosed)&stateClosed == 0 }
 
 func (c *Conn) inexactWire() bool {
 	return c.writes.close.flags.Load()&inexactWireFlag != 0
@@ -129,20 +142,29 @@ type connWriteState struct {
 
 // These fields represent independent obligations rather than one phase: a
 // Close frame can wait for outbound room while earlier bytes are still
-// retiring. transitionMu only protects short state transitions; it never
-// covers socket I/O or application work.
+// retiring. The cold closeAux (holding transitionMu and any deferred Close
+// payload) is allocated lazily so normal connections keep the 176B size class.
 type connCloseProgress struct {
-	transitionMu sync.Mutex
-	// aux carries the rare per-close state: a deferred Close frame's payload
-	// until it is written. It lives behind one pointer so the connection keeps
-	// its compact size class.
-	aux   *closeAux // guarded by transitionMu
+	aux   atomic.Pointer[closeAux]
 	flags atomic.Uint32
 }
 
-// closeAux is one close's rare state: a Close frame waiting for outbound room.
+// closeAux is one close's cold state: its transition mutex and any Close frame
+// waiting for outbound room.
 type closeAux struct {
-	payload []byte // a deferred Close frame; guarded by transitionMu
+	mu      sync.Mutex
+	payload []byte // a deferred Close frame; guarded by mu
+}
+
+func (state *connCloseProgress) ensureAux() *closeAux {
+	if aux := state.aux.Load(); aux != nil {
+		return aux
+	}
+	aux := &closeAux{}
+	if state.aux.CompareAndSwap(nil, aux) {
+		return aux
+	}
+	return state.aux.Load()
 }
 
 const (
@@ -172,9 +194,18 @@ const (
 )
 
 const (
-	roundBatching      uint32 = 1
-	roundDeferredClose uint32 = 2
+	stateOpened        uint32 = 1 << iota // handshake completed
+	stateClosing                          // close handshake started
+	stateClosed                           // transport closed
+	stateReadPaused                       // application read pause active
+	stateBatching                         // read round batching active
+	stateDeferredClose                    // Close frame waiting for outbound room
+	stateFastSend                         // plain server connection eligible for fast send
 )
+
+// stateSendMask ignores read pause when checking fast-send eligibility: a
+// paused reader may still send messages on the fast path.
+const stateSendMask = ^stateReadPaused
 
 // compressionState holds negotiated direction-specific RFC 7692 contexts.
 type compressionState struct {
@@ -222,6 +253,7 @@ type connMetadata struct {
 	closeTimer  *closeTimerState // the graceful-close deadline's registration
 	// User send reports made inside a batch handoff are delivered once the
 	// handoff ends, so observers can see its final queue state.
+	batchHandoff     atomic.Int64
 	outboundDeferred atomic.Int64
 	// Deferred reports may be delivered by the submitting goroutine rather
 	// than the transport callback. Preserve serialization with other reports.
@@ -312,7 +344,7 @@ func (c *Conn) LocalAddr() net.Addr { return c.raw.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
 
 // IsClosed reports whether the connection has closed.
-func (c *Conn) IsClosed() bool { return c.closed.Load() }
+func (c *Conn) IsClosed() bool { return c.isClosed() }
 
 // SetDeadline forwards the transport read and write deadline. A zero value
 // clears it.

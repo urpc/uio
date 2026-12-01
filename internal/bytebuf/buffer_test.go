@@ -379,6 +379,32 @@ func TestCommitWriteRejectsBeyondAvailable(t *testing.T) {
 	buffer.CommitWrite(buffer.Available() + 1)
 }
 
+func TestTryReserve(t *testing.T) {
+	buffer := NewBuffer(make([]byte, 0, 10))
+	_, _ = buffer.WriteString("abcd")
+	var tmp [2]byte
+	if _, err := buffer.Read(tmp[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := buffer.TryReserve(-1); ok {
+		t.Fatal("TryReserve(-1) succeeded")
+	}
+	if _, ok := buffer.TryReserve(7); ok {
+		t.Fatal("TryReserve beyond Available succeeded")
+	}
+	dst, ok := buffer.TryReserve(6)
+	if !ok || len(dst) != 6 || cap(dst) != 6 {
+		t.Fatalf("TryReserve(6) = len:%d cap:%d ok:%v", len(dst), cap(dst), ok)
+	}
+	copy(dst, "XYZ123")
+	if got := string(buffer.Bytes()); got != "cdXYZ123" {
+		t.Fatalf("Bytes = %q, want cdXYZ123", got)
+	}
+	if _, ok := buffer.TryReserve(1); ok {
+		t.Fatal("TryReserve on full buffer succeeded")
+	}
+}
+
 func TestRuneIO(t *testing.T) {
 	const NRune = 1000
 	// Built a test slice while we write the data

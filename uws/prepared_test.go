@@ -88,7 +88,7 @@ func TestSendPreparedZeroAllocOnServerConn(t *testing.T) {
 		raw:    &echoPathConn{},
 		config: newServerConnConfig(opts, nil, nil),
 	}
-	plainConn.opened.Store(true)
+	plainConn.state.Or(stateOpened)
 	if err := plainConn.SendPrepared(pm); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestSendPreparedZeroAllocOnServerConn(t *testing.T) {
 			decoder: compress.NewDecoder(true),
 		},
 	}
-	compConn.opened.Store(true)
+	compConn.state.Or(stateOpened)
 	// First call triggers lazy compression once; subsequent sends must be 0 allocs!
 	if err := compConn.SendPrepared(pm); err != nil {
 		t.Fatal(err)
@@ -147,7 +147,7 @@ func BenchmarkBroadcastPreparedVsSendBinary(b *testing.B) {
 					decoder: compress.NewDecoder(true),
 				}
 			}
-			c.opened.Store(true)
+			c.state.Or(stateOpened)
 			conns[i] = c
 		}
 

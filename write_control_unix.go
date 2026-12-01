@@ -40,22 +40,28 @@ func (conn *fdConn) ReserveTurnWrite(n int) ([]byte, bool, error) {
 	if took && !conn.tryClaimWrite(writeTurnHeldFlag) {
 		return nil, false, nil
 	}
-	reserved, err := conn.reservePendingAfterFlush(int64(n))
-	if err == nil && !reserved {
-		err = conn.errOutboundOverflow()
-	}
-	if err != nil {
-		if took {
-			conn.releaseWriteAndKick()
+	var newPending int64
+	if conn.payloadLimit() <= 0 {
+		newPending = conn.pending.Add(int64(n))
+	} else {
+		reserved, err := conn.reservePendingAfterFlush(int64(n))
+		if err == nil && !reserved {
+			err = conn.errOutboundOverflow()
 		}
-		return nil, true, err
+		if err != nil {
+			if took {
+				conn.releaseWriteAndKick()
+			}
+			return nil, true, err
+		}
+		newPending = conn.pending.Load()
 	}
 	out := holder.out
 	used := 0
 	if out != nil {
 		used = out.Len()
 	}
-	if conn.pending.Load() == int64(used+n) {
+	if newPending == int64(used+n) {
 		if out == nil {
 			out = bytebuf.AcquireBuffer(conn.coalesceBlockSize())
 			holder.out = out
@@ -71,6 +77,60 @@ func (conn *fdConn) ReserveTurnWrite(n int) ([]byte, bool, error) {
 	dst := conn.outReserve(n, conn.coalesceBlockSize())
 	conn.submitMu.Unlock()
 	return dst, true, nil
+}
+
+// BorrowTurnWrite lends the connection's turn-local scratch buffer directly for
+// a batch of callback writes when nothing else is queued ahead of it and at
+// least minCap bytes fit without crossing payloadLimit. The caller must call
+// CommitTurnWrite with the exact byte count written before the turn returns or
+// before any other write to this transport.
+func (conn *fdConn) BorrowTurnWrite(minCap int) (*bytebuf.Buffer, bool) {
+	if minCap <= 0 || conn.isDatagram() || !conn.directOwner() || conn.scratch == nil || conn.turn&turnFlushing != 0 || conn.outputClosed() {
+		return nil, false
+	}
+	took := !conn.turnHoldsWrite()
+	if took && !conn.tryClaimWrite(writeTurnHeldFlag) {
+		return nil, false
+	}
+	holder := conn.scratch
+	out := holder.out
+	used := 0
+	if out != nil {
+		used = out.Len()
+	}
+	pending := conn.pending.Load()
+	if pending != int64(used) {
+		if took {
+			conn.releaseWriteAndKick()
+		}
+		return nil, false
+	}
+	if out == nil {
+		out = bytebuf.AcquireBuffer(conn.coalesceBlockSize())
+		holder.out = out
+	}
+	avail := out.Available()
+	if avail < minCap {
+		if took {
+			conn.releaseWriteAndKick()
+		}
+		return nil, false
+	}
+	if limit := int64(conn.payloadLimit()); limit > 0 && pending+int64(avail) > limit {
+		if took {
+			conn.releaseWriteAndKick()
+		}
+		return nil, false
+	}
+	return out, true
+}
+
+// CommitTurnWrite accounts n bytes appended directly to a borrowed turn-local
+// scratch buffer into conn.pending.
+func (conn *fdConn) CommitTurnWrite(n int) {
+	if n > 0 {
+		conn.pending.Add(int64(n))
+	}
 }
 
 func (conn *fdConn) writeSideClosed() bool {

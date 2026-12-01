@@ -87,77 +87,71 @@ func (state *connCloseProgress) closeFrameQueued() bool {
 }
 
 func (state *connCloseProgress) markCloseFrameSent() {
-	state.transitionMu.Lock()
-	if state.aux != nil {
-		state.aux.payload = nil
-	}
+	aux := state.ensureAux()
+	aux.mu.Lock()
+	aux.payload = nil
 	state.flags.Store((state.flags.Load() | closeFrameSent) &^ closeFrameDeferred)
-	state.transitionMu.Unlock()
+	aux.mu.Unlock()
 }
 
 // deferClose keeps a copy of a Close frame the outbound limit had no room for.
 // It reports false when the transport was claimed or a Close frame was queued
 // first.
 func (state *connCloseProgress) deferClose(payload []byte) bool {
-	state.transitionMu.Lock()
-	defer state.transitionMu.Unlock()
+	aux := state.ensureAux()
+	aux.mu.Lock()
+	defer aux.mu.Unlock()
 	flags := state.flags.Load()
 	if flags&(closeFrameSent|closeFrameDeferred) != 0 || state.phase() == transportCloseClaimed {
 		return false
 	}
-	state.auxLocked().payload = append([]byte(nil), payload...)
+	aux.payload = append([]byte(nil), payload...)
 	state.flags.Store(flags | closeFrameDeferred)
 	return true
-}
-
-// auxLocked returns the close's rare state, allocating it; it requires
-// transitionMu.
-func (state *connCloseProgress) auxLocked() *closeAux {
-	if state.aux == nil {
-		state.aux = &closeAux{}
-	}
-	return state.aux
 }
 
 // takeDeferredClose claims the deferred payload for one submission attempt.
 // closeFrameDeferred stays set meanwhile, so no other Close frame can pass it.
 func (state *connCloseProgress) takeDeferredClose() []byte {
-	state.transitionMu.Lock()
-	var deferred []byte
-	if state.aux != nil {
-		deferred, state.aux.payload = state.aux.payload, nil
+	aux := state.aux.Load()
+	if aux == nil {
+		return nil
 	}
-	state.transitionMu.Unlock()
+	aux.mu.Lock()
+	deferred := aux.payload
+	aux.payload = nil
+	aux.mu.Unlock()
 	return deferred
 }
 
 // restoreDeferredClose returns a payload the outbound limit refused again,
 // unless an abort discarded the deferred frame meanwhile.
 func (state *connCloseProgress) restoreDeferredClose(payload []byte) {
-	state.transitionMu.Lock()
+	aux := state.ensureAux()
+	aux.mu.Lock()
 	if state.flags.Load()&closeFrameDeferred != 0 {
-		state.auxLocked().payload = payload
+		aux.payload = payload
 	}
-	state.transitionMu.Unlock()
+	aux.mu.Unlock()
 }
 
 func (state *connCloseProgress) claimAbort() bool {
-	state.transitionMu.Lock()
-	defer state.transitionMu.Unlock()
+	aux := state.ensureAux()
+	aux.mu.Lock()
+	defer aux.mu.Unlock()
 	if state.phase() == transportCloseClaimed {
 		return false
 	}
-	if state.aux != nil {
-		state.aux.payload = nil
-	}
+	aux.payload = nil
 	state.flags.Store(state.flags.Load() &^ closeFrameDeferred)
 	state.setPhaseLocked(transportCloseClaimed)
 	return true
 }
 
 func (state *connCloseProgress) requestTransportClose() bool {
-	state.transitionMu.Lock()
-	defer state.transitionMu.Unlock()
+	aux := state.ensureAux()
+	aux.mu.Lock()
+	defer aux.mu.Unlock()
 	switch state.phase() {
 	case transportCloseIdle:
 		state.setPhaseLocked(transportClosePending)
@@ -180,8 +174,9 @@ func (state *connCloseProgress) claimPendingTransportClose(queued int) bool {
 	if state.closeIsDeferred() || queued != 0 {
 		return false
 	}
-	state.transitionMu.Lock()
-	defer state.transitionMu.Unlock()
+	aux := state.ensureAux()
+	aux.mu.Lock()
+	defer aux.mu.Unlock()
 	if state.phase() != transportClosePending || state.closeIsDeferred() || queued != 0 {
 		return false
 	}
@@ -241,7 +236,7 @@ func (c *Conn) Ping(payload []byte) error {
 // Pong timeout only after transport progress proves the Ping frame left UIO's queue.
 func (c *Conn) sendHeartbeatPing(now time.Time) error {
 	heartbeat := c.heartbeat
-	if heartbeat == nil || !c.opened.Load() || c.closed.Load() || c.closing.Load() {
+	if heartbeat == nil || c.state.Load()&(stateOpened|stateClosed|stateClosing) != stateOpened {
 		return ErrClosed
 	}
 	var payload [8]byte
@@ -255,7 +250,7 @@ func (c *Conn) sendHeartbeatPing(now time.Time) error {
 	}
 	c.writes.mu.Lock()
 	defer c.unlockWrite()
-	if c.closed.Load() || c.closing.Load() {
+	if c.state.Load()&(stateClosed|stateClosing) != 0 {
 		return ErrClosed
 	}
 	if !heartbeat.beginPing(now, nonce) {
@@ -285,7 +280,7 @@ func (c *Conn) sendHeartbeatClose(code uint16, reason string) {
 	payload[1] = byte(code)
 	copy(payload[2:], reason)
 	c.writes.mu.Lock()
-	if c.closed.Load() || c.closing.Load() {
+	if c.state.Load()&(stateClosed|stateClosing) != 0 {
 		c.unlockWrite()
 		return
 	}
@@ -312,22 +307,22 @@ func (c *Conn) sendHeartbeatClose(code uint16, reason string) {
 // delivered. CloseTimeout bounds the handshake, which the connection carries
 // on after Close returns.
 func (c *Conn) Close(code uint16, reason string) error {
-	if !c.opened.Load() {
+	if !c.isOpened() {
 		return c.requestClose(io.EOF)
 	}
 	payload, err := c.closePayload(code, reason)
 	if err != nil {
 		return err
 	}
-	if c.closing.Load() {
+	if c.isClosing() {
 		return nil
 	}
 	c.writes.mu.Lock()
-	if c.closed.Load() {
+	if c.isClosed() {
 		c.unlockWrite()
 		return ErrClosed
 	}
-	if c.closing.Load() {
+	if c.isClosing() {
 		c.unlockWrite()
 		return nil
 	}
@@ -366,7 +361,7 @@ func (c *Conn) closePayload(code uint16, reason string) ([]byte, error) {
 
 // sendCloseFrame queues a protocol Close frame; see sendCloseFrameLocked.
 func (c *Conn) sendCloseFrame(payload []byte) error {
-	if !c.opened.Load() {
+	if !c.isOpened() {
 		return ErrNotReady
 	}
 	c.writes.mu.Lock()
@@ -387,7 +382,7 @@ func (c *Conn) sendCloseFrameLocked(payload []byte) (deferred bool, err error) {
 	if errors.Is(err, ErrBackpressure) {
 		deferred, err = c.writes.close.deferClose(payload), nil
 		if deferred {
-			c.round.Or(roundDeferredClose)
+			c.state.Or(stateDeferredClose)
 			if c.config != nil && c.config.heartbeatInterval <= 0 && !c.config.observeTraffic {
 				c.ensureCloseWatch()
 			}
@@ -422,7 +417,7 @@ func (c *Conn) sendDeferredClose() {
 		wireSize := frameWireSize(len(payload), f.Masked)
 		err := c.writeFrameOwned(f, maskKey, wireSize)
 		if err == nil {
-			c.round.And(^roundDeferredClose)
+			c.state.And(^stateDeferredClose)
 			_ = c.flush()
 			// A writer may have retired these bytes while the deferred flag
 			// was still set, leaving the transport close unclaimed; see
@@ -458,7 +453,51 @@ func (c *Conn) send(typ MessageType, payload []byte) error {
 		return frame.ErrProtocol
 	}
 	c.writes.mu.Lock()
-	if c.round.Load()&roundBatching != 0 {
+	st := c.state.Load() & stateSendMask
+	if st == stateOpened|stateFastSend|stateBatching {
+		size := len(payload)
+		if size <= 125 {
+			batch := c.batch
+			if batch == nil && c.reserver != nil {
+				if borrowed, ok := c.reserver.BorrowTurnWrite(size + 2); ok {
+					c.batch = borrowed
+					c.turnBasePlusOne = int32(borrowed.Len()) + 1
+					batch = borrowed
+				}
+			}
+			if batch != nil {
+				if dst, ok := batch.TryReserve(size + 2); ok {
+					dst[0], dst[1] = 0x80|byte(opcode), byte(size)
+					copy(dst[2:], payload)
+					c.writes.mu.Unlock()
+					return nil
+				}
+			}
+		}
+		if batched, err := c.batchMessageLocked(opcode, payload); batched {
+			c.writes.mu.Unlock()
+			return err
+		}
+	} else if st == stateOpened|stateFastSend && c.reserver != nil {
+		size := len(payload)
+		if size <= 125 && c.batch == nil {
+			if dst, reserved, err := c.reserver.ReserveTurnWrite(size + 2); reserved {
+				if err != nil {
+					err = c.finishFrameWrite(opcode, 0, size+2, err)
+					c.writes.mu.Unlock()
+					return err
+				}
+				dst[0], dst[1] = 0x80|byte(opcode), byte(size)
+				copy(dst[2:], payload)
+				c.writes.mu.Unlock()
+				return nil
+			}
+		}
+		if sent, err := c.sendShortLocked(opcode, payload); sent {
+			c.writes.mu.Unlock()
+			return err
+		}
+	} else if st&stateBatching != 0 {
 		if batched, err := c.batchMessageLocked(opcode, payload); batched {
 			c.writes.mu.Unlock()
 			return err
@@ -474,10 +513,9 @@ func (c *Conn) send(typ MessageType, payload []byte) error {
 // writes.mu and releases it.
 func (c *Conn) sendLocked(opcode frame.OpCode, payload []byte) error {
 	defer c.unlockWrite()
-	if !c.opened.Load() {
+	if st := c.state.Load(); st&stateOpened == 0 {
 		return ErrNotReady
-	}
-	if c.closed.Load() || c.closing.Load() {
+	} else if st&(stateClosed|stateClosing) != 0 {
 		return ErrClosed
 	}
 	if uint64(len(payload)) > c.maxMessageSize() {
@@ -542,7 +580,7 @@ func (c *Conn) sendMessageLocked(opcode frame.OpCode, compressed bool, payload [
 
 // sendPong answers a Ping with a Pong carrying its payload.
 func (c *Conn) sendPong(payload []byte) error {
-	if !c.opened.Load() {
+	if !c.isOpened() {
 		return ErrNotReady
 	}
 	c.writes.mu.Lock()
@@ -555,7 +593,7 @@ func (c *Conn) sendPong(payload []byte) error {
 
 // sendFrame queues one frame and flushes it.
 func (c *Conn) sendFrame(f frame.Frame) error {
-	if !c.opened.Load() {
+	if !c.isOpened() {
 		return ErrNotReady
 	}
 	c.writes.mu.Lock()
@@ -579,7 +617,7 @@ func (c *Conn) sendFrameLocked(f frame.Frame) error {
 // coalescing threshold; client frames are materialized because RFC masking
 // must not mutate caller-owned payload.
 func (c *Conn) queueFrameLocked(f frame.Frame) (wireSize int, batched bool, err error) {
-	if c.closed.Load() || (c.closing.Load() && f.Opcode != frame.Close) {
+	if st := c.state.Load(); st&stateClosed != 0 || (st&stateClosing != 0 && f.Opcode != frame.Close) {
 		return 0, false, ErrClosed
 	}
 	if maxPayload := c.maxFramePayload(); maxPayload > 0 && uint64(len(f.Payload)) > maxPayload {
@@ -598,7 +636,7 @@ func (c *Conn) queueFrameLocked(f frame.Frame) (wireSize int, batched bool, err 
 	wireSize = frameWireSize(len(f.Payload), f.Masked)
 	threshold := c.writeBufferedThreshold()
 	small := threshold > 0 && wireSize < threshold
-	if small && c.round.Load()&roundBatching != 0 && c.outboundHasRoom(wireSize) {
+	if small && c.state.Load()&stateBatching != 0 && c.outboundHasRoom(wireSize) {
 		if err := c.batchFrame(f, maskKey, wireSize); err != nil {
 			return 0, false, err
 		}
@@ -678,7 +716,7 @@ func (c *Conn) outboundRefuses(wireSize int) bool {
 func (c *Conn) batchMessageLocked(opcode frame.OpCode, payload []byte) (bool, error) {
 	config := c.config
 	if config == nil || c.heartbeat != nil || c.compression != nil ||
-		c.writes.close.flags.Load() != 0 || !c.opened.Load() || c.closed.Load() || c.closing.Load() {
+		c.writes.close.flags.Load() != 0 || c.state.Load()&(stateOpened|stateClosed|stateClosing) != stateOpened {
 		return false, nil
 	}
 	if len(payload) > config.shortSendLimit {
@@ -729,7 +767,7 @@ func (c *Conn) batchMessageLocked(opcode frame.OpCode, payload []byte) (bool, er
 func (c *Conn) sendShortLocked(opcode frame.OpCode, payload []byte) (bool, error) {
 	size := len(payload)
 	if c.config == nil || size > c.config.shortSendDirect || c.heartbeat != nil || c.compression != nil || c.batch != nil ||
-		c.writes.close.flags.Load() != 0 || !c.opened.Load() || c.closed.Load() || c.closing.Load() {
+		c.writes.close.flags.Load() != 0 || c.state.Load()&(stateOpened|stateClosed|stateClosing) != stateOpened {
 		return false, nil
 	}
 	wireSize, head := size+2, 2
@@ -786,6 +824,9 @@ func (c *Conn) outboundHasRoomWithin(limit, wireSize int) bool {
 	batched := 0
 	if c.batch != nil {
 		batched = c.batch.Len()
+		if basePlusOne := c.turnBasePlusOne; basePlusOne > 0 {
+			batched -= int(basePlusOne - 1)
+		}
 	}
 	return c.raw.OutboundBuffered()+batched+wireSize <= limit
 }
@@ -806,11 +847,21 @@ func (c *Conn) batchFrame(f frame.Frame, maskKey [4]byte, wireSize int) error {
 }
 
 // startBatch begins a write batch block with room for wireSize bytes, handing
-// a full block over first. Only a round with more than one frame batches, so
-// blocks are sized for many.
+// a full block over first. On transports that expose TurnReserver, it borrows
+// the turn-local scratch buffer directly so the whole round commits with one
+// pending update and sends via sendScratch with no pool or CompositeBuffer
+// hop. Only a round with more than one frame batches, so owned fallback blocks
+// are sized for many.
 func (c *Conn) startBatch(wireSize int) (*uio.Buffer, error) {
 	if err := c.flushBatchLocked(); err != nil {
 		return nil, err
+	}
+	if c.reserver != nil {
+		if batch, ok := c.reserver.BorrowTurnWrite(wireSize); ok {
+			c.batch = batch
+			c.turnBasePlusOne = int32(batch.Len()) + 1
+			return batch, nil
+		}
 	}
 	c.batch = uio.AcquireBuffer(max(wireSize, c.batchBlockSize()))
 	return c.batch, nil
@@ -825,16 +876,23 @@ func (c *Conn) flushBatchLocked() error {
 		return nil
 	}
 	c.batch = nil
+	if basePlusOne := c.turnBasePlusOne; basePlusOne > 0 {
+		c.turnBasePlusOne = 0
+		c.reserver.CommitTurnWrite(batch.Len() - int(basePlusOne-1))
+		return nil
+	}
 	want := batch.Len()
 	observe := c.config != nil && c.config.observeTraffic
+	var md *connMetadata
 	if observe {
 		// Completion may run inside WriteOwned. Defer user observer delivery
 		// until the handoff settles so OutboundBuffered reflects the post-handoff queue.
-		c.batchHandoff.Store(-1)
+		md = c.ensureMetadata()
+		md.batchHandoff.Store(-1)
 	}
 	n, err := c.raw.WriteOwned(batch)
 	if observe {
-		c.batchHandoff.Store(0)
+		md.batchHandoff.Store(0)
 		c.flushOutboundObservation()
 	}
 	if errors.Is(err, uio.ErrOutboundOverflow) {
@@ -866,18 +924,18 @@ func (c *Conn) flushAll() error {
 
 // beginWriteBatch makes the small frames sent from now on join the write
 // batch until the read round ends. Atomic Or preserves concurrent flags such as
-// roundDeferredClose set by Conn.Close.
+// stateDeferredClose set by Conn.Close.
 func (c *Conn) beginWriteBatch() {
-	if c.round.Load()&roundBatching == 0 {
-		c.round.Or(roundBatching)
+	if c.state.Load()&stateBatching == 0 {
+		c.state.Or(stateBatching)
 	}
 }
 
-// endRound clears roundBatching as the read round ends — later sends are no
+// endRound clears stateBatching as the read round ends — later sends are no
 // longer its replies — and, when the round batched, hands its batch over.
-func (c *Conn) endRound(round uint32) {
-	c.round.And(^roundBatching)
-	if round&roundBatching != 0 {
+func (c *Conn) endRound(st uint32) {
+	c.state.And(^stateBatching)
+	if st&stateBatching != 0 {
 		c.writes.mu.Lock()
 		c.unlockWrite()
 	}
@@ -886,7 +944,7 @@ func (c *Conn) endRound(round uint32) {
 // unlockWrite hands over a batch no read round will close any more, releases
 // the lock, and claims a transport close that a rolled-back write completed.
 func (c *Conn) unlockWrite() {
-	if c.batch != nil && c.round.Load()&roundBatching == 0 {
+	if c.batch != nil && c.state.Load()&stateBatching == 0 {
 		_ = c.flushBatchLocked()
 	}
 	c.writes.mu.Unlock()

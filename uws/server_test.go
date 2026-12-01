@@ -373,7 +373,7 @@ func TestHandshakeResourcesDetachExactlyOnce(t *testing.T) {
 				cleanups.Add(1)
 			}}
 			conn := &Conn{raw: newScriptedConn()}
-			state.shard = deadlineShardIndex()
+			state.shard = deadlineShardIndexFor(conn)
 			deadlineShardAt(state.shard).arm(conn, deadlineKindHandshake, time.Now().Add(time.Hour).UnixNano(), 1, true)
 			conn.handshake.Store(state)
 			switch action {
@@ -443,7 +443,7 @@ func TestHandshakeOpenStopAndExpiryRace(t *testing.T) {
 		if conn.handshake.Load() != nil {
 			t.Fatalf("iteration %d: handshake state retained", i)
 		}
-		if conn.opened.Load() && raw.closes != 0 {
+		if conn.isOpened() && raw.closes != 0 {
 			t.Fatalf("iteration %d: opened connection expired", i)
 		}
 	}
@@ -510,13 +510,13 @@ func TestHeartbeatRepeatedBackpressureHasFiniteTimeout(t *testing.T) {
 	raw := newScriptedConn()
 	raw.writeErr = uio.ErrOutboundOverflow
 	conn := &Conn{raw: raw, config: testServerConfig(server), heartbeat: &heartbeatState{}}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	conn.beginHeartbeat()
 	first := time.Now()
 	for i := 0; i < 4; i++ {
 		at := first.Add(time.Duration(i) * server.HeartbeatTimeout / 4)
 		conn.heartbeatTick(at)
-		if conn.closing.Load() || conn.heartbeat.pingOutstanding.Load() || raw.closes != 0 {
+		if conn.isClosing() || conn.heartbeat.pingOutstanding.Load() || raw.closes != 0 {
 			t.Fatalf("attempt %d: heartbeat closed early or retained an unsent Ping", i)
 		}
 		conn.heartbeat.mu.Lock()
@@ -530,8 +530,8 @@ func TestHeartbeatRepeatedBackpressureHasFiniteTimeout(t *testing.T) {
 		t.Fatalf("failed Ping writes = %d, want 4", raw.writes)
 	}
 	conn.heartbeatTick(first.Add(server.HeartbeatTimeout))
-	if raw.closes != 1 || !conn.closing.Load() {
-		t.Fatalf("stalled connection = closes:%d closing:%v, want 1/true", raw.closes, conn.closing.Load())
+	if raw.closes != 1 || !conn.isClosing() {
+		t.Fatalf("stalled connection = closes:%d closing:%v, want 1/true", raw.closes, conn.isClosing())
 	}
 	if info := conn.closeInfo(); info.Code != 1001 || info.Reason != "heartbeat timeout" {
 		t.Fatalf("heartbeat close info = %+v", info)
@@ -544,11 +544,11 @@ func TestHeartbeatFatalSendErrorAbortsImmediately(t *testing.T) {
 	raw := newScriptedConn()
 	raw.writeErr = failure
 	conn := &Conn{raw: raw, config: testServerConfig(server), heartbeat: &heartbeatState{}}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	conn.beginHeartbeat()
 	conn.heartbeatTick(time.Now())
-	if raw.closes != 1 || !conn.closing.Load() {
-		t.Fatalf("failed heartbeat = closes:%d closing:%v", raw.closes, conn.closing.Load())
+	if raw.closes != 1 || !conn.isClosing() {
+		t.Fatalf("failed heartbeat = closes:%d closing:%v", raw.closes, conn.isClosing())
 	}
 	if info := conn.closeInfo(); !errors.Is(info.Err, failure) {
 		t.Fatalf("close error = %v, want %v", info.Err, failure)
@@ -561,7 +561,7 @@ func TestHeartbeatSendPaths(t *testing.T) {
 	}
 	raw := newScriptedConn()
 	conn := &Conn{raw: raw, config: testServerConfig(NewServer(Options{})), heartbeat: &heartbeatState{}}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	if !conn.heartbeat.beginPing(time.Now(), 1) {
 		t.Fatal("heartbeat ping did not start")
 	}
@@ -572,10 +572,10 @@ func TestHeartbeatSendPaths(t *testing.T) {
 	failedRaw := newScriptedConn()
 	failedRaw.writeErr = writeErr
 	failed := &Conn{raw: failedRaw, config: testServerConfig(NewServer(Options{}))}
-	failed.opened.Store(true)
+	failed.state.Or(stateOpened)
 	failed.sendHeartbeatClose(1001, "timeout")
-	if !failed.closing.Load() || failedRaw.closes != 1 {
-		t.Fatalf("failed heartbeat close state = closing:%v closes:%d", failed.closing.Load(), failedRaw.closes)
+	if !failed.isClosing() || failedRaw.closes != 1 {
+		t.Fatalf("failed heartbeat close state = closing:%v closes:%d", failed.isClosing(), failedRaw.closes)
 	}
 	if info := failed.closeInfo(); !errors.Is(info.Err, writeErr) {
 		t.Fatalf("heartbeat close error = %v, want %v", info.Err, writeErr)
@@ -591,7 +591,7 @@ func TestHandshakeTimeoutClosesUnresponsiveConnection(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("handshake timeout did not close transport")
 	}
-	if conn.opened.Load() {
+	if conn.isOpened() {
 		t.Fatal("timed out handshake was marked open")
 	}
 	if _, err := conn.consumeHandshake([]byte("late")); !errors.Is(err, ErrClosed) {
@@ -625,13 +625,13 @@ func TestServerLifecycleEdges(t *testing.T) {
 	unopenedRaw.userdata = unopened
 	unopenedErr := errors.New("handshake failed")
 	server.onClose(unopenedRaw, unopenedErr)
-	if !unopened.closed.Load() {
+	if !unopened.isClosed() {
 		t.Fatal("unopened server connection was not marked closed")
 	}
 	openedRaw := newScriptedConn()
 	handler := &recordingHandler{}
 	opened := &Conn{raw: openedRaw, config: testServerConfig(server), handler: handler}
-	opened.opened.Store(true)
+	opened.state.Or(stateOpened)
 	openedRaw.userdata = opened
 	server.onOutbound(openedRaw, 8)
 	server.onClose(openedRaw, io.EOF)

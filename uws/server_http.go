@@ -152,6 +152,7 @@ func (s *Server) openHTTPConnection(conn *Conn, state *handshakeState) error {
 	upgrade := state.upgrade
 	if upgrade.compression.Enabled {
 		params := upgrade.compression
+		conn.state.And(^stateFastSend)
 		conn.compression = &compressionState{
 			encoder: compress.NewEncoderWithWindow(params.Level, params.ServerNoContextTakeover, params.ServerMaxWindowBits),
 			decoder: compress.NewDecoderWithWindow(params.ClientNoContextTakeover, params.ClientMaxWindowBits),

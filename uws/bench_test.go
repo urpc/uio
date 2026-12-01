@@ -91,7 +91,7 @@ func BenchmarkServerEchoPath(b *testing.B) {
 				server.config = testServerConfig(server)
 				raw := &echoPathConn{}
 				conn := server.newConnection(raw)
-				conn.opened.Store(true)
+				conn.state.Or(stateOpened)
 				raw.userdata = conn
 				var wire []byte
 				for range frames {
@@ -124,7 +124,7 @@ func BenchmarkServerEchoPathSplitReads(b *testing.B) {
 			server.config = testServerConfig(server)
 			raw := &echoPathConn{}
 			conn := server.newConnection(raw)
-			conn.opened.Store(true)
+			conn.state.Or(stateOpened)
 			raw.userdata = conn
 			var wire []byte
 			frames := 0
@@ -177,7 +177,7 @@ func BenchmarkServerEchoPathText(b *testing.B) {
 				server.config = testServerConfig(server)
 				raw := &echoPathConn{}
 				conn := server.newConnection(raw)
-				conn.opened.Store(true)
+				conn.state.Or(stateOpened)
 				raw.userdata = conn
 				unit := []byte(`{"k":"v"}`)
 				if multibyte {
@@ -251,7 +251,7 @@ func BenchmarkHeartbeatTickSteady(b *testing.B) {
 	server.HeartbeatInterval = time.Hour
 	raw := newScriptedConn()
 	conn := &Conn{raw: raw, config: testServerConfig(server), heartbeat: &heartbeatState{}}
-	conn.opened.Store(true)
+	conn.state.Or(stateOpened)
 	conn.beginHeartbeat()
 	now := time.Now()
 	b.ReportAllocs()

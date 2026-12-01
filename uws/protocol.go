@@ -48,7 +48,7 @@ func (c *Conn) startHandshakeTimer(timeout time.Duration) {
 	// The shard is picked once per connection: arming and canceling must agree,
 	// and a second arm must land where the cancel can reach it.
 	if !state.shardSet {
-		state.shard = deadlineShardIndex()
+		state.shard = deadlineShardIndexFor(c)
 		state.shardSet = true
 	}
 	shard := state.shard
@@ -72,7 +72,7 @@ func (c *Conn) watchHandshakeContext(ctx context.Context) {
 	}
 	state.mu.Lock()
 	epoch := state.epoch
-	if state.expired || c.opened.Load() || c.closed.Load() {
+	if state.expired || c.state.Load()&(stateOpened|stateClosed) != 0 {
 		state.mu.Unlock()
 		return
 	}
@@ -82,7 +82,7 @@ func (c *Conn) watchHandshakeContext(ctx context.Context) {
 		c.expireHandshake(state, epoch, context.Cause(ctx))
 	})
 	state.mu.Lock()
-	stale := c.handshake.Load() != state || epoch != state.epoch || state.expired || c.opened.Load() || c.closed.Load()
+	stale := c.handshake.Load() != state || epoch != state.epoch || state.expired || c.state.Load()&(stateOpened|stateClosed) != 0
 	var previous func() bool
 	if !stale {
 		previous = state.contextStop
@@ -105,7 +105,7 @@ func (c *Conn) expireHandshake(state *handshakeState, epoch uint64, cause error)
 		cause = context.Canceled
 	}
 	state.mu.Lock()
-	if c.handshake.Load() != state || epoch != state.epoch || state.expired || c.opened.Load() || c.closed.Load() {
+	if c.handshake.Load() != state || epoch != state.epoch || state.expired || c.state.Load()&(stateOpened|stateClosed) != 0 {
 		state.mu.Unlock()
 		return
 	}
@@ -163,14 +163,14 @@ func (c *Conn) markOpened() bool {
 		return false
 	}
 	state.mu.Lock()
-	if state.expired || c.handshake.Load() != state || c.opened.Load() || c.closed.Load() {
+	if state.expired || c.handshake.Load() != state || c.state.Load()&(stateOpened|stateClosed) != 0 {
 		state.mu.Unlock()
 		return false
 	}
 	wasHandshaking := state.counted
 	state.counted = false
 	resources := state.detachResourcesLocked(c)
-	c.opened.Store(true)
+	c.state.Or(stateOpened)
 	state.mu.Unlock()
 	if c.config != nil {
 		c.config.stats.noteUpgraded(c, wasHandshaking)
@@ -246,7 +246,7 @@ func (c *Conn) readAvailable() error {
 	}()
 	err := c.readRound()
 	panicked = false
-	if round := c.round.Load(); round != 0 {
+	if st := c.state.Load(); st&(stateBatching|stateDeferredClose) != 0 {
 		c.finishReadAvailable()
 	}
 	if c.heartbeat != nil {
@@ -256,11 +256,11 @@ func (c *Conn) readAvailable() error {
 }
 
 func (c *Conn) finishReadAvailable() {
-	if round := c.round.Load(); round != 0 {
-		if round&roundBatching != 0 {
-			c.endRound(round)
+	if st := c.state.Load(); st&(stateBatching|stateDeferredClose) != 0 {
+		if st&stateBatching != 0 {
+			c.endRound(st)
 		}
-		if c.round.Load()&roundDeferredClose != 0 {
+		if c.state.Load()&stateDeferredClose != 0 {
 			c.sendDeferredClose()
 		}
 	}
@@ -273,14 +273,14 @@ func (c *Conn) readRound() error {
 		if len(data) == 0 {
 			return nil
 		}
-		if !c.opened.Load() {
+		if !c.isOpened() {
 			discard, err := c.consumeHandshake(data)
 			if err != nil {
 				_, _ = c.raw.Discard(len(data))
 				return c.rejectHandshake(err)
 			}
 			_, _ = c.raw.Discard(discard)
-			if !c.opened.Load() {
+			if !c.isOpened() {
 				continue
 			}
 			if _, asLayer := c.handler.(layerSink); asLayer {
@@ -395,7 +395,8 @@ func (c *Conn) consumeShortFrame(src []byte, limit int) (int, bool, error) {
 	if size < len(src) {
 		c.beginWriteBatch()
 	}
-	if c.closed.Load() {
+	st := c.state.Load()
+	if st&stateClosed != 0 {
 		return size, true, ErrClosed
 	}
 	opcode := frame.OpCode(b0 & 0x0f)
@@ -405,7 +406,7 @@ func (c *Conn) consumeShortFrame(src []byte, limit int) (int, bool, error) {
 	// notifyMessage, inline: this runs for every frame of a pipelined round.
 	// A close in progress drops the data without a callback, so the round
 	// keeps consuming and the peer's Close still completes the handshake.
-	if c.closing.Load() {
+	if st&stateClosing != 0 {
 		return size, true, nil
 	}
 	if handler := c.handler; handler != nil {
@@ -447,7 +448,7 @@ func (c *Conn) countFrame() error {
 	if c.heartbeat != nil {
 		c.heartbeat.parsed.Add(1)
 	}
-	if c.readPaused.Load() != 0 {
+	if c.state.Load()&stateReadPaused != 0 {
 		return errReadPaused
 	}
 	frameBudget := int32(minFramesPerDataEvent)
@@ -467,13 +468,17 @@ func (c *Conn) countFrame() error {
 // in flight, so most reads of a busy round start inside a frame, and the
 // frames after it belong on the paths below like any others.
 func (c *Conn) consumeFrames(data []byte) (int, error) {
-	if c.readPaused.Load() != 0 {
+	if c.state.Load()&stateReadPaused != 0 {
 		return 0, errReadPaused
 	}
 	sink := (*connFrameSink)(c)
 	consumed := 0
+	batching := c.state.Load()&stateBatching != 0
 	if c.parser != nil {
-		c.beginWriteBatch()
+		if !batching {
+			c.beginWriteBatch()
+			batching = true
+		}
 		n, err := c.parser.FinishFrame(data, sink)
 		consumed = n
 		if err != nil || c.parser.AtFrameBoundary() {
@@ -487,39 +492,127 @@ func (c *Conn) consumeFrames(data []byte) (int, error) {
 	cfg := c.frameParserConfig()
 	limit := -1
 	frameBudget := int32(minFramesPerDataEvent)
+	validateUTF8 := true
 	if c.config != nil {
 		limit = c.config.shortReadLimit
+		validateUTF8 = c.config.assembler.ValidateUTF8
 		if c.config.maxFramesPerDataEvent > 0 {
 			frameBudget = int32(c.config.maxFramesPerDataEvent)
 		}
 	}
 	heartbeat := c.heartbeat
+	handler := c.handler
+	shortMax := min(limit, frame.VectorUnmaskMin-1)
+	frames := c.readFrames
+	noAssembler := c.assembler == nil
 	for consumed < len(data) {
-		if size, ok, err := c.consumeShortFrame(data[consumed:], limit); ok {
+		st := c.state.Load()
+		if st&stateReadPaused != 0 {
+			c.readFrames = frames
+			return consumed, errReadPaused
+		}
+		src := data[consumed:]
+		// Inline hot path for complete masked 7-bit server frames below
+		// VectorUnmaskMin: avoids function call overhead on every pipelined frame.
+		if noAssembler && len(src) >= 6 {
+			b0, b1 := src[0], src[1]
+			if b0-(0x80|byte(frame.Text)) <= 1 && b1&0x80 != 0 {
+				n := int(b1 &^ 0x80)
+				if n <= shortMax && len(src) >= 6+n {
+					size := 6 + n
+					payload := src[6:size:size]
+					key := binary.LittleEndian.Uint32(src[2:6])
+					key64 := uint64(key) | uint64(key)<<32
+					var seen uint64
+					p := payload
+					for len(p) >= 8 {
+						w := binary.LittleEndian.Uint64(p) ^ key64
+						binary.LittleEndian.PutUint64(p, w)
+						seen |= w
+						p = p[8:]
+					}
+					if len(p) >= 4 {
+						w := binary.LittleEndian.Uint32(p) ^ key
+						binary.LittleEndian.PutUint32(p, w)
+						seen |= uint64(w)
+						p = p[4:]
+					}
+					switch len(p) {
+					case 3:
+						x0, x1, x2 := p[0]^byte(key), p[1]^byte(key>>8), p[2]^byte(key>>16)
+						p[0], p[1], p[2] = x0, x1, x2
+						seen |= uint64(x0 | x1 | x2)
+					case 2:
+						x0, x1 := p[0]^byte(key), p[1]^byte(key>>8)
+						p[0], p[1] = x0, x1
+						seen |= uint64(x0 | x1)
+					case 1:
+						x0 := p[0] ^ byte(key)
+						p[0] = x0
+						seen |= uint64(x0)
+					}
+					consumed += size
+					if !batching && consumed < len(data) {
+						c.beginWriteBatch()
+						batching = true
+					}
+					if st&stateClosed != 0 {
+						c.readFrames = frames
+						return consumed, ErrClosed
+					}
+					opcode := frame.OpCode(b0 & 0x0f)
+					if opcode == frame.Text && seen&0x8080808080808080 != 0 && validateUTF8 && !frame.ValidUTF8(payload) {
+						c.readFrames = frames
+						return consumed, frame.ErrInvalidUTF8
+					}
+					if st&stateClosing == 0 && handler != nil {
+						handler.OnMessage(c, Message{Type: messageType(opcode), Payload: payload})
+					}
+					frames++
+					if heartbeat != nil {
+						heartbeat.parsed.Add(1)
+					}
+					if frames >= frameBudget {
+						c.readFrames = frames
+						if c.state.Load()&stateReadPaused != 0 {
+							return consumed, errReadPaused
+						}
+						return consumed, errReadBudget
+					}
+					continue
+				}
+			}
+		}
+		c.readFrames = frames
+		if size, ok, err := c.consumeShortFrame(src, limit); ok {
 			consumed += size
 			if err == nil {
-				c.readFrames++
+				frames++
+				c.readFrames = frames
 				if heartbeat != nil {
 					heartbeat.parsed.Add(1)
 				}
-				if c.readPaused.Load() != 0 {
+				if c.state.Load()&stateReadPaused != 0 {
 					return consumed, errReadPaused
 				}
-				if c.readFrames >= frameBudget {
+				if frames >= frameBudget {
 					return consumed, errReadBudget
 				}
 				continue
 			}
 			return consumed, err
 		}
-		parsed, size, complete, err := frame.ParseFrame(data[consumed:], cfg)
+		parsed, size, complete, err := frame.ParseFrame(src, cfg)
 		if err != nil {
 			return consumed, err
 		}
 		if !complete {
-			c.beginWriteBatch()
+			if !batching {
+				c.beginWriteBatch()
+				batching = true
+			}
 			parser := acquireIncrementalParser(cfg)
-			n, err := parser.FeedTo(data[consumed:], sink)
+			n, err := parser.FeedTo(src, sink)
 			consumed += n
 			if err != nil || parser.AtFrameBoundary() {
 				releaseIncrementalParser(parser)
@@ -529,14 +622,18 @@ func (c *Conn) consumeFrames(data []byte) (int, error) {
 			return consumed, err
 		}
 		consumed += size
-		if consumed < len(data) {
+		if !batching && consumed < len(data) {
 			// More input follows this frame: batch the round's replies.
 			c.beginWriteBatch()
+			batching = true
 		}
 		if err := sink.AcceptFrame(parsed); err != nil {
 			return consumed, err
 		}
+		frames = c.readFrames
+		noAssembler = c.assembler == nil
 	}
+	c.readFrames = frames
 	return consumed, nil
 }
 
@@ -706,20 +803,40 @@ func (c *Conn) consumeHandshake(data []byte) (int, error) {
 	}
 	params.Level = c.config.compressionLevel
 	if params.Enabled {
+		c.state.And(^stateFastSend)
 		c.compression = &compressionState{
 			encoder: compress.NewEncoderWithWindow(params.Level, params.ServerNoContextTakeover, params.ServerMaxWindowBits),
 			decoder: compress.NewDecoderWithWindow(params.ClientNoContextTakeover, params.ClientMaxWindowBits),
 		}
 	}
 	responseSize := handshake.ServerResponseSize(protocol, extensions)
-	response := uio.AcquireBuffer(responseSize)
-	wire := handshake.AppendServerResponse(response.AvailableBuffer()[:0], req, protocol, extensions)
-	response.CommitWrite(len(wire))
-	if err := c.writeTransportOwned(response); err != nil {
-		return len(data), err
-	}
-	if err := c.raw.Flush(); err != nil {
-		return len(data), err
+	if c.reserver != nil {
+		if dst, reserved, err := c.reserver.ReserveTurnWrite(responseSize); reserved {
+			if err != nil {
+				return len(data), err
+			}
+			handshake.AppendServerResponse(dst[:0], req, protocol, extensions)
+		} else {
+			response := uio.AcquireBuffer(responseSize)
+			wire := handshake.AppendServerResponse(response.AvailableBuffer()[:0], req, protocol, extensions)
+			response.CommitWrite(len(wire))
+			if err := c.writeTransportOwned(response); err != nil {
+				return len(data), err
+			}
+			if err := c.raw.Flush(); err != nil {
+				return len(data), err
+			}
+		}
+	} else {
+		response := uio.AcquireBuffer(responseSize)
+		wire := handshake.AppendServerResponse(response.AvailableBuffer()[:0], req, protocol, extensions)
+		response.CommitWrite(len(wire))
+		if err := c.writeTransportOwned(response); err != nil {
+			return len(data), err
+		}
+		if err := c.raw.Flush(); err != nil {
+			return len(data), err
+		}
 	}
 	c.setSubprotocol(protocol)
 	if !c.markOpened() {
@@ -757,6 +874,7 @@ func (c *Conn) consumeClientHandshake() (int, error) {
 	}
 	params.Level = c.config.compressionLevel
 	if params.Enabled {
+		c.state.And(^stateFastSend)
 		c.compression = &compressionState{
 			encoder: compress.NewEncoderWithWindow(params.Level, params.ClientNoContextTakeover, params.ClientMaxWindowBits),
 			decoder: compress.NewDecoderWithWindow(params.ServerNoContextTakeover, params.ServerMaxWindowBits),
@@ -780,7 +898,7 @@ func (c *Conn) consumeClientHandshake() (int, error) {
 // so the graceful close waits for it instead of dropping it. The returned
 // error is the one the read round reports.
 func (c *Conn) rejectHandshake(err error) error {
-	if c.opened.Load() || c.closed.Load() {
+	if c.state.Load()&(stateOpened|stateClosed) != 0 {
 		return err
 	}
 	if c.isClient() {
@@ -851,33 +969,33 @@ func (c *Conn) closeTimeout() time.Duration {
 // from another goroutine cannot interleave into a lost or duplicated entry.
 func (c *Conn) armCloseTimerLocked(state *closeTimerState, replace bool) {
 	if !state.hasShard {
-		state.shard = deadlineShardIndex()
+		state.shard = deadlineShardIndexFor(c)
 		state.hasShard = true
 	}
 	deadlineShardAt(state.shard).arm(c, deadlineKindClose, time.Now().Add(c.closeTimeout()).UnixNano(), 0, replace)
 }
 
 func (c *Conn) startCloseTimer() {
-	if c.closed.Load() {
+	if c.isClosed() {
 		return
 	}
 	state := c.ensureCloseTimerState()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if c.closed.Load() {
+	if c.isClosed() {
 		return
 	}
 	c.armCloseTimerLocked(state, true)
 }
 
 func (c *Conn) ensureCloseTimer() {
-	if c.closed.Load() {
+	if c.isClosed() {
 		return
 	}
 	state := c.ensureCloseTimerState()
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if c.closed.Load() {
+	if c.isClosed() {
 		return
 	}
 	c.armCloseTimerLocked(state, false)
@@ -913,6 +1031,7 @@ func (c *Conn) closePendingTransport() (bool, error) {
 // A timer, a broken stream, and a protocol error may race; only one reaches
 // UIO.
 func (c *Conn) abortTransport(err error) {
+	c.state.And(^stateFastSend)
 	if !c.writes.close.claimAbort() {
 		return
 	}
@@ -924,7 +1043,7 @@ func (c *Conn) abortTransport(err error) {
 // that arrive meanwhile are dropped, and any held read pause is released so
 // the peer's Close reply can finish the handshake.
 func (c *Conn) markClosing() {
-	c.closing.Store(true)
+	c.state.Or(stateClosing)
 	c.releaseReadPauses()
 }
 
@@ -965,7 +1084,7 @@ func (c *Conn) ensureCloseTimerState() *closeTimerState {
 // frames. Fragmented state is pooled and released at every message boundary or
 // error.
 func (c *Conn) acceptFrame(f frame.Frame) error {
-	if c.closed.Load() {
+	if c.isClosed() {
 		return ErrClosed
 	}
 	if c.assembler == nil {

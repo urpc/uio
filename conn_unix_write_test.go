@@ -1235,6 +1235,104 @@ func TestUnixTurnScratchReserveSendHandOverAndDrop(t *testing.T) {
 	if _, ok, err := conn.ReserveTurnWrite(8); !ok || !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("closed ReserveTurnWrite = %v, %v, want true, net.ErrClosed", ok, err)
 	}
+	conn.writeState.And(^writeShutFlag)
+	conn.scratch = nil
+	conn.ioOwner.Store(0)
+}
+
+func TestBorrowAndCommitTurnWrite(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+
+	ev := &Events{WriteBufferedThreshold: 64}
+	if err := ev.initConfig(); err != nil {
+		t.Fatal(err)
+	}
+	loop, err := newEventLoop(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loop.closePoller(nil)
+
+	conn := &fdConn{fd: int32(fds[0]), turn: turnCorked}
+	conn.entry = ev.plainEntry()
+	conn.loop = loop
+
+	// Off-turn borrow must refuse.
+	if _, ok := conn.BorrowTurnWrite(8); ok {
+		t.Fatal("off-turn BorrowTurnWrite succeeded")
+	}
+
+	conn.ioOwner.Store(currentGoroutineID())
+	holder := ev.readPool.Get()
+	conn.scratch = holder
+
+	// Invalid minCap refuses.
+	if _, ok := conn.BorrowTurnWrite(0); ok {
+		t.Fatal("BorrowTurnWrite(0) succeeded")
+	}
+
+	// Borrow, append two replies, commit once, and sendScratch over live socketpair.
+	buf, ok := conn.BorrowTurnWrite(16)
+	if !ok || buf == nil {
+		t.Fatal("BorrowTurnWrite failed")
+	}
+	dst, ok := buf.TryReserve(5)
+	if !ok {
+		t.Fatal("TryReserve(5) failed")
+	}
+	copy(dst, "hello")
+	dst2, ok := buf.TryReserve(6)
+	if !ok {
+		t.Fatal("TryReserve(6) failed")
+	}
+	copy(dst2, "-world")
+	conn.CommitTurnWrite(11)
+	if got := conn.OutboundBuffered(); got != 11 {
+		t.Fatalf("OutboundBuffered = %d, want 11", got)
+	}
+	conn.scratch = nil
+	if err := conn.sendScratch(holder); err != nil {
+		t.Fatalf("sendScratch = %v", err)
+	}
+	conn.releaseWrite()
+	if got := string(readPeer(t, fds[1], 11)); got != "hello-world" {
+		t.Fatalf("peer read = %q, want hello-world", got)
+	}
+
+	// Refuse borrow when outbound already has external pending bytes ahead/behind.
+	conn.scratch = holder
+	conn.pending.Store(4)
+	if _, ok := conn.BorrowTurnWrite(8); ok {
+		t.Fatal("BorrowTurnWrite succeeded with external pending bytes")
+	}
+	conn.pending.Store(0)
+
+	// Refuse borrow when payloadLimit is tighter than scratch buffer capacity.
+	evTight := &Events{WriteBufferedThreshold: 64, MaxOutboundBuffered: 128}
+	_ = evTight.initConfig()
+	conn.entry = evTight.plainEntry()
+	if _, ok := conn.BorrowTurnWrite(8); ok {
+		t.Fatal("BorrowTurnWrite succeeded with payloadLimit < scratch capacity")
+	}
+
+	// Refuse borrow when writeOwnerFlag is held or write side is closed.
+	conn.entry = ev.plainEntry()
+	conn.writeState.Or(writeOwnerFlag)
+	if _, ok := conn.BorrowTurnWrite(8); ok {
+		t.Fatal("contended BorrowTurnWrite succeeded")
+	}
+	conn.writeState.And(^writeOwnerFlag)
+	conn.writeState.Or(writeShutFlag)
+	if _, ok := conn.BorrowTurnWrite(8); ok {
+		t.Fatal("closed BorrowTurnWrite succeeded")
+	}
+	conn.writeState.And(^writeShutFlag)
+	conn.CommitTurnWrite(0)
 	conn.scratch = nil
 	conn.ioOwner.Store(0)
 }

@@ -197,10 +197,9 @@ func (c *Conn) SendPrepared(m *PreparedMessage) error {
 	if m.released.Load() {
 		panic("uws: PreparedMessage used after Release")
 	}
-	if !c.opened.Load() {
+	if st := c.state.Load(); st&stateOpened == 0 {
 		return ErrNotReady
-	}
-	if c.closed.Load() || c.closing.Load() {
+	} else if st&(stateClosed|stateClosing) != 0 {
 		return ErrClosed
 	}
 	if uint64(len(m.payload)) > c.maxMessageSize() {
@@ -220,7 +219,7 @@ func (c *Conn) SendPrepared(m *PreparedMessage) error {
 		return c.sendLocked(m.opcode, m.payload)
 	}
 	defer c.unlockWrite()
-	if c.closed.Load() || c.closing.Load() {
+	if c.state.Load()&(stateClosed|stateClosing) != 0 {
 		return ErrClosed
 	}
 	// Flush any earlier frames batched in this read round before checking
