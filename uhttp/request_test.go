@@ -18,10 +18,14 @@ package uhttp
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 // On a sync handler, ReceiveFile/SpliceTo fall back to a buffered copy.
@@ -122,5 +126,176 @@ func TestReceiveFileDoubleClaim(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != "ok" {
 		t.Fatalf("body = %q", body)
+	}
+}
+
+// SpliceTo streams fixed-length (including multi-block and empty) request
+// bodies straight into ResponseWriter via bodyReader.WriteTo without losing
+// keep-alive framing for subsequent requests on the same connection.
+func TestSpliceToResponseWriter(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if r.ContentLength >= 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(r.ContentLength, 10))
+		}
+		if _, err := r.SpliceTo(w); err != nil {
+			t.Errorf("SpliceTo: %v", err)
+		}
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+
+	// Large (>32 KiB) multi-chunk body, empty body, and small follow-up on one keep-alive conn.
+	payloads := []string{
+		strings.Repeat("0123456789abcdef", 4096), // 64 KiB
+		"",
+		"tail-request",
+	}
+	for i, want := range payloads {
+		fmt.Fprintf(c, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", len(want), want)
+		resp := readResp(t, br, "POST")
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("req %d read body: %v", i, err)
+		}
+		if string(got) != want {
+			t.Fatalf("req %d mismatch: got %d bytes, want %d bytes", i, len(got), len(want))
+		}
+	}
+}
+
+// SpliceTo on a chunked request decodes chunks straight into dst and consumes
+// trailers so r.Trailer is populated and keep-alive stays synchronized.
+func TestSpliceToChunkedWithTrailers(t *testing.T) {
+	trailerCh := make(chan string, 1)
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		var dst bytes.Buffer
+		n, err := r.SpliceTo(&dst)
+		if err != nil {
+			w.WriteHeader(500)
+			fmt.Fprintf(w, "err=%v", err)
+			return
+		}
+		trailerCh <- r.Trailer.Get("X-Checksum")
+		w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+		_, _ = w.Write(dst.Bytes())
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+
+	fmt.Fprint(c, "POST /chunked HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n"+
+		"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Checksum: deadbeef\r\n\r\n")
+	resp := readResp(t, br, "POST")
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "hello world" {
+		t.Fatalf("chunked SpliceTo body = %q, want %q", body, "hello world")
+	}
+	if gotTrailer := <-trailerCh; gotTrailer != "deadbeef" {
+		t.Fatalf("trailer X-Checksum = %q, want deadbeef", gotTrailer)
+	}
+
+	// Subsequent request on the same keep-alive connection must parse cleanly.
+	fmt.Fprint(c, "POST /next HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nok")
+	resp2 := readResp(t, br, "POST")
+	body2, _ := io.ReadAll(resp2.Body)
+	if string(body2) != "ok" {
+		t.Fatalf("follow-up body = %q, want ok", body2)
+	}
+}
+
+type failingWriter struct {
+	limit int
+	err   error
+}
+
+func (f *failingWriter) Write(p []byte) (int, error) {
+	if f.limit >= 0 && f.limit < len(p) {
+		return f.limit, f.err
+	}
+	return len(p), f.err
+}
+
+// SpliceTo surfaces writer errors and short writes cleanly while leaving unread
+// body bytes to be drained before the next keep-alive request.
+func TestSpliceToWriterErrorAndShortWrite(t *testing.T) {
+	boom := errors.New("sink failed")
+	type spliceRes struct {
+		n   int64
+		err error
+	}
+	cases := []struct {
+		name    string
+		dst     *failingWriter
+		wantErr error
+		wantN   int64
+	}{
+		{"write_error", &failingWriter{limit: 3, err: boom}, boom, 3},
+		{"short_write", &failingWriter{limit: 2, err: nil}, io.ErrShortWrite, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resCh := make(chan spliceRes, 1)
+			h := HandlerFunc(func(w ResponseWriter, r *Request) {
+				if string(r.URI.Path) == "/fail" {
+					n, err := r.SpliceTo(tc.dst)
+					resCh <- spliceRes{n: n, err: err}
+					w.Header().Set("Content-Length", "2")
+					_, _ = w.WriteString("ok")
+					return
+				}
+				w.Header().Set("Content-Length", "4")
+				_, _ = w.WriteString("next")
+			})
+			addr := startServer(t, h, Options{})
+			c, br := dial(t, addr)
+
+			fmt.Fprint(c, "POST /fail HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n0123456789")
+			resp := readResp(t, br, "POST")
+			body, _ := io.ReadAll(resp.Body)
+			if string(body) != "ok" {
+				t.Fatalf("resp1 body = %q", body)
+			}
+			got := <-resCh
+			if got.n != tc.wantN || !errors.Is(got.err, tc.wantErr) {
+				t.Fatalf("SpliceTo = (%d, %v), want (%d, %v)", got.n, got.err, tc.wantN, tc.wantErr)
+			}
+
+			// Remaining 7-8 unread bytes must have been drained so keep-alive stays aligned.
+			fmt.Fprint(c, "GET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+			resp2 := readResp(t, br, "GET")
+			body2, _ := io.ReadAll(resp2.Body)
+			if string(body2) != "next" {
+				t.Fatalf("resp2 body = %q, want next", body2)
+			}
+		})
+	}
+}
+
+// Repeated Defer calls on a keep-alive connection reuse the cached resume
+// closure and complete every request cleanly.
+func TestDeferResumeReuseAcrossRequests(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		resume := w.Defer()
+		if resume == nil {
+			w.WriteHeader(500)
+			return
+		}
+		path := string(r.URI.Path)
+		time.AfterFunc(time.Millisecond, func() {
+			w.Header().Set("Content-Length", strconv.Itoa(len(path)))
+			_, _ = w.WriteString(path)
+			resume()
+		})
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+	for i := 0; i < 5; i++ {
+		want := fmt.Sprintf("/req-%d", i)
+		fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", want)
+		resp := readResp(t, br, "GET")
+		got, _ := io.ReadAll(resp.Body)
+		if string(got) != want {
+			t.Fatalf("req %d: got %q, want %q", i, got, want)
+		}
 	}
 }

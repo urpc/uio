@@ -73,8 +73,11 @@ func (r *Request) hasBody() bool {
 // (avoids a bytes.NewReader + io.NopCloser allocation per request).
 type emptyBody struct{}
 
-func (emptyBody) Read([]byte) (int, error) { return 0, io.EOF }
-func (emptyBody) Close() error             { return nil }
+func (emptyBody) Read([]byte) (int, error)          { return 0, io.EOF }
+func (emptyBody) WriteTo(io.Writer) (int64, error)  { return 0, nil }
+func (emptyBody) Close() error                      { return nil }
+
+var _ io.WriterTo = emptyBody{}
 
 var noBody io.ReadCloser = emptyBody{}
 

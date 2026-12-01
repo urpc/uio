@@ -114,6 +114,10 @@ type httpConn struct {
 	// resume func stores it and wakes the connection, and the turn that sees
 	// it finalizes the response. Atomic: resume runs on any goroutine.
 	deferDone atomic.Bool
+	// resumeFn caches hc.deferResume on the first Defer call so repeated
+	// deferred requests on a keep-alive connection hand out the same closure
+	// without allocating a method value per request.
+	resumeFn func()
 
 	// wdAt is when the write deadline was last set (0: none), so a fully
 	// flushed response (the common case) never touches the timer at all.
@@ -514,15 +518,26 @@ var testHookReadAhead atomic.Pointer[func()]
 // write observer alone cannot arm it: a handler slower than the socket keeps
 // draining the queue between reports, and the piece that finally blocks brings
 // no report at all. One queue check per turn, not per write.
-func (hc *httpConn) armIfQueued(c uio.Conn) {
+func (hc *httpConn) armIfQueued(c uio.Conn) error {
 	// A hijacked or closing connection no longer belongs to HTTP: its driver
 	// owns the deadlines now (handOver set closed), so leave them alone.
 	if hc.closed {
-		return
+		return nil
+	}
+	if hc.srv.opts.writeTimeout() <= 0 || hc.wdAt.Load() != 0 || c.OutboundBuffered() == 0 {
+		return nil
+	}
+	// On a native turn, writes produced during OnRead/OnTimer stay corked until
+	// the turn flushes; flushing here sends the batch before checking the queue,
+	// so a response that drains in one send never arms and immediately cancels
+	// the write deadline timer.
+	if err := c.Flush(); err != nil {
+		return err
 	}
 	if hc.wdAt.Load() == 0 && c.OutboundBuffered() > 0 {
 		hc.armWriteDeadline()
 	}
+	return nil
 }
 
 // noteWriteProgress runs on every report of bytes written while output is

@@ -92,6 +92,134 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 	return b.readFixed(p)
 }
 
+// WriteTo streams the remaining body straight from the connection's inbound
+// chunks into dst without an intermediate copy buffer, so io.Copy / SpliceTo /
+// ReceiveFile on the sync path avoid allocating or copying through a 32 KiB
+// staging slice.
+func (b *bodyReader) WriteTo(dst io.Writer) (int64, error) {
+	if b.done {
+		return 0, nil
+	}
+	if b.chunked {
+		return b.writeToChunked(dst)
+	}
+	return b.writeToFixed(dst)
+}
+
+var _ io.WriterTo = (*bodyReader)(nil)
+
+func (b *bodyReader) writeToFixed(dst io.Writer) (int64, error) {
+	var written int64
+	for b.remaining > 0 {
+		chunk := b.conn.PeekChunk()
+		if len(chunk) == 0 {
+			return written, nil
+		}
+		n := len(chunk)
+		if int64(n) > b.remaining {
+			n = int(b.remaining)
+		}
+		nw, err := dst.Write(chunk[:n])
+		if nw > 0 {
+			if nw > n {
+				nw = n
+			}
+			_, _ = b.conn.Discard(nw)
+			b.remaining -= int64(nw)
+			b.total += int64(nw)
+			written += int64(nw)
+		}
+		if err != nil {
+			return written, err
+		}
+		if nw < n {
+			return written, io.ErrShortWrite
+		}
+	}
+	b.done = true
+	return written, nil
+}
+
+func (b *bodyReader) writeToChunked(dst io.Writer) (int64, error) {
+	var written int64
+	for {
+		switch b.cstate {
+		case chunkData:
+			if b.chunkLeft == 0 {
+				b.cstate = chunkCRLF
+				continue
+			}
+			chunk := b.conn.PeekChunk()
+			if len(chunk) == 0 {
+				return written, nil
+			}
+			n := len(chunk)
+			if int64(n) > b.chunkLeft {
+				n = int(b.chunkLeft)
+			}
+			if b.total+int64(n) > b.maxBody {
+				return written, ErrBodyTooLarge
+			}
+			nw, err := dst.Write(chunk[:n])
+			if nw > 0 {
+				if nw > n {
+					nw = n
+				}
+				_, _ = b.conn.Discard(nw)
+				b.chunkLeft -= int64(nw)
+				b.total += int64(nw)
+				written += int64(nw)
+			}
+			if err != nil {
+				return written, err
+			}
+			if nw < n {
+				return written, io.ErrShortWrite
+			}
+
+		case chunkCRLF:
+			chunk := b.conn.PeekChunk()
+			if len(chunk) < 2 {
+				return written, nil
+			}
+			if chunk[0] != '\r' || chunk[1] != '\n' {
+				return written, ErrChunked
+			}
+			_, _ = b.conn.Discard(2)
+			b.cstate = chunkSize
+
+		case chunkSize:
+			chunk := b.conn.PeekChunk()
+			i := bytes.Index(chunk, crlf)
+			if i < 0 {
+				return written, nil
+			}
+			line := chunk[:i]
+			if ext := bytes.IndexByte(line, ';'); ext >= 0 {
+				line = line[:ext]
+			}
+			size, ok := parseHex(line)
+			if !ok {
+				return written, ErrChunked
+			}
+			_, _ = b.conn.Discard(i + 2)
+			if size == 0 {
+				b.cstate = chunkTrailer
+				continue
+			}
+			b.chunkLeft = size
+			b.cstate = chunkData
+
+		case chunkTrailer:
+			if err := b.consumeTrailers(); err != nil {
+				return written, err
+			}
+			b.done = true
+			return written, nil
+		}
+	}
+}
+
 func (b *bodyReader) readFixed(p []byte) (int, error) {
 	if b.remaining == 0 {
 		b.done = true

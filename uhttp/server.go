@@ -199,7 +199,9 @@ func (s *Server) onOpen(c uio.Conn) {
 func (s *Server) onRead(c uio.Conn) error {
 	if hc, ok := c.Userdata().(*httpConn); ok {
 		err := hc.onRead()
-		hc.armIfQueued(c)
+		if err == nil {
+			err = hc.armIfQueued(c)
+		}
 		return err
 	}
 	// A hijacked connection handed to another protocol (e.g. uws): its driver,
@@ -213,7 +215,9 @@ func (s *Server) onRead(c uio.Conn) error {
 func (s *Server) onTimer(c uio.Conn) error {
 	if hc, ok := c.Userdata().(*httpConn); ok {
 		err := hc.onTimer()
-		hc.armIfQueued(c)
+		if err == nil {
+			err = hc.armIfQueued(c)
+		}
 		return err
 	}
 	if h, ok := c.Userdata().(uio.Handler); ok {

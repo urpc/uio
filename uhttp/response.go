@@ -780,5 +780,8 @@ func (w *responseWriter) Defer() func() {
 	w.deferred = true
 	// The resume func may run after the connection closed.
 	w.hc.retained = true
-	return w.hc.deferResume
+	if w.hc.resumeFn == nil {
+		w.hc.resumeFn = w.hc.deferResume
+	}
+	return w.hc.resumeFn
 }
