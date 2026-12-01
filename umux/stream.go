@@ -855,6 +855,10 @@ func (st *Stream) Wake() error {
 // LocalAddr mirrors the transport's local address.
 func (st *Stream) LocalAddr() net.Addr { return st.sess.conn.LocalAddr() }
 
+// InOwnTurn reports whether the caller is running on this stream's underlying
+// transport turn.
+func (st *Stream) InOwnTurn() bool { return st.sess.onOwnTurn() }
+
 // RemoteAddr mirrors the transport's remote address.
 func (st *Stream) RemoteAddr() net.Addr { return st.sess.conn.RemoteAddr() }
 

@@ -592,6 +592,16 @@ and half-close/abort propagation. On Linux, between native connections, the
 bulk moves through a kernel pipe with `splice(2)` without copying it into user
 space; elsewhere it copies through pooled buffers.
 
+**Blocking `net.Conn` adapter (`blockio`).** When a connection needs to talk to
+standard-library or third-party code expecting `net.Conn` (`net/http`, `bufio`,
+gRPC) — or needs blocking write backpressure alongside callback reads — the
+standalone [`blockio`](blockio/README.md) subpackage adapts any stream
+`uio.Conn` (plain socket, `utls`/`ukcp` layer stack, `umux.Stream`, or a
+`uhttp` upgraded connection) without touching the non-blocking kernel.
+[`Conn.ReadFrom`](blockio/README.md) fast-paths files through `uio.SendFile`,
+and `Conn.Detach` hands a connection back to `ubridge.Bridge` after a blocking
+handshake; see [`examples/blocking`](examples/blocking).
+
 ## Rules of the road
 
 - The inbound methods — `Read`, `WriteTo`, `Peek`, `PeekChunk`, `Discard`,
