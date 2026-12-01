@@ -1440,18 +1440,18 @@ func TestDeferredWriteNotGated(t *testing.T) {
 	}
 }
 
-// A handler on the turn cannot wait for room, so on a connection that reads a
-// file into memory to send it, its SendFile of a range longer than the queue's
-// room still fails whole, sending nothing; the handler can write the body
-// instead.
-func TestSyncSendFileLongRangeRefused(t *testing.T) {
-	const size = 16 << 20
+// A handler on the turn can send a regular file larger than MaxOutboundBuffered
+// whole on layered and stdio connections alike (admitted lazily while the queue
+// is under the limit); a second SendFile while the queue is already full is
+// still refused with ErrOutboundOverflow.
+func TestSyncSendFileLongRangeAdmittedAndOverflowEnforced(t *testing.T) {
+	const size = 8 << 20
 	data, _ := io.ReadAll(&patternReader{left: size})
 	file := t.TempDir() + "/file"
 	if err := os.WriteFile(file, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sendErr := make(chan error, 1)
+	resCh := make(chan [2]error, 1)
 	h := HandlerFunc(func(w ResponseWriter, r *Request) {
 		f, err := os.Open(file)
 		if err != nil {
@@ -1460,15 +1460,33 @@ func TestSyncSendFileLongRangeRefused(t *testing.T) {
 		}
 		defer f.Close()
 		w.Header().Set("Content-Length", fmt.Sprint(size))
-		n, err := w.SendFile(f, 0, size)
-		if n != 0 {
-			err = fmt.Errorf("SendFile sent %d bytes of a refused range", n)
+		n, err1 := w.SendFile(f, 0, size)
+		if err1 == nil && n != size {
+			err1 = fmt.Errorf("SendFile = %d, want %d", n, size)
 		}
-		sendErr <- err
-		_, _ = io.Copy(w, f)
+		// While the 8 MiB file is queued under the 64 KiB limit, a follow-up
+		// SendFile must be refused with ErrOutboundOverflow.
+		_, err2 := w.SendFile(f, 0, 1)
+		resCh <- [2]error{err1, err2}
 	})
-	_, addr := startServerOf(t, h, Options{}, uio.WithLayers(uio.PassThroughLayer))
-	c, br := dial(t, addr)
+	srv := NewServer(Options{Handler: h})
+	srv.Events().MaxOutboundBuffered = 64 << 10
+	go func() { _ = srv.Serve() }()
+	t.Cleanup(func() { _ = srv.Close() })
+	var ln uio.Listener
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var err error
+		ln, err = srv.Listen("127.0.0.1:0", uio.WithLayers(uio.PassThroughLayer))
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Listen: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	c, br := dial(t, ln.Addr().String())
 	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
 	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
 	resp := readResp(t, br, "GET")
@@ -1476,8 +1494,12 @@ func TestSyncSendFileLongRangeRefused(t *testing.T) {
 	if err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("response: %d bytes, %v", len(got), err)
 	}
-	if err := <-sendErr; !errors.Is(err, uio.ErrOutboundOverflow) {
-		t.Fatalf("SendFile on the turn: %v, want ErrOutboundOverflow", err)
+	res := <-resCh
+	if res[0] != nil {
+		t.Fatalf("first SendFile on the turn: %v, want nil", res[0])
+	}
+	if !errors.Is(res[1], uio.ErrOutboundOverflow) {
+		t.Fatalf("second SendFile on full queue: %v, want ErrOutboundOverflow", res[1])
 	}
 }
 

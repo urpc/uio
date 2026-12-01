@@ -81,7 +81,17 @@ func (l *layerNode) endClose(cause error, graceful, fromAbove bool) error {
 
 // runClosePlan walks a close a layer or Handler began, on the turn, once.
 func (c *stack) runClosePlan() {
-	plan := c.closePlan.Swap(nil)
+	plan := c.closePlan.Load()
+	if plan == nil || c.noLayerCalls() {
+		return
+	}
+	if plan.graceful && c.filePumps.Load() > 0 {
+		// Graceful close waits for queued SendFile ranges to drain before
+		// running OnClosing hooks and closing the socket.
+		c.requestTurn()
+		return
+	}
+	plan = c.closePlan.Swap(nil)
 	if plan == nil || c.noLayerCalls() {
 		return
 	}
@@ -159,12 +169,12 @@ func (l *layerNode) shutDown() (bool, error) {
 			return true, net.ErrClosed
 		}
 		ctx := layerCtx{l}
-		if l.ops.held != nil && l.ops.held(ctx) > 0 {
-			// Held bytes the layer cannot send yet: published again
-			// before the look that may see them gone, so a report of
-			// their leaving finds the end either way.
+		if (l.ops.held != nil && l.ops.held(ctx) > 0) || l.queuedFileBytes() > 0 {
+			// Held bytes or queued SendFile ranges not yet sent below:
+			// publish again before rechecking so a drain that finishes
+			// concurrently still finds shutPending.
 			l.shutPending.Store(true)
-			if l.ops.held(ctx) > 0 {
+			if (l.ops.held != nil && l.ops.held(ctx) > 0) || l.queuedFileBytes() > 0 {
 				return false, nil
 			}
 			continue

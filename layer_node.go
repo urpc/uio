@@ -72,6 +72,7 @@ type layerNode struct {
 	writeControlAccess
 	readControl  atomic.Pointer[readcontrol.Control]  // this node's delivered input consumer gate
 	writeControl atomic.Pointer[writecontrol.Control] // optional write-progress watchers
+	files        atomic.Pointer[layerFileQueue]       // lazy SendFile range queue; nil unless used
 	stack        *stack
 	index        int
 	lower        Conn
@@ -437,8 +438,11 @@ func (l *layerNode) OutboundBuffered() int {
 	// byte twice is safe for admission and completion checks; a hole is
 	// not. The recursion into lower reads its own hold first the same way.
 	held := 0
+	if fq := l.files.Load(); fq != nil {
+		held += clampInt64ToInt(fq.pending.Load())
+	}
 	if l.ops.held != nil && !l.stack.closedStack() {
-		held = l.ops.held(layerCtx{l})
+		held += l.ops.held(layerCtx{l})
 	}
 	return held + l.lower.OutboundBuffered()
 }
@@ -495,7 +499,13 @@ func (l *layerNode) Write(p []byte) (int, error) {
 	if err := l.enter(len(p)); err != nil {
 		return 0, err
 	}
-	n, err := l.conn.OnWrite(layerCtx{l}, p)
+	var n int
+	var err error
+	if fq := l.files.Load(); fq != nil && fq.tryAppendBytes(p) {
+		n = len(p)
+	} else {
+		n, err = l.conn.OnWrite(layerCtx{l}, p)
+	}
 	if err != nil && l.isTop() {
 		l.stack.noteRefused(err)
 	}
@@ -518,7 +528,9 @@ func (l *layerNode) Writev(vec [][]byte) (int, error) {
 	}
 	var n int
 	var err error
-	if len(vec) == 1 {
+	if fq := l.files.Load(); fq != nil && fq.tryAppendVec(vec) {
+		n = size
+	} else if len(vec) == 1 {
 		n, err = l.conn.OnWrite(layerCtx{l}, vec[0])
 	} else if _, transparent := l.conn.(passThroughHandler); transparent && len(vec) > 1 &&
 		(l.index > 0 || !l.stack.packetBottom) {
@@ -619,7 +631,13 @@ func (l *layerNode) WriteOwned(buffer *Buffer) (int, error) {
 			}
 			return 0, err
 		}
-		n, err := l.lower.WriteOwned(buffer)
+		var n int
+		var err error
+		if fq := l.files.Load(); fq != nil && fq.tryAppendOwned(buffer) {
+			n = size
+		} else {
+			n, err = l.lower.WriteOwned(buffer)
+		}
 		if err != nil && l.isTop() {
 			l.stack.noteRefused(err)
 		}

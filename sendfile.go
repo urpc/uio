@@ -57,11 +57,15 @@ const (
 // that follow it are refused with ErrOutboundOverflow while the queue is full.
 // A file sendfile(2) cannot serve is read instead.
 //
-// On layered and portable stdio connections, on platforms without sendfile(2),
-// and for files fstat does not size, SendFile reads the range into pooled
-// buffers and queues them before it returns. It reads no more than the queue
-// has room for under MaxOutboundBuffered, or 4 MiB without a limit, and refuses
-// a longer range with ErrOutboundOverflow before queueing anything.
+// On layered and portable stdio connections, regular files are likewise
+// admitted whole while the queue is under MaxOutboundBuffered, duplicating
+// the file descriptor/handle and streaming in pooled 32 KiB chunks in FIFO
+// order with surrounding writes so memory stays bounded regardless of file
+// size. Short ranges (up to 16 KiB) and files fstat does not size (synthetic
+// file systems or non-regular files) are read into pooled buffers before
+// SendFile returns, bounded by the queue room under MaxOutboundBuffered (or
+// 4 MiB without a limit), refusing a longer unsized range with
+// ErrOutboundOverflow before queueing anything.
 func SendFile(conn Lower, file *os.File, offset, count int64) (int64, error) {
 	if conn == nil {
 		return 0, ErrUnsupported
@@ -70,8 +74,11 @@ func SendFile(conn Lower, file *os.File, offset, count int64) (int64, error) {
 	if sl, ok := base.(socketLower); ok {
 		base = sl.Conn
 	}
-	if fdc, ok := base.(*fdConn); ok {
-		return fdc.sendFile(file, offset, count)
+	switch c := base.(type) {
+	case *fdConn:
+		return c.sendFile(file, offset, count)
+	case *layerNode:
+		return c.sendFile(file, offset, count)
 	}
 	return sendFileUserspace(base, file, offset, count)
 }

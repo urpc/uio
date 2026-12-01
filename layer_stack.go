@@ -190,6 +190,8 @@ type stack struct {
 	// shutsPending counts the layers whose CloseWrite has not passed below
 	// yet; see shutDown.
 	shutsPending atomic.Int32
+	// filePumps counts layers that currently hold queued SendFile ranges.
+	filePumps atomic.Int32
 
 	// turnPhase tracks the turn lifecycle: turnIdle outside a turn, turnActive
 	// while layer/handler callbacks run (DeferTurnFlush / InOwnTurn may return
@@ -253,6 +255,21 @@ func (c *stack) turn() error {
 		// anyone's, and kept it would grow for as long as the queue takes
 		// to drain. A close a layer began for itself walks here.
 		_, _ = c.socket.Discard(c.socket.InboundBuffered())
+		if c.filePumps.Load() > 0 && c.state.Load()&stackPhaseMask == stackDraining {
+			c.enterTurnOwner()
+			more, err := c.pumpFiles()
+			c.runTurnEnds()
+			c.leaveTurnOwner()
+			if err != nil {
+				return c.failTurn(err)
+			}
+			if c.filePumps.Load() > 0 {
+				if more {
+					c.requestTurn()
+				}
+				return nil
+			}
+		}
 		c.runClosePlan()
 		c.settle()
 		return nil
@@ -269,7 +286,20 @@ func (c *stack) turn() error {
 		c.leaveTurnOwner() // the failed callback is the last this turn runs
 		return c.failTurn(err)
 	}
+	pumpMore := false
+	if c.filePumps.Load() > 0 && (!c.over() || c.state.Load()&stackPhaseMask == stackDraining) {
+		var perr error
+		pumpMore, perr = c.pumpFiles()
+		if perr != nil {
+			c.releaseEmptyDeliveries()
+			c.leaveTurnOwner()
+			return c.failTurn(perr)
+		}
+	}
 	c.finishTurn()
+	if pumpMore {
+		c.requestTurn()
+	}
 	return nil
 }
 
@@ -489,6 +519,9 @@ func (c *stack) enableWriteWatch() {
 func (c *stack) notifyWrite(sent int) {
 	if c.closedStack() {
 		return
+	}
+	if c.filePumps.Load() > 0 {
+		c.requestTurn()
 	}
 	for _, layer := range c.layers {
 		if ctrl := layer.writeControl.Load(); ctrl != nil {
@@ -946,9 +979,10 @@ func (c *stack) closed(err error) {
 		layer.conn.OnClose(layerCtx{layer}, err)
 	}
 	// The callbacks have read what they will; an app holding the closed Conn
-	// must not keep the delivered buffers alive with it.
+	// must not keep the delivered buffers or queued file descriptors alive.
 	for _, layer := range c.layers {
 		layer.releaseDelivery()
+		layer.closeFiles()
 	}
 	if probe := c.probe.Swap(nil); probe != nil {
 		cause := err
@@ -967,7 +1001,7 @@ func (c *stack) topConn() Conn { return c.layers[len(c.layers)-1] }
 // queued is what the connection still has to send: the socket's queue and
 // what the layers hold.
 func (c *stack) queued() int {
-	if c.holders {
+	if c.holders || c.filePumps.Load() > 0 {
 		return c.topConn().OutboundBuffered()
 	}
 	return c.socket.OutboundBuffered()

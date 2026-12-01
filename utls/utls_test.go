@@ -1218,3 +1218,110 @@ func TestPostCloseNotifyTrailingBytesDoNotAccumulatePending(t *testing.T) {
 	}
 	_ = srvConn.Close()
 }
+
+// SendFile streams a regular file much larger than MaxOutboundBuffered over
+// TLS without failing or corrupting record framing, keeping FIFO order with
+// writes before/after it and draining cleanly through Close and CloseWrite.
+func TestSendFileLargeOverTLS(t *testing.T) {
+	srvCfg, cliCfg := testConfigs(t)
+	const fileSize = 2 << 20
+	payload := make([]byte, fileSize)
+	for i := range payload {
+		payload[i] = byte(i*31 + 7)
+	}
+	path := t.TempDir() + "/large.bin"
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prefix := []byte("TLS-PREFIX:")
+	suffix := []byte(":TLS-SUFFIX")
+
+	for _, useCloseWrite := range []bool{false, true} {
+		name := "graceful-close"
+		if useCloseWrite {
+			name = "close-write-with-trailing"
+		}
+		t.Run(name, func(t *testing.T) {
+			started := make(chan struct{})
+			var ln uio.Listener
+			var listenErr error
+			srvEvents := &uio.Events{
+				AllowHalfOpen:       useCloseWrite,
+				MaxOutboundBuffered: 64 << 10,
+			}
+			if useCloseWrite {
+				// Leave room so trailing Write queues behind SendFile cleanly.
+				srvEvents.MaxOutboundBuffered = 0
+			}
+			srvEvents.Hooks = uio.FuncHandler{
+				Start: func(ev *uio.Events) {
+					ln, listenErr = ev.Listen("tcp://127.0.0.1:0",
+						uio.WithLayers(ServerLayer(LayerOptions{TLSConfig: srvCfg})))
+					close(started)
+				},
+			}
+			srvEvents.Handler = uio.FuncHandler{
+				Read: func(c uio.Conn) error {
+					if c.InboundBuffered() == 0 {
+						return nil
+					}
+					_, _ = c.Discard(-1)
+					if _, err := c.Write(prefix); err != nil {
+						return err
+					}
+					f, err := os.Open(path)
+					if err != nil {
+						return err
+					}
+					n, err := uio.SendFile(c, f, 0, -1)
+					_ = f.Close()
+					if err != nil || n != int64(len(payload)) {
+						t.Errorf("SendFile over TLS = (%d, %v), want (%d, nil)", n, err, len(payload))
+						return err
+					}
+					if useCloseWrite {
+						if _, err := c.Write(suffix); err != nil {
+							return err
+						}
+						return c.CloseWrite()
+					}
+					return c.Close()
+				},
+			}
+			done := make(chan error, 1)
+			go func() { done <- srvEvents.Serve() }()
+			t.Cleanup(func() {
+				_ = srvEvents.Close(nil)
+				<-done
+			})
+			<-started
+			if listenErr != nil {
+				t.Fatal(listenErr)
+			}
+			defer ln.Close()
+
+			cli, err := tls.DialWithDialer(&net.Dialer{Timeout: testWait}, "tcp", ln.Addr().String(), cliCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cli.Close()
+			_ = cli.SetDeadline(time.Now().Add(20 * time.Second))
+			if _, err := cli.Write([]byte("go")); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(cli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := make([]byte, 0, len(prefix)+len(payload)+len(suffix))
+			want = append(want, prefix...)
+			want = append(want, payload...)
+			if useCloseWrite {
+				want = append(want, suffix...)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%s: got %d bytes, want %d bytes", name, len(got), len(want))
+			}
+		})
+	}
+}

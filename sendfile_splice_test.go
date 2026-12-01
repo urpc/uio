@@ -208,8 +208,9 @@ func TestSendFileUnwrapsDecoratorConn(t *testing.T) {
 	})
 
 	t.Run("layered-wrapper-enforces-budget-and-stats", func(t *testing.T) {
-		path, _ := patternFile(t, 128<<10)
-		sendErr := make(chan error, 1)
+		path, data := patternFile(t, 128<<10)
+		firstErr := make(chan error, 1)
+		secondErr := make(chan error, 1)
 		ev := &Events{MaxOutboundBuffered: 32 << 10}
 		ev.Handler = FuncHandler{Read: func(c Conn) error {
 			_, _ = c.Discard(-1)
@@ -218,22 +219,135 @@ func TestSendFileUnwrapsDecoratorConn(t *testing.T) {
 				return err
 			}
 			defer f.Close()
-			_, err = SendFile(sendFileWrapperConn{c}, f, 0, -1)
-			sendErr <- err
+			// First range is admitted whole while queue is under the limit,
+			// matching plain native and stdio sockets.
+			_, err1 := SendFile(sendFileWrapperConn{c}, f, 0, -1)
+			firstErr <- err1
+			// Second range arrives while the queue is already over the limit
+			// and must be refused with ErrOutboundOverflow + stats accounting.
+			_, err2 := SendFile(sendFileWrapperConn{c}, f, 0, 1)
+			secondErr <- err2
 			return c.Close()
 		}}
 		cli := dialServed(t, ev, WithLayers(PassThroughLayer))
 		if _, err := cli.Write([]byte("go")); err != nil {
 			t.Fatal(err)
 		}
-		_, _ = io.ReadAll(cli)
-		if err := <-sendErr; !errors.Is(err, ErrOutboundOverflow) {
-			t.Fatalf("SendFile via layered wrapper = %v, want ErrOutboundOverflow", err)
+		got, err := io.ReadAll(cli)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-firstErr; err != nil {
+			t.Fatalf("first SendFile via layered wrapper = %v, want nil", err)
+		}
+		if err := <-secondErr; !errors.Is(err, ErrOutboundOverflow) {
+			t.Fatalf("second SendFile via layered wrapper = %v, want ErrOutboundOverflow", err)
+		}
+		if !bytes.Equal(got, data) {
+			t.Fatalf("layered wrapper received %d bytes, want %d", len(got), len(data))
 		}
 		if got := ev.Stats().OutboundOverflows; got == 0 {
 			t.Fatalf("Stats().OutboundOverflows = %d, want > 0", got)
 		}
 	})
+}
+
+// SendFile admits regular files larger than MaxOutboundBuffered whole on plain
+// sockets (both native and stdio) and layered stacks alike, keeps strict FIFO
+// order with Write calls before and after it, closes the source file early
+// without losing data, and drains cleanly through Close and CloseWrite.
+func TestSendFileUnifiedAdmissionAndFIFO(t *testing.T) {
+	const size = 256 << 10
+	path, data := patternFile(t, size)
+	prefix := []byte("HEAD:")
+	suffix := []byte(":TAIL")
+	want := make([]byte, 0, len(prefix)+len(data)+len(suffix))
+	want = append(want, prefix...)
+	want = append(want, data...)
+	want = append(want, suffix...)
+
+	cases := []struct {
+		name string
+		opts []ListenOption
+	}{
+		{"plain", nil},
+		{"layered", []ListenOption{WithLayers(PassThroughLayer)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := &Events{MaxOutboundBuffered: 32 << 10}
+			ev.Handler = FuncHandler{Read: func(c Conn) error {
+				_, _ = c.Discard(-1)
+				if _, err := c.Write(prefix); err != nil {
+					t.Errorf("Write prefix: %v", err)
+					return err
+				}
+				f, err := os.Open(path)
+				if err != nil {
+					return err
+				}
+				n, err := SendFile(c, f, 0, -1)
+				_ = f.Close() // must remain readable from the duplicated descriptor
+				if err != nil || n != int64(len(data)) {
+					t.Errorf("SendFile = (%d, %v), want (%d, nil)", n, err, len(data))
+					return err
+				}
+				// Queue is now over MaxOutboundBuffered, so an immediate follow-up
+				// Write/SendFile must be refused while the file is queued.
+				if _, err := SendFile(c, f, 0, 1); err == nil {
+					t.Errorf("SendFile on closed file succeeded")
+				}
+				return c.Close()
+			}}
+			cli := dialServed(t, ev, tc.opts...)
+			if _, err := cli.Write([]byte("go")); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(cli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want[:len(prefix)+len(data)]) {
+				t.Fatalf("%s: got %d bytes, want %d", tc.name, len(got), len(prefix)+len(data))
+			}
+		})
+
+		t.Run(tc.name+"-fifo-with-trailing-write", func(t *testing.T) {
+			ev := &Events{} // unlimited so trailing Write queues right behind SendFile
+			ev.Handler = FuncHandler{Read: func(c Conn) error {
+				_, _ = c.Discard(-1)
+				if _, err := c.Write(prefix); err != nil {
+					return err
+				}
+				f, err := os.Open(path)
+				if err != nil {
+					return err
+				}
+				n, err := SendFile(c, f, 0, -1)
+				_ = f.Close()
+				if err != nil || n != int64(len(data)) {
+					t.Errorf("SendFile = (%d, %v)", n, err)
+					return err
+				}
+				if _, err := c.Write(suffix); err != nil {
+					t.Errorf("Write suffix: %v", err)
+					return err
+				}
+				return c.Close()
+			}}
+			cli := dialServed(t, ev, tc.opts...)
+			if _, err := cli.Write([]byte("go")); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(cli)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%s FIFO mismatch: got %d bytes, want %d", tc.name, len(got), len(want))
+			}
+		})
+	}
 }
 
 

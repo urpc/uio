@@ -20,6 +20,7 @@ package uio
 
 import (
 	"io"
+	"math"
 	"net"
 	"os"
 	"sync"
@@ -52,10 +53,13 @@ type fdConn struct {
 	closeDelivered int32
 	err            error
 	mux            sync.Mutex
-	outbound       bytebuf.CompositeBuffer
-	writeMu        sync.Mutex // keeps close cleanup from racing the detached write batch
-	writeBatch     bytebuf.CompositeBuffer
-	writeBytes     int
+	outbound              bytebuf.CompositeBuffer
+	outboundFiles         stdFileQueue // lazy queued SendFile ranges (FIFO behind outbound)
+	outboundFileBytes     int64        // remaining bytes across outboundFiles
+	outboundTrailingBytes int64        // bytes queued in trailing buffers of outboundFiles
+	writeMu               sync.Mutex   // keeps close cleanup from racing the detached write batch
+	writeBatch            bytebuf.CompositeBuffer
+	writeBytes            int
 	writeBurst     bool // an output burst is in flight; its first piece is small to arm a write deadline. Guarded by mux.
 	closing        atomic.Bool
 	callbackMu     sync.Mutex // serializes OnOpen, OnRead, Wake, and OnClose
@@ -154,7 +158,11 @@ func (fc *fdConn) IsClosed() bool { return atomic.LoadInt32(&fc.closed) != 0 }
 func (fc *fdConn) OutboundBuffered() int {
 	fc.mux.Lock()
 	defer fc.mux.Unlock()
-	return fc.outbound.Len() + fc.writeBytes
+	q := fc.queuedBytesLocked()
+	if q > int64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(q)
 }
 
 func (fc *fdConn) isClosing() bool { return fc.closing.Load() || fc.IsClosed() }

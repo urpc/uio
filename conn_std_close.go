@@ -84,7 +84,7 @@ func (fc *fdConn) closeGracefully(cause error) error {
 	}
 	fc.drainCause = cause
 	fc.drainWait = lingerTimeout
-	queued := fc.outbound.Len() + fc.writeBytes
+	queued := fc.queuedBytesLocked()
 	if queued > 0 {
 		fc.drainTimer = time.AfterFunc(fc.drainWait, fc.finishDrain)
 	}
@@ -291,12 +291,16 @@ func (fc *fdConn) closeDescriptor() {
 	fc.outbound.Reset()
 	fc.writeBatch.Reset()
 	fc.writeBytes = 0
+	closeFiles := fc.resetOutboundFilesLocked()
 	if fc.drainTimer != nil {
 		fc.drainTimer.Stop()
 		fc.drainTimer = nil
 	}
 	fc.mux.Unlock()
 	fc.writeMu.Unlock()
+	for _, f := range closeFiles {
+		_ = f.Close()
+	}
 }
 
 func (fc *fdConn) scheduleCloseCallback(err error) {
@@ -395,7 +399,7 @@ func (fc *fdConn) shutWriteIfDrained() error {
 		fc.mux.Unlock()
 		return nil
 	}
-	ready := fc.writeShut && fc.outbound.Len() == 0 && fc.writeBytes == 0
+	ready := fc.writeShut && fc.queuedBytesLocked() == 0
 	fc.mux.Unlock()
 	if !ready {
 		return nil

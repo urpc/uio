@@ -51,11 +51,12 @@ type ResponseWriter interface {
 	Flush() error
 	Status() int
 	// SendFile writes a file region, with sendfile(2) on a plain native
-	// socket; a handler on the Executor first waits for room, as in Write. A
-	// layered or stdio connection reads the region into memory instead: there
-	// a region longer than 4 MiB goes in pieces as the connection drains from
-	// a handler on the Executor, and is refused with uio.ErrOutboundOverflow,
-	// before anything is sent, from the turn or a deferred completer.
+	// socket and lazy pooled chunk streaming on layered or stdio connections;
+	// regular files are admitted whole while the queue is under
+	// MaxOutboundBuffered, and a handler on the Executor waits for room as in
+	// Write. Unsized/synthetic files longer than the queue room stream in
+	// pieces from a handler on the Executor and fail with
+	// uio.ErrOutboundOverflow from the turn or a deferred completer.
 	SendFile(file *os.File, offset, count int64) (int64, error)
 	// WriteShared writes a shared read-only buffer zero-copy. A handler on the
 	// Executor waits in it as in Write.
@@ -288,11 +289,11 @@ func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, er
 		}
 	}
 	n, err := uio.SendFile(w.conn, file, offset, count)
-	if w.gate != nil && n == 0 && errors.Is(err, uio.ErrOutboundOverflow) {
-		// A layered or stdio connection reads the range into memory and
-		// refuses one longer than its queue has room for: an async handler
-		// can wait for room, so the range goes in pieces.
-		return w.sendFilePieces(file, offset, count)
+	if w.gate != nil && n == 0 && count < 0 && errors.Is(err, uio.ErrOutboundOverflow) {
+		// An unsized or synthetic file (whose length fstat cannot report)
+		// cannot be lazily ranged and exceeds the queue room: an async
+		// handler waits for room and streams it in pieces.
+		return w.sendFileStreamPieces(file, offset)
 	}
 	w.wrote += n
 	return n, err
@@ -360,50 +361,6 @@ func fileOf(r io.Reader) (*os.File, *io.LimitedReader) {
 type responseWriterOnly struct{ io.Writer }
 
 var _ io.ReaderFrom = (*responseWriter)(nil)
-
-// sendFilePieces sends a range in pieces of half the gate's window, each once
-// the connection's output has room for it. offset and count keep SendFile's
-// meanings: a negative offset starts at the file's position and advances it, a
-// negative count runs to the end of the file (including synthetic files whose
-// fstat size is zero).
-func (w *responseWriter) sendFilePieces(file *os.File, offset, count int64) (int64, error) {
-	if count < 0 {
-		st, err := file.Stat()
-		if err != nil {
-			return 0, err
-		}
-		if !st.Mode().IsRegular() || st.Size() == 0 {
-			return w.sendFileStreamPieces(file, offset)
-		}
-		from := offset
-		if from < 0 {
-			if from, err = file.Seek(0, io.SeekCurrent); err != nil {
-				return 0, err
-			}
-		}
-		count = max(st.Size()-from, 0)
-	}
-	var sent int64
-	for sent < count {
-		piece := min(count-sent, int64(w.gate.piece()))
-		if err := w.gate.wait(w.conn, int(piece)); err != nil {
-			w.wrote += sent
-			return sent, err
-		}
-		at := offset
-		if at >= 0 {
-			at += sent
-		}
-		k, err := uio.SendFile(w.conn, file, at, piece)
-		sent += k
-		if err != nil {
-			w.wrote += sent
-			return sent, err
-		}
-	}
-	w.wrote += sent
-	return sent, nil
-}
 
 // sendFileStreamPieces reads an unsized or synthetic file to EOF in gated
 // pooled pieces, keeping SendFile's offset/seek contract.

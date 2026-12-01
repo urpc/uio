@@ -93,11 +93,11 @@ func (fc *fdConn) Write(p []byte) (n int, err error) {
 		fc.mux.Unlock()
 		return 0, net.ErrClosed
 	}
-	if limit := fc.payloadLimit(); limit > 0 && fc.outbound.Len()+fc.writeBytes > limit-len(p) {
+	if limit := fc.payloadLimit(); limit > 0 && fc.queuedBytesLocked() > int64(limit-len(p)) {
 		fc.mux.Unlock()
 		return 0, fc.errOutboundOverflow()
 	}
-	n = fc.outbound.WriteCoalesced(p, fc.coalesceBlockSize())
+	n = fc.outWriteCoalescedLocked(p)
 	fc.mux.Unlock()
 
 	select {
@@ -222,13 +222,13 @@ func (fc *fdConn) Writev(vec [][]byte) (n int, err error) {
 			releaseStdBuffers(owned)
 			return 0, net.ErrClosed
 		}
-		if limit := fc.payloadLimit(); limit > 0 && fc.outbound.Len()+fc.writeBytes > limit-total {
+		if limit := fc.payloadLimit(); limit > 0 && fc.queuedBytesLocked() > int64(limit-total) {
 			fc.mux.Unlock()
 			releaseStdBuffers(owned)
 			return 0, fc.errOutboundOverflow()
 		}
 		for _, buffer := range owned {
-			fc.outbound.AppendOwned(buffer)
+			fc.outAppendOwnedLocked(buffer)
 		}
 		fc.mux.Unlock()
 		select {
@@ -242,11 +242,11 @@ func (fc *fdConn) Writev(vec [][]byte) (n int, err error) {
 		fc.mux.Unlock()
 		return 0, net.ErrClosed
 	}
-	if limit := fc.payloadLimit(); limit > 0 && fc.outbound.Len()+fc.writeBytes > limit-total {
+	if limit := fc.payloadLimit(); limit > 0 && fc.queuedBytesLocked() > int64(limit-total) {
 		fc.mux.Unlock()
 		return 0, fc.errOutboundOverflow()
 	}
-	n = fc.outbound.WritevCoalesced(vec, fc.coalesceBlockSize())
+	n = fc.outWritevCoalescedLocked(vec)
 	fc.mux.Unlock()
 
 	select {
@@ -281,12 +281,12 @@ func (fc *fdConn) WriteOwned(owned *Buffer) (n int, err error) {
 		bytebuf.ReleaseBuffer(owned)
 		return 0, net.ErrClosed
 	}
-	if limit := fc.payloadLimit(); limit > 0 && fc.outbound.Len()+fc.writeBytes > limit-size {
+	if limit := fc.payloadLimit(); limit > 0 && fc.queuedBytesLocked() > int64(limit-size) {
 		fc.mux.Unlock()
 		// An overflowed buffer was never accepted, so it remains the caller's.
 		return 0, fc.errOutboundOverflow()
 	}
-	fc.outbound.AppendOwned(owned)
+	fc.outAppendOwnedLocked(owned)
 	fc.mux.Unlock()
 
 	select {
@@ -356,89 +356,108 @@ func (fc *fdConn) drainOutbound() error {
 	fc.writeMu.Lock()
 	defer fc.writeMu.Unlock()
 
-	fc.mux.Lock()
-	if fc.isClosing() {
-		fc.mux.Unlock()
-		return net.ErrClosed
-	}
-	fc.writeBytes = fc.outbound.Len()
-	if fc.writeBytes == 0 {
-		fc.writeBurst = false // the queue drained: the next burst arms its deadline afresh
-		fc.mux.Unlock()
-		if fc.draining.Load() {
-			// A graceful close waits for an empty queue; the writer just
-			// found one, or drained the last of it elsewhere.
-			fc.finishDrain()
-		}
-		return nil
-	}
-	// The first piece of a burst is small so it reports — and arms a write
-	// deadline — before a stalled peer can block the writer; once the burst is
-	// under way the pieces are large, for throughput. The detached batch is
-	// immutable while producers append to a fresh buffer.
-	piece := stdWritePiece
-	if !fc.writeBurst {
-		piece = stdWriteFirstPiece
-		fc.writeBurst = true
-	}
-	fc.outbound, fc.writeBatch = fc.writeBatch, fc.outbound
-	fc.mux.Unlock()
-
-	var writeErr error
-	for !fc.writeBatch.Empty() {
-		buffers, size := fc.writeBatch.PeekVecN(scratch.vec[:], len(scratch.vec))
-		vec := buffers
-		if size > piece {
-			// Trim the vector to one piece; the rest waits for the next call.
-			size = piece
-			left := piece
-			for i, b := range buffers {
-				if len(b) >= left {
-					vec = buffers[:i+1]
-					vec[i] = b[:left]
-					break
-				}
-				left -= len(b)
-			}
-		}
-		piece = stdWritePiece
-		scratch.bufs = vec
-		written, err := scratch.bufs.WriteTo(fc.conn)
-		clear(buffers)
-		if written > 0 {
-			n := int(written)
-			fc.writeBatch.Discard(n)
-			fc.mux.Lock()
-			fc.writeBytes -= n
-			if fc.draining.Load() && fc.drainTimer != nil {
-				// A drain's queue is moving: its bound starts over, as the
-				// native backend's does when bytes leave the socket.
-				fc.drainTimer.Reset(fc.drainWait)
-			}
+	for {
+		fc.mux.Lock()
+		if fc.isClosing() {
 			fc.mux.Unlock()
-			fc.events().onSocketBytesWrite(fc, n)
+			return net.ErrClosed
 		}
-		if err != nil {
-			writeErr = err
-			break
+		fc.writeBytes = fc.outbound.Len()
+		if fc.writeBytes == 0 {
+			if fc.outboundFiles.len() > 0 {
+				fc.writeBurst = true
+				fc.mux.Unlock()
+				if err := fc.drainFrontFile(); err != nil {
+					return err
+				}
+				continue
+			}
+			fc.writeBurst = false // the queue drained: the next burst arms its deadline afresh
+			emptyDrain := fc.draining.Load()
+			fc.mux.Unlock()
+			if emptyDrain {
+				// A graceful close waits for an empty queue; the writer just
+				// found one, or drained the last of it elsewhere.
+				fc.finishDrain()
+			}
+			return nil
 		}
-		if written < int64(size) {
-			writeErr = io.ErrShortWrite
-			break
+		// The first piece of a burst is small so it reports — and arms a write
+		// deadline — before a stalled peer can block the writer; once the burst is
+		// under way the pieces are large, for throughput. The detached batch is
+		// immutable while producers append to a fresh buffer.
+		piece := stdWritePiece
+		if !fc.writeBurst {
+			piece = stdWriteFirstPiece
+			fc.writeBurst = true
+		}
+		fc.outbound, fc.writeBatch = fc.writeBatch, fc.outbound
+		fc.mux.Unlock()
+
+		var writeErr error
+		for !fc.writeBatch.Empty() {
+			buffers, size := fc.writeBatch.PeekVecN(scratch.vec[:], len(scratch.vec))
+			vec := buffers
+			if size > piece {
+				// Trim the vector to one piece; the rest waits for the next call.
+				size = piece
+				left := piece
+				for i, b := range buffers {
+					if len(b) >= left {
+						vec = buffers[:i+1]
+						vec[i] = b[:left]
+						break
+					}
+					left -= len(b)
+				}
+			}
+			piece = stdWritePiece
+			scratch.bufs = vec
+			written, err := scratch.bufs.WriteTo(fc.conn)
+			clear(buffers)
+			if written > 0 {
+				n := int(written)
+				fc.writeBatch.Discard(n)
+				fc.mux.Lock()
+				fc.writeBytes -= n
+				if fc.draining.Load() && fc.drainTimer != nil {
+					// A drain's queue is moving: its bound starts over, as the
+					// native backend's does when bytes leave the socket.
+					fc.drainTimer.Reset(fc.drainWait)
+				}
+				fc.mux.Unlock()
+				fc.events().onSocketBytesWrite(fc, n)
+			}
+			if err != nil {
+				writeErr = err
+				break
+			}
+			if written < int64(size) {
+				writeErr = io.ErrShortWrite
+				break
+			}
+		}
+		fc.writeBatch.Reset()
+		fc.mux.Lock()
+		fc.writeBytes = 0
+		if writeErr != nil {
+			fc.mux.Unlock()
+			return writeErr
+		}
+		more := fc.queuedBytesLocked() > 0
+		if !more {
+			fc.writeBurst = false // nothing queued behind this batch: the burst ended
+		}
+		empty := fc.draining.Load() && !more
+		fc.mux.Unlock()
+		if empty {
+			// The writer drained everything queued: a graceful close's wait is
+			// over. Producers are refused while draining, so nothing follows.
+			fc.finishDrain()
+			return nil
+		}
+		if !more {
+			return nil
 		}
 	}
-	fc.writeBatch.Reset()
-	fc.mux.Lock()
-	fc.writeBytes = 0
-	if fc.outbound.Len() == 0 {
-		fc.writeBurst = false // nothing queued behind this batch: the burst ended
-	}
-	empty := fc.draining.Load() && fc.outbound.Len() == 0
-	fc.mux.Unlock()
-	if empty {
-		// The writer drained everything queued: a graceful close's wait is
-		// over. Producers are refused while draining, so nothing follows.
-		fc.finishDrain()
-	}
-	return writeErr
 }
