@@ -18,11 +18,16 @@ package uhttp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -268,5 +273,139 @@ func TestAdapterAbsoluteFormHost(t *testing.T) {
 	io.ReadAll(resp.Body)
 	if resp.Header.Get("X-Got-Host") != "real.example" {
 		t.Fatalf("Host=%q, want real.example (absolute-form authority wins)", resp.Header.Get("X-Got-Host"))
+	}
+}
+
+// AdaptHandler(http.FileServer) exercises httpRWAdapter.ReadFrom ->
+// responseWriter.ReadFrom -> SendFile for full files, Range 206, HEAD, empty
+// files, and chunked fallback when Content-Length is unset.
+func TestAdapterFileServerAndReadFrom(t *testing.T) {
+	dir := t.TempDir()
+	bigData := bytes.Repeat([]byte("uhttp-sendfile-readfrom-0123456789!"), 40000) // ~1.4 MiB
+	bigPath := filepath.Join(dir, "big.bin")
+	if err := os.WriteFile(bigPath, bigData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyPath := filepath.Join(dir, "empty.bin")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/files/", http.StripPrefix("/files/", http.FileServer(http.Dir(dir))))
+	mux.HandleFunc("/chunked", func(w http.ResponseWriter, r *http.Request) {
+		f, err := os.Open(bigPath)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		defer f.Close()
+		// No Content-Length -> chunked framing; ReadFrom must fall back cleanly to Write.
+		_, _ = io.CopyN(w, f, 4096)
+	})
+	mux.HandleFunc("/pipe", func(w http.ResponseWriter, r *http.Request) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		defer pr.Close()
+		go func() {
+			_, _ = pw.Write([]byte("pipe-body"))
+			_ = pw.Close()
+		}()
+		_, _ = io.Copy(w, pr)
+	})
+
+	addr := startServer(t, AdaptHandler(mux), Options{Executor: testExec})
+	client := &http.Client{Timeout: 10 * time.Second}
+	defer client.CloseIdleConnections()
+
+	// 1) Full file via http.FileServer (io.CopyN -> ReadFrom -> SendFile).
+	resp, err := client.Get("http://" + addr + "/files/big.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 || !bytes.Equal(got, bigData) {
+		t.Fatalf("full file: status=%d len=%d err=%v", resp.StatusCode, len(got), err)
+	}
+
+	// 2) Range request (206 Partial Content).
+	req, _ := http.NewRequest("GET", "http://"+addr+"/files/big.bin", nil)
+	req.Header.Set("Range", "bytes=1000-5095")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusPartialContent || !bytes.Equal(part, bigData[1000:5096]) {
+		t.Fatalf("range: status=%d len=%d err=%v", resp.StatusCode, len(part), err)
+	}
+
+	// 3) HEAD and empty file.
+	resp, err = client.Head("http://" + addr + "/files/big.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(headBody) != 0 || resp.ContentLength != int64(len(bigData)) {
+		t.Fatalf("HEAD: status=%d cl=%d body=%d", resp.StatusCode, resp.ContentLength, len(headBody))
+	}
+
+	resp, err = client.Get("http://" + addr + "/files/empty.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(emptyBody) != 0 {
+		t.Fatalf("empty: status=%d len=%d", resp.StatusCode, len(emptyBody))
+	}
+
+	// 4) Chunked fallback & non-regular *os.File (pipe) fallback.
+	resp, err = client.Get("http://" + addr + "/chunked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.Equal(chBody, bigData[:4096]) {
+		t.Fatalf("chunked fallback: status=%d len=%d", resp.StatusCode, len(chBody))
+	}
+
+	resp, err = client.Get("http://" + addr + "/pipe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(pipeBody) != "pipe-body" {
+		t.Fatalf("pipe fallback: status=%d body=%q", resp.StatusCode, pipeBody)
+	}
+
+	// 5) Native ResponseWriter concrete ReadFrom enforces Content-Length cap.
+	clErrCh := make(chan error, 1)
+	nativeAddr := startServer(t, HandlerFunc(func(w ResponseWriter, r *Request) {
+		f, err := os.Open(bigPath)
+		if err != nil {
+			clErrCh <- err
+			return
+		}
+		defer f.Close()
+		w.Header().Set("Content-Length", strconv.Itoa(100))
+		_, err = io.CopyN(w, f, 200)
+		clErrCh <- err
+	}), Options{})
+	resp, err = client.Get("http://" + nativeAddr + "/")
+	if err == nil {
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+	if err := <-clErrCh; !errors.Is(err, ErrContentLength) {
+		t.Fatalf("ReadFrom exceeding Content-Length = %v, want ErrContentLength", err)
 	}
 }

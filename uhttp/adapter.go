@@ -138,6 +138,21 @@ func (a *httpRWAdapter) Flush() {
 	_ = a.w.Flush()
 }
 
+// ReadFrom forwards to the underlying responseWriter's io.ReaderFrom so
+// net/http.ServeContent and http.FileServer fast-path regular files through
+// SendFile (sendfile(2) on plain native streams).
+func (a *httpRWAdapter) ReadFrom(r io.Reader) (int64, error) {
+	if !a.wroteHeader {
+		a.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := a.w.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(responseWriterOnly{a}, r)
+}
+
+var _ io.ReaderFrom = (*httpRWAdapter)(nil)
+
 // copyHeaders adds the accumulated http.Header into the native writer.
 func (a *httpRWAdapter) copyHeaders() {
 	for k, vs := range a.header {

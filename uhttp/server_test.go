@@ -616,3 +616,20 @@ func TestConnectTimeoutDefaultZeroAndPositive(t *testing.T) {
 		}
 	})
 }
+
+func TestSaturatingInboundLimit(t *testing.T) {
+	const maxInt = int(^uint(0) >> 1)
+	if got := saturatingInboundLimit(8<<20, 64<<10); got != (8<<20)+(64<<10) {
+		t.Fatalf("normal sum = %d, want %d", got, (8<<20)+(64<<10))
+	}
+	if got := saturatingInboundLimit(int64(maxInt), 64<<10); got != maxInt {
+		t.Fatalf("maxInt overflow = %d, want %d", got, maxInt)
+	}
+	if got := saturatingInboundLimit(1<<62, 64<<10); got != maxInt && int64(got) != (1<<62)+(64<<10) {
+		t.Fatalf("large 64-bit value = %d", got)
+	}
+	srv := NewServer(Options{MaxBodyBytes: int64(maxInt)})
+	if srv.Events().MaxInboundBuffered <= 0 {
+		t.Fatalf("MaxInboundBuffered overflowed: %d", srv.Events().MaxInboundBuffered)
+	}
+}

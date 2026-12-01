@@ -60,9 +60,19 @@ func NewServer(opts Options) *Server {
 		},
 		AllowHalfOpen:      opts.AllowHalfOpen,
 		ReadBufferSize:     opts.ReadBufferSize,
-		MaxInboundBuffered: int(opts.maxBodyBytes()) + opts.maxHeaderBytes(),
+		MaxInboundBuffered: saturatingInboundLimit(opts.maxBodyBytes(), opts.maxHeaderBytes()),
 	}
 	return s
+}
+
+// saturatingInboundLimit computes maxBody + maxHeader without overflowing int
+// on 32-bit platforms when MaxBodyBytes is configured to >= 2 GiB.
+func saturatingInboundLimit(maxBody int64, maxHeader int) int {
+	const maxInt = int64(int(^uint(0) >> 1))
+	if maxBody >= maxInt-int64(maxHeader) {
+		return int(maxInt)
+	}
+	return int(maxBody) + maxHeader
 }
 
 // Events is the underlying Events, an escape hatch for transport layers and

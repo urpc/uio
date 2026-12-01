@@ -298,6 +298,69 @@ func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, er
 	return n, err
 }
 
+// ReadFrom implements io.ReaderFrom on the concrete responseWriter (without
+// widening the public ResponseWriter interface) so io.CopyN / io.LimitReader
+// over regular *os.File sources — including net/http.ServeContent via
+// AdaptHandler — fast-path through SendFile when the response is not chunked.
+func (w *responseWriter) ReadFrom(r io.Reader) (int64, error) {
+	file, limit := fileOf(r)
+	if file == nil {
+		return io.Copy(responseWriterOnly{w}, r)
+	}
+	fi, err := file.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return io.Copy(responseWriterOnly{w}, r)
+	}
+	off, err := file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return io.Copy(responseWriterOnly{w}, r)
+	}
+	rem := fi.Size() - off
+	if rem <= 0 {
+		return 0, nil
+	}
+	want := rem
+	if limit != nil {
+		if limit.N <= 0 {
+			return 0, nil
+		}
+		if limit.N < want {
+			want = limit.N
+		}
+	}
+	if err := w.ensureHeader(); err != nil {
+		return 0, err
+	}
+	if w.noBody || w.chunked {
+		return io.Copy(responseWriterOnly{w}, r)
+	}
+	if w.hasCL && w.wrote+want > w.contentLen {
+		return 0, ErrContentLength
+	}
+	n, err := w.SendFile(file, -1, want)
+	if limit != nil {
+		limit.N -= n
+	}
+	return n, err
+}
+
+func fileOf(r io.Reader) (*os.File, *io.LimitedReader) {
+	switch v := r.(type) {
+	case *os.File:
+		return v, nil
+	case *io.LimitedReader:
+		if f, ok := v.R.(*os.File); ok {
+			return f, v
+		}
+	}
+	return nil, nil
+}
+
+// responseWriterOnly hides ReadFrom so fallback io.Copy writes through Write.
+type responseWriterOnly struct{ io.Writer }
+
+var _ io.ReaderFrom = (*responseWriter)(nil)
+
 // sendFilePieces sends a range in pieces of half the gate's window, each once
 // the connection's output has room for it. offset and count keep SendFile's
 // meanings: a negative offset starts at the file's position and advances it, a
