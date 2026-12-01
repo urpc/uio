@@ -50,8 +50,9 @@ type httpConn struct {
 	srv  *Server
 	conn uio.Conn
 
-	state connState
-	head  []byte // pooled head accumulation buffer
+	state          connState
+	head           []byte // pooled head accumulation buffer
+	pendingDiscard int    // zero-copy head bytes awaiting Discard once ServeHTTP finishes
 	// trailerBuf holds an inline chunked body's trailer fields, copied out of
 	// inbound so they outlive the read that ends the body.
 	trailerBuf []byte
@@ -243,12 +244,57 @@ func (hc *httpConn) onRead() error {
 	for !hc.closed && !hc.lingering {
 		switch hc.state {
 		case stateHead:
+			if len(hc.head) == 0 && hc.srv.opts.Executor == nil {
+				chunk := hc.conn.PeekChunk()
+				if len(chunk) == 0 {
+					hc.scheduleWake()
+					return nil
+				}
+				// Fast zero-copy single-pass parse for bodyless GET/HEAD
+				// requests that arrive complete in one chunk: skips the
+				// CRLFCRLF pre-scan and the copy into hc.head, discarding the
+				// head right after ServeHTTP returns (or at Hijack).
+				if isFastBodylessPrefix(chunk) {
+					if hc.deferDone.Load() {
+						hc.deferDone.Store(false)
+					}
+					hc.req.reset(hc.remote)
+					consumed, complete, err := tryParseHead(chunk, &hc.req, hc.lim)
+					if err != nil {
+						hc.handleParseError(err)
+						return nil
+					}
+					if complete {
+						hc.headSince = 0
+						if !hc.req.hasBody() {
+							hc.req.head = chunk[:consumed]
+							hc.pendingDiscard = consumed
+							hc.srv.stats.local().totalRequests.Add(1)
+							if err := hc.dispatch(); err != nil {
+								return nil
+							}
+							continue
+						}
+						// Rare GET/HEAD declaring a body: fall back to owned head buffer.
+						hc.head = append(hc.head[:0], chunk[:consumed]...)
+						_, _ = hc.conn.Discard(consumed)
+						if err := hc.startRequest(); err != nil {
+							return nil
+						}
+						continue
+					}
+				}
+			}
 			done, err := hc.accumulateHead()
 			if err != nil || !done {
 				if err == nil && hc.headSince == 0 && hc.lenHead() > 0 {
 					// A head's first bytes start its clock. A turn that
 					// brought none leaves the connection to the idle clock.
-					hc.headSince = time.Now().UnixNano()
+					if d := hc.srv.opts.headerTimeout(); d >= time.Second {
+						hc.headSince = coarseNowNano()
+					} else {
+						hc.headSince = time.Now().UnixNano()
+					}
 				}
 				hc.scheduleWake() // errored (lingering) or need more head bytes
 				return nil
@@ -261,7 +307,11 @@ func (hc *httpConn) onRead() error {
 			ready, err := hc.bodyReady()
 			if err != nil || !ready {
 				if err == nil && hc.bodySince == 0 {
-					hc.bodySince = time.Now().UnixNano()
+					if d := hc.srv.opts.bodyTimeout(); d >= time.Second {
+						hc.bodySince = coarseNowNano()
+					} else {
+						hc.bodySince = time.Now().UnixNano()
+					}
 				}
 				hc.scheduleWake() // errored (lingering) or need more body bytes
 				return nil
@@ -366,6 +416,58 @@ func indexHeadEnd(overlap, chunk []byte) int {
 var crlf2 = []byte("\r\n\r\n")
 var respContinue = []byte("HTTP/1.1 100 Continue\r\n\r\n")
 
+// isFastBodylessPrefix reports whether chunk begins with "GET " or "HEAD ",
+// the methods that overwhelmingly carry no request body and can parse directly
+// from the inbound chunk without copying into hc.head.
+func isFastBodylessPrefix(chunk []byte) bool {
+	if len(chunk) >= 4 && chunk[0] == 'G' && chunk[1] == 'E' && chunk[2] == 'T' && chunk[3] == ' ' {
+		return true
+	}
+	return len(chunk) >= 5 && chunk[0] == 'H' && chunk[1] == 'E' && chunk[2] == 'A' && chunk[3] == 'D' && chunk[4] == ' '
+}
+
+func (hc *httpConn) flushPendingDiscard() {
+	if hc.pendingDiscard > 0 {
+		_, _ = hc.conn.Discard(hc.pendingDiscard)
+		hc.pendingDiscard = 0
+	}
+}
+
+// preservePendingHead copies a zero-copy head into hc.head and re-points
+// hc.req before discarding it from inbound, so callers that inspect r.RawHead()
+// or r.Header after Hijack/SwitchProtocols never read recycled inbound memory.
+func (hc *httpConn) preservePendingHead() {
+	if hc.pendingDiscard == 0 {
+		return
+	}
+	hc.head = append(hc.head[:0], hc.req.head...)
+	hc.flushPendingDiscard()
+	hc.req.reset(hc.remote)
+	_ = parseHead(hc.head, &hc.req, hc.lim)
+	hc.req.head = hc.head
+}
+
+func (hc *httpConn) handleParseError(err error) {
+	st := hc.srv.stats.local()
+	st.protocolErrors.Add(1)
+	status := StatusBadRequest
+	switch err {
+	case ErrHeaderTooLarge, ErrTooManyHeaders:
+		status = StatusHeaderTooLarge
+		st.rejected.Add(1)
+	case ErrURITooLong:
+		status = StatusURITooLong
+	case ErrBodyTooLarge:
+		status = StatusContentTooLarge
+		st.rejected.Add(1)
+	case ErrExpectationFailed:
+		status = StatusExpectationFailed
+	case ErrUnsupported:
+		status = StatusNotImplemented
+	}
+	hc.replyError(status)
+}
+
 // startRequest parses the completed head and transitions to body wait or
 // dispatch.
 func (hc *httpConn) startRequest() error {
@@ -374,24 +476,7 @@ func (hc *httpConn) startRequest() error {
 	}
 	hc.req.reset(hc.remote)
 	if err := parseHead(hc.head, &hc.req, hc.lim); err != nil {
-		st := hc.srv.stats.local()
-		st.protocolErrors.Add(1)
-		status := StatusBadRequest
-		switch err {
-		case ErrHeaderTooLarge, ErrTooManyHeaders:
-			status = StatusHeaderTooLarge
-			st.rejected.Add(1)
-		case ErrURITooLong:
-			status = StatusURITooLong
-		case ErrBodyTooLarge:
-			status = StatusContentTooLarge
-			st.rejected.Add(1)
-		case ErrExpectationFailed:
-			status = StatusExpectationFailed
-		case ErrUnsupported:
-			status = StatusNotImplemented
-		}
-		hc.replyError(status)
+		hc.handleParseError(err)
 		return err
 	}
 	hc.req.head = hc.head // zero-copy raw head for a protocol handoff
@@ -466,14 +551,17 @@ func (hc *httpConn) armWriteDeadline() {
 	hc.wdMu.Lock()
 	if hc.wdAt.Load() == 0 {
 		now := time.Now()
-		// Publish wdAt before rechecking OutboundBuffered: an observer that just
-		// drained the queue reads wdAt after updating OutboundBuffered, so
-		// either it sees wdAt != 0 and clears under wdMu, or we see 0 and skip.
+		// Publish activeWriteDeadlines and wdAt before rechecking
+		// OutboundBuffered: an observer that just drained the queue reads both
+		// after updating OutboundBuffered, so either it sees them non-zero and
+		// clears under wdMu, or we see 0 and roll back.
+		hc.srv.activeWriteDeadlines.Add(1)
 		hc.wdAt.Store(now.UnixNano())
 		if hc.conn.OutboundBuffered() > 0 {
 			_ = hc.conn.SetWriteDeadline(now.Add(d))
 		} else {
 			hc.wdAt.Store(0)
+			hc.srv.activeWriteDeadlines.Add(-1)
 		}
 	}
 	hc.wdMu.Unlock()
@@ -561,11 +649,15 @@ func (hc *httpConn) noteWriteProgress() {
 	}
 	hc.wdMu.Lock()
 	if at := hc.wdAt.Load(); at == 0 || now.Sub(time.Unix(0, at)) >= d/8 {
+		if at == 0 {
+			hc.srv.activeWriteDeadlines.Add(1)
+		}
 		hc.wdAt.Store(now.UnixNano())
 		if hc.conn.OutboundBuffered() > 0 {
 			_ = hc.conn.SetWriteDeadline(now.Add(d))
 		} else {
 			hc.wdAt.Store(0)
+			hc.srv.activeWriteDeadlines.Add(-1)
 			if at != 0 {
 				_ = hc.conn.SetWriteDeadline(time.Time{})
 			}
@@ -581,6 +673,7 @@ func (hc *httpConn) clearWriteDeadline() {
 	hc.wdMu.Lock()
 	if hc.wdAt.Load() != 0 && hc.conn.OutboundBuffered() == 0 {
 		hc.wdAt.Store(0)
+		hc.srv.activeWriteDeadlines.Add(-1)
 		_ = hc.conn.SetWriteDeadline(time.Time{})
 	}
 	hc.wdMu.Unlock()
@@ -590,7 +683,9 @@ func (hc *httpConn) clearWriteDeadline() {
 // connection is leaving HTTP's hands (hijacked, or closing after its reply).
 func (hc *httpConn) dropWriteDeadline() {
 	hc.wdMu.Lock()
-	hc.wdAt.Store(0)
+	if hc.wdAt.Swap(0) != 0 {
+		hc.srv.activeWriteDeadlines.Add(-1)
+	}
 	_ = hc.conn.SetWriteDeadline(time.Time{})
 	hc.wdMu.Unlock()
 }
@@ -686,6 +781,9 @@ func (hc *httpConn) dispatch() error {
 	} else {
 		handler.ServeHTTP(&hc.rw, &hc.req)
 	}
+	// Release zero-copy head bytes now that ServeHTTP has returned and no
+	// longer reads Request fields aliasing the inbound chunk.
+	hc.flushPendingDiscard()
 	if hc.rw.deferred {
 		// The response is parked. Its writes arrive from the handler's own
 		// completion, so the turn ends here without finishing; the resume
@@ -730,14 +828,18 @@ func (hc *httpConn) awaitNext() {
 	hc.head = hc.head[:0]
 	hc.headSince, hc.bodySince = 0, 0
 	hc.req.Trailer.reset()
+	if hc.conn.InboundBuffered() > 0 {
+		// Pipelined bytes are already waiting: stay non-idle and defer the
+		// idle clock/wake update until the pipeline drains.
+		return
+	}
 	if d := hc.srv.opts.idleTimeout(); d >= time.Second {
 		hc.lastActive.Store(coarseNowNano())
 	} else if d > 0 {
 		hc.lastActive.Store(time.Now().UnixNano())
 	}
 	hc.scheduleWake()
-	// Idle only when no pipelined request is already waiting.
-	hc.idle.Store(hc.conn.InboundBuffered() == 0)
+	hc.idle.Store(true)
 }
 
 // drainBody consumes any body the handler left unread, bounded by maxBody.
@@ -893,6 +995,7 @@ func (hc *httpConn) recycle() {
 // the new driver ends the connection from now on, not Shutdown, and may still
 // hold the request when it closes, so the state is retained.
 func (hc *httpConn) handOver() {
+	hc.srv.hasDrivers.Store(true)
 	hc.closed = true
 	hc.retained = true
 	hc.srv.registry.remove(hc)
@@ -901,6 +1004,13 @@ func (hc *httpConn) handOver() {
 
 func (hc *httpConn) onClose() {
 	hc.closed = true
+	if hc.wdAt.Load() != 0 {
+		hc.wdMu.Lock()
+		if hc.wdAt.Swap(0) != 0 {
+			hc.srv.activeWriteDeadlines.Add(-1)
+		}
+		hc.wdMu.Unlock()
+	}
 	hc.srv.stats.local().activeConns.Add(-1)
 	// Unblock an async handler parked on the body: the turn will not run
 	// again, so it would otherwise never be released (a goroutine +

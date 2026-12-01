@@ -34,8 +34,10 @@ const ioRejectWorkers = 4
 
 // turnShardCapacity bounds a connection-turn shard's queue. A connection has
 // at most one turn queued or running, so a shard queues no more turns than it
-// serves connections.
-const turnShardCapacity = 256
+// serves connections. At 1024 entries (8 KiB per initialized shard, with higher
+// tiers allocated lazily), 4×GOMAXPROCS active shards absorb 32K+ connection
+// bursts without overflowing into unbounded goroutines.
+const turnShardCapacity = 1024
 
 // writeShardCapacity bounds a write scheduler shard's queue, which is
 // allocated up front: 16 KiB at 1024 tasks, for each of 2×GOMAXPROCS shards. A

@@ -31,15 +31,39 @@ type limits struct {
 // CRLFCRLF) into req. Header keys/values and URI alias head. It returns a
 // protocol error on malformed or ambiguous input (the connection must close).
 func parseHead(head []byte, req *Request, lim limits) error {
-	// Request line ends at the first CRLF.
-	i := bytes.IndexByte(head, '\n')
-	if i <= 0 || head[i-1] != '\r' {
-		return ErrBadRequest
-	}
-	if err := parseRequestLine(head[:i-1], req, lim); err != nil {
+	_, complete, err := tryParseHead(head, req, lim)
+	if err != nil {
 		return err
 	}
-	rest := head[i+1:]
+	if !complete {
+		return ErrBadRequest
+	}
+	return nil
+}
+
+// tryParseHead parses a request head directly from buf in a single pass
+// without pre-scanning for CRLFCRLF. When buf does not yet hold the complete
+// head, complete is false and err is nil (unless buf already exceeds
+// lim.maxHeaderBytes, in which case ErrHeaderTooLarge is returned).
+func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete bool, err error) {
+	// Request line ends at the first CRLF.
+	i := bytes.IndexByte(buf, '\n')
+	if i < 0 {
+		if len(buf) > lim.maxHeaderBytes {
+			return 0, false, ErrHeaderTooLarge
+		}
+		return 0, false, nil
+	}
+	if i == 0 || buf[i-1] != '\r' {
+		return 0, false, ErrBadRequest
+	}
+	if i+1 > lim.maxHeaderBytes {
+		return 0, false, ErrHeaderTooLarge
+	}
+	if err := parseRequestLine(buf[:i-1], req, lim); err != nil {
+		return 0, false, err
+	}
+	rest := buf[i+1:]
 
 	req.Header.reset()
 	count := 0
@@ -60,39 +84,55 @@ func parseHead(head []byte, req *Request, lim limits) error {
 	for {
 		// An empty line terminates the head.
 		if len(rest) >= 2 && rest[0] == '\r' && rest[1] == '\n' {
-			break
+			consumed = len(buf) - len(rest) + 2
+			if consumed > lim.maxHeaderBytes {
+				return 0, false, ErrHeaderTooLarge
+			}
+			if err := resolveFraming(req, hostCount, hostEmpty, teCount, teFirst, clCount, clFirst, hasExpect, expectVal, hasConn, connVal, hasUpgrade, upgradeVal); err != nil {
+				return 0, false, err
+			}
+			return consumed, true, nil
 		}
 		j := bytes.IndexByte(rest, '\n')
-		if j <= 0 || rest[j-1] != '\r' {
-			return ErrBadRequest // head must be complete (ends CRLFCRLF)
+		if j < 0 {
+			if len(buf) > lim.maxHeaderBytes {
+				return 0, false, ErrHeaderTooLarge
+			}
+			return 0, false, nil
+		}
+		if j == 0 || rest[j-1] != '\r' {
+			return 0, false, ErrBadRequest
 		}
 		line := rest[:j-1]
 		rest = rest[j+1:]
+		if len(buf)-len(rest) > lim.maxHeaderBytes {
+			return 0, false, ErrHeaderTooLarge
+		}
 
 		// obs-fold (continuation line starting with SP/HTAB) is obsolete and a
 		// smuggling vector: reject (RFC 9112 §5.2).
 		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
-			return ErrSmuggling
+			return 0, false, ErrSmuggling
 		}
 		colon := bytes.IndexByte(line, ':')
 		if colon <= 0 {
-			return ErrBadRequest
+			return 0, false, ErrBadRequest
 		}
 		key := line[:colon]
 		// No whitespace allowed between field-name and colon (smuggling).
 		if key[len(key)-1] == ' ' || key[len(key)-1] == '\t' {
-			return ErrSmuggling
+			return 0, false, ErrSmuggling
 		}
 		if !validToken(key) {
-			return ErrBadRequest
+			return 0, false, ErrBadRequest
 		}
 		value := trimOWS(line[colon+1:])
 		if !validHeaderValue(value) {
-			return ErrBadRequest
+			return 0, false, ErrBadRequest
 		}
 		count++
 		if count > lim.maxHeaderCount {
-			return ErrTooManyHeaders
+			return 0, false, ErrTooManyHeaders
 		}
 		req.Header.addParsed(key, value)
 
@@ -135,8 +175,6 @@ func parseHead(head []byte, req *Request, lim limits) error {
 			}
 		}
 	}
-
-	return resolveFraming(req, hostCount, hostEmpty, teCount, teFirst, clCount, clFirst, hasExpect, expectVal, hasConn, connVal, hasUpgrade, upgradeVal)
 }
 
 func parseRequestLine(line []byte, req *Request, lim limits) error {
@@ -287,6 +325,27 @@ func resolveFraming(
 // parseContentLength parses a possibly comma-separated Content-Length whose
 // members must all be identical non-negative integers. Zero-allocation.
 func parseContentLength(b []byte) (int64, error) {
+	// Fast path for a single plain decimal integer (the 99.999% case):
+	// up to 18 digits never overflows int64 and needs no comma/OWS scan.
+	if len(b) > 0 && len(b) <= 18 {
+		var n int64
+		ok := true
+		for i := 0; i < len(b); i++ {
+			d := b[i] - '0'
+			if d > 9 {
+				ok = false
+				break
+			}
+			n = n*10 + int64(d)
+		}
+		if ok {
+			return n, nil
+		}
+	}
+	return parseContentLengthSlow(b)
+}
+
+func parseContentLengthSlow(b []byte) (int64, error) {
 	b = trimOWS(b)
 	var want int64 = -1
 	for len(b) > 0 {
@@ -354,42 +413,108 @@ func trimOWS(b []byte) []byte {
 	return b
 }
 
-// tokenTable marks RFC 9110 tchar bytes (no separators or controls).
-var tokenTable = [256]bool{
-	'!': true, '#': true, '$': true, '%': true, '&': true, '\'': true,
-	'*': true, '+': true, '-': true, '.': true, '^': true, '_': true,
-	'`': true, '|': true, '~': true,
-	'0': true, '1': true, '2': true, '3': true, '4': true,
-	'5': true, '6': true, '7': true, '8': true, '9': true,
-	'A': true, 'B': true, 'C': true, 'D': true, 'E': true, 'F': true, 'G': true,
-	'H': true, 'I': true, 'J': true, 'K': true, 'L': true, 'M': true, 'N': true,
-	'O': true, 'P': true, 'Q': true, 'R': true, 'S': true, 'T': true, 'U': true,
-	'V': true, 'W': true, 'X': true, 'Y': true, 'Z': true,
-	'a': true, 'b': true, 'c': true, 'd': true, 'e': true, 'f': true, 'g': true,
-	'h': true, 'i': true, 'j': true, 'k': true, 'l': true, 'm': true, 'n': true,
-	'o': true, 'p': true, 'q': true, 'r': true, 's': true, 't': true, 'u': true,
-	'v': true, 'w': true, 'x': true, 'y': true, 'z': true,
-}
+// invalidToken marks bytes that are NOT RFC 9110 tchar (1 = invalid, 0 = valid).
+// Using 0 for valid lets hot loops OR four lookups into a single branch.
+var invalidToken = func() (t [256]uint8) {
+	for i := range t {
+		t[i] = 1
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = 0
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] = 0
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] = 0
+	}
+	for _, c := range []byte("!#$%&'*+-.^_`|~") {
+		t[c] = 0
+	}
+	return t
+}()
 
 // validToken reports whether b is an RFC 9110 token (no separators/controls).
 func validToken(b []byte) bool {
 	if len(b) == 0 {
 		return false
 	}
-	for _, c := range b {
-		if !tokenTable[c] {
+	i := 0
+	for ; i+4 <= len(b); i += 4 {
+		if invalidToken[b[i]]|invalidToken[b[i+1]]|invalidToken[b[i+2]]|invalidToken[b[i+3]] != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		if invalidToken[b[i]] != 0 {
 			return false
 		}
 	}
 	return true
 }
 
-func isTokenChar(c byte) bool { return tokenTable[c] }
+func validTokenStr(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	for ; i+4 <= len(s); i += 4 {
+		if invalidToken[s[i]]|invalidToken[s[i+1]]|invalidToken[s[i+2]]|invalidToken[s[i+3]] != 0 {
+			return false
+		}
+	}
+	for ; i < len(s); i++ {
+		if invalidToken[s[i]] != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isTokenChar(c byte) bool { return invalidToken[c] == 0 }
 
 // validTarget rejects control characters and spaces in the request-target.
 func validTarget(b []byte) bool {
-	for _, c := range b {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		w := uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 |
+			uint64(b[i+4])<<32 | uint64(b[i+5])<<40 | uint64(b[i+6])<<48 | uint64(b[i+7])<<56
+		// Printable non-space ASCII [0x21, 0x7e]:
+		// w < 0x80 per byte, w - 0x21 has bit 7 set iff byte <= 0x20,
+		// w + 0x01 has bit 7 set iff byte == 0x7f.
+		if ((w | (w - 0x2121212121212121) | (w + 0x0101010101010101)) & 0x8080808080808080) != 0 {
+			goto slow
+		}
+	}
+	for ; i < len(b); i++ {
+		if byte(b[i]-0x21) >= 0x5e {
+			goto slow
+		}
+	}
+	return true
+slow:
+	for ; i < len(b); i++ {
+		c := b[i]
 		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// isCleanASCIIHeaderVal reports whether every byte of s is printable ASCII
+// [0x20, 0x7e]. Uses 8-byte SWAR so common values skip per-byte branching.
+func isCleanASCIIHeaderVal(s string) bool {
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		w := uint64(s[i]) | uint64(s[i+1])<<8 | uint64(s[i+2])<<16 | uint64(s[i+3])<<24 |
+			uint64(s[i+4])<<32 | uint64(s[i+5])<<40 | uint64(s[i+6])<<48 | uint64(s[i+7])<<56
+		if ((w | (w - 0x2020202020202020) | (w + 0x0101010101010101)) & 0x8080808080808080) != 0 {
+			return false
+		}
+	}
+	for ; i < len(s); i++ {
+		if byte(s[i]-0x20) >= 0x5f {
 			return false
 		}
 	}
@@ -398,6 +523,9 @@ func validTarget(b []byte) bool {
 
 // validHeaderValue rejects control characters (except HTAB) in a header value.
 func validHeaderValue(b []byte) bool {
+	if isCleanASCIIHeaderVal(b2s(b)) {
+		return true
+	}
 	for _, c := range b {
 		if (c < 0x20 && c != '\t') || c == 0x7f {
 			return false

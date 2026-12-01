@@ -175,8 +175,10 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	if w.noBody {
-		if err := w.flushHead(); err != nil {
-			return 0, err
+		if !w.deferred {
+			if err := w.flushHead(); err != nil {
+				return 0, err
+			}
 		}
 		return len(p), nil // suppress body, report accepted
 	}
@@ -193,16 +195,26 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		// Coalesce head + body into one write. Short bodies append straight
 		// into the pooled head buffer (single Write, avoiding Writev loop);
 		// larger bodies stay zero-copy via Writev.
-		w.headPending = false
 		if len(p) <= 384 {
 			b := append(w.buf, p...)
 			w.buf = b
+			if w.deferred && w.hasCL && w.wrote+int64(len(p)) == w.contentLen &&
+				w.conn.State()&(uio.StateClosing|uio.StateClosed) == 0 {
+				// Complete fixed-length deferred response: keep headPending so
+				// finalizeDeferred flushes w.buf directly on the connection's
+				// turn once resume() wakes it, skipping the off-turn clone and
+				// write-pool hop. An explicit Flush() still sends immediately.
+				w.wrote += int64(len(p))
+				return len(p), nil
+			}
+			w.headPending = false
 			if _, err := w.conn.Write(b); err != nil {
 				return 0, err
 			}
 			w.wrote += int64(len(p))
 			return len(p), nil
 		}
+		w.headPending = false
 		w.vec[0], w.vec[1] = w.buf, p
 		if _, err := w.conn.Writev(w.vec[:2]); err != nil {
 			return 0, err
@@ -447,6 +459,10 @@ func (w *responseWriter) Hijack() (uio.Conn, error) {
 	if w.wroteHeader {
 		return nil, ErrUnsupported
 	}
+	if w.hc != nil {
+		w.hc.preservePendingHead()
+		w.hc.srv.hasDrivers.Store(true)
+	}
 	w.hijacked = true
 	// The handoff owns the connection now: release uhttp's sticky write deadline
 	// here (not only at finalize) so an async hijack, whose finalize is bypassed
@@ -461,6 +477,10 @@ func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 	}
 	if !validToken(s2b(protocol)) {
 		return nil, ErrUnsupported // a protocol token, not a header-injection vector
+	}
+	if w.hc != nil {
+		w.hc.preservePendingHead()
+		w.hc.srv.hasDrivers.Store(true)
 	}
 	buf := w.buf[:0]
 	buf = append(buf, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: "...)
@@ -596,30 +616,35 @@ func (w *responseWriter) serializeHead(hasDate, hasConn bool) {
 // handler reflecting user input into a header cannot inject extra fields
 // (response splitting, RFC 9112 §5.2).
 func appendSanitizedHeaderStr(b []byte, key, value string) []byte {
-	if len(key) == 0 {
+	if !validTokenStr(key) {
 		return b
 	}
-	for i := 0; i < len(key); i++ {
-		if !tokenTable[key[i]] {
-			return b
+	lk, lv := len(key), len(value)
+	need := lk + lv + 4
+	if isCleanASCIIHeaderVal(value) {
+		n := len(b)
+		if cap(b)-n < need {
+			b = append(b, make([]byte, need)...)
+			b = b[:n]
 		}
+		dst := b[n : n+need]
+		copy(dst, key)
+		dst[lk] = ':'
+		dst[lk+1] = ' '
+		copy(dst[lk+2:], value)
+		dst[lk+2+lv] = '\r'
+		dst[lk+3+lv] = '\n'
+		return b[:n+need]
 	}
 	b = append(b, key...)
 	b = append(b, ':', ' ')
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7f {
-			for j := 0; j < len(value); j++ {
-				ch := value[j]
-				if ch == '\r' || ch == '\n' || (ch < 0x20 && ch != '\t') || ch == 0x7f {
-					continue
-				}
-				b = append(b, ch)
-			}
-			return append(b, crlf...)
+	for j := 0; j < len(value); j++ {
+		ch := value[j]
+		if (ch < 0x20 && ch != '\t') || ch == 0x7f {
+			continue
 		}
+		b = append(b, ch)
 	}
-	b = append(b, value...)
 	return append(b, crlf...)
 }
 

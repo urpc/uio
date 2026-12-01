@@ -100,10 +100,12 @@ type Wheel[T any] struct {
 	// of a list scan.
 	overflow []*Entry[T]
 	count    int
-	// earliest is what the arm callback last heard, so an arm or cancel that
-	// cannot move it — a later deadline arriving, an entry that was not the
-	// earliest leaving — skips the cyclic slot scan.
-	earliest time.Time
+	// earliest is what the arm callback last heard, and earliestCount is how
+	// many live entries share that exact timestamp. Tracking the tie count
+	// avoids O(N) bucket rescans and redundant kernel re-arms when many
+	// connections share a coarse-clock deadline and cancel one by one.
+	earliest      time.Time
+	earliestCount int
 	// arm hears the earliest deadline whenever it moves, under the mutex;
 	// a zero time disarms. It must not block, must not re-enter the wheel
 	// (it would deadlock), and must not panic (the mutex would stay held);
@@ -145,12 +147,23 @@ func (w *Wheel[T]) Arm(e *Entry[T], when time.Time, period time.Duration) {
 		return
 	}
 	w.mu.Lock()
-	wasEarliest := e.When.Equal(w.earliest)
-	w.detachLocked(e)
+	wasEarliest := e.bucket != notInWheel && !w.earliest.IsZero() && e.When.Equal(w.earliest)
+	if w.detachLocked(e) && wasEarliest {
+		w.earliestCount--
+	}
 	e.When, e.Period = when, period
 	w.attachLocked(e)
-	if w.earliest.IsZero() || when.Before(w.earliest) || wasEarliest {
-		w.rearmEarliestLocked()
+	switch {
+	case w.earliest.IsZero() || when.Before(w.earliest):
+		w.earliest = when
+		w.earliestCount = 1
+		if w.arm != nil {
+			w.arm(w.earliest)
+		}
+	case when.Equal(w.earliest):
+		w.earliestCount++
+	case wasEarliest && w.earliestCount == 0:
+		w.rearmEarliestLocked(false)
 	}
 	w.mu.Unlock()
 }
@@ -158,10 +171,12 @@ func (w *Wheel[T]) Arm(e *Entry[T], when time.Time, period time.Duration) {
 // Cancel removes e, disarming the wheel when it held the last entry.
 func (w *Wheel[T]) Cancel(e *Entry[T]) {
 	w.mu.Lock()
-	wasEarliest := e.When.Equal(w.earliest) && e.bucket != notInWheel
-	w.detachLocked(e)
-	if wasEarliest {
-		w.rearmEarliestLocked()
+	wasEarliest := e.bucket != notInWheel && !w.earliest.IsZero() && e.When.Equal(w.earliest)
+	if w.detachLocked(e) && wasEarliest {
+		w.earliestCount--
+		if w.earliestCount == 0 {
+			w.rearmEarliestLocked(false)
+		}
 	}
 	w.mu.Unlock()
 }
@@ -272,7 +287,7 @@ func (w *Wheel[T]) AdvanceInto(now time.Time, due []*Entry[T]) []*Entry[T] {
 			w.attachLocked(e)
 		}
 	}
-	w.rearmEarliestLocked()
+	w.rearmEarliestLocked(true)
 	w.mu.Unlock()
 	return due
 }
@@ -360,23 +375,25 @@ func (w *Wheel[T]) linkLocked(e *Entry[T]) {
 	w.ring[slot] = e
 }
 
-// detachLocked removes e from wherever it sits; it requires the mutex.
-func (w *Wheel[T]) detachLocked(e *Entry[T]) {
+// detachLocked removes e from wherever it sits and reports whether a live
+// entry was removed; it requires the mutex.
+func (w *Wheel[T]) detachLocked(e *Entry[T]) bool {
 	switch e.bucket {
 	case notInWheel:
-		return
+		return false
 	case inOverflow:
 		if !w.heapRemoveLocked(e) {
 			e.bucket = notInWheel // a stale entry: off the heap and uncounted
-			return
+			return false
 		}
 		e.bucket = notInWheel
 		w.count--
-		return
+		return true
 	default:
 		w.unlinkLocked(e)
 		e.bucket = notInWheel
 		w.count--
+		return true
 	}
 }
 
@@ -397,32 +414,42 @@ func (w *Wheel[T]) unlinkLocked(e *Entry[T]) {
 	e.prev, e.next = nil, nil
 }
 
-// rearmEarliestLocked tells the arm callback the earliest deadline, or
-// disarms; it requires the mutex. Slots are scanned cyclically from the
-// cursor — within the window every entry of a slot shares the slot's tick,
-// so the first occupied slot in that order holds the earliest deadline — and
-// the summary finds it a word at a time, not a slot at a time.
-func (w *Wheel[T]) rearmEarliestLocked() {
-	// The tracked earliest stands on its own — Advance reads it to decide
-	// whether the parked slot holds anything due — so it is maintained
-	// whether or not an arm callback is listening.
+// rearmEarliestLocked recomputes the earliest deadline and its tie count, and
+// notifies the arm callback when it moved (or when force is true after a
+// one-shot expiry); it requires the mutex.
+func (w *Wheel[T]) rearmEarliestLocked(force bool) {
+	prev := w.earliest
 	if w.count == 0 {
 		w.earliest = time.Time{}
+		w.earliestCount = 0
 	} else {
 		var earliest time.Time
-		if len(w.overflow) > 0 {
-			earliest = w.overflow[0].When
-		}
+		var earliestCount int
 		if slot, ok := w.firstOccupiedLocked(); ok {
 			for e := w.ring[slot]; e != nil; e = e.next {
 				if earliest.IsZero() || e.When.Before(earliest) {
 					earliest = e.When
+					earliestCount = 1
+				} else if e.When.Equal(earliest) {
+					earliestCount++
+				}
+			}
+		}
+		if len(w.overflow) > 0 && (earliest.IsZero() || !w.overflow[0].When.After(earliest)) {
+			if earliest.IsZero() || w.overflow[0].When.Before(earliest) {
+				earliest = w.overflow[0].When
+				earliestCount = 0
+			}
+			for _, e := range w.overflow {
+				if e.When.Equal(earliest) {
+					earliestCount++
 				}
 			}
 		}
 		w.earliest = earliest
+		w.earliestCount = earliestCount
 	}
-	if w.arm != nil {
+	if w.arm != nil && (force || !w.earliest.Equal(prev) || w.earliest.IsZero() != prev.IsZero()) {
 		w.arm(w.earliest)
 	}
 }

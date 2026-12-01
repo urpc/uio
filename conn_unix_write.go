@@ -605,11 +605,16 @@ func (conn *fdConn) dropScratch() {
 }
 
 func (conn *fdConn) sendScratch(holder *readBuffer) error {
+	_, err := conn.sendScratchBytes(holder)
+	return err
+}
+
+func (conn *fdConn) sendScratchBytes(holder *readBuffer) (int, error) {
 	out := holder.out
 	if conn.pending.Load() != int64(out.Len()) || conn.writeBlocked() || conn.isClosing() {
 		conn.queueDirectSuffix(out)
 		holder.out = nil
-		return nil
+		return 0, nil
 	}
 	var sendErr error
 	unsent := out.Bytes()
@@ -642,5 +647,5 @@ func (conn *fdConn) sendScratch(holder *readBuffer) error {
 		_, _ = conn.retireFlush(sent, nil)
 		conn.turn &^= turnFlushing
 	}
-	return sendErr
+	return sent, sendErr
 }

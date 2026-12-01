@@ -56,6 +56,16 @@ func (conn *fdConn) flushOnLoop() (int, error) {
 	if conn.isDatagram() || conn.pending.Load() == 0 {
 		return 0, nil
 	}
+	// Fast path: when a corked read round's replies sit solely in its reusable
+	// scratch buffer and this turn already holds the write claim, send them in
+	// place without detaching holder.out into outbound (preserving holder.out
+	// for reuse and avoiding two submitMu round-trips plus pool churn).
+	if holder := conn.scratch; holder != nil && holder.out != nil && holder.out.Len() > 0 &&
+		conn.turn&turnFlushing == 0 && conn.turnHoldsWrite() &&
+		conn.pending.Load() == int64(holder.out.Len()) &&
+		conn.writeState.Load()&(writeBlockedFlag|writeFailedFlag) == 0 && !conn.isClosing() {
+		return conn.sendScratchBytes(holder)
+	}
 	conn.handOverScratch()
 	// OnBytesWritten runs inside the flush, so the turn marks it: a Write that
 	// callback makes is queued rather than sent, and a flush it starts returns

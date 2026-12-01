@@ -431,11 +431,22 @@ func (conn *fdConn) runIOTask() {
 		}
 	}
 	if events&ioEventWake != 0 && !conn.isClosing() {
-		conn.turn |= turnCorked
+		// Cork wake turns on layered connections (whose file pump batches
+		// chunks and retires queue accounting before the end-of-turn flush
+		// notifies OnBytesWritten) and whenever buffered inbound bytes await
+		// draining. On plain connections with empty inbound, letting Write
+		// take directSend avoids routing a single deferred/timer reply through
+		// submitMu and outbound.
+		cork := !conn.entry.directConsumer || conn.inbound.Len() > 0
+		if cork {
+			conn.turn |= turnCorked
+		}
 		if err := conn.fireOnRead(); err != nil {
 			conn.requestClose(err)
 		}
-		conn.turn &^= turnCorked
+		if cork {
+			conn.turn &^= turnCorked
+		}
 		if flags := conn.flags.Load(); flags&readHeldFlag != 0 {
 			conn.resumeHeldRead()
 		} else if flags&readEOFFlag != 0 {

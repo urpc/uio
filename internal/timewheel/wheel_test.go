@@ -532,3 +532,39 @@ func TestAdvanceIntoLeavesPrefixAlone(t *testing.T) {
 		t.Fatalf("wheel holds %d, want only the periodic entry", w.Len())
 	}
 }
+
+// Cancelling entries that share the earliest deadline must not re-arm the
+// kernel timer until the last tied entry leaves.
+func TestTiedEarliestCancelSkipsRedundantRearm(t *testing.T) {
+	rec := &recorder{}
+	start := time.Now()
+	w := New[int](testTick, 64, start, rec.arm)
+	due := start.Add(10 * testTick)
+	later := start.Add(20 * testTick)
+
+	const tied = 32
+	entries := make([]*Entry[int], tied)
+	for i := range tied {
+		entries[i] = &Entry[int]{Val: i}
+		w.Arm(entries[i], due, 0)
+	}
+	tail := &Entry[int]{Val: tied}
+	w.Arm(tail, later, 0)
+	if rec.calls != 1 {
+		t.Fatalf("arm calls after initial tied arms = %d, want 1", rec.calls)
+	}
+	for i := range tied - 1 {
+		w.Cancel(entries[i])
+	}
+	if rec.calls != 1 {
+		t.Fatalf("cancelling non-last tied earliest entries triggered %d arm calls, want 1", rec.calls)
+	}
+	w.Cancel(entries[tied-1])
+	if rec.calls != 2 || !rec.armed.Equal(later) {
+		t.Fatalf("after last tied cancel: calls=%d armed=%v, want 2 and %v", rec.calls, rec.armed, later)
+	}
+	w.Cancel(tail)
+	if rec.calls != 3 || !rec.armed.IsZero() {
+		t.Fatalf("after final cancel: calls=%d armed=%v, want 3 and zero", rec.calls, rec.armed)
+	}
+}

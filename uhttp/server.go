@@ -30,12 +30,14 @@ import (
 // sockets; each runs an httpConn state machine on its own turns with no
 // goroutine per request. The zero Options is usable (no Handler answers 501).
 type Server struct {
-	opts     Options
-	h        Handler // resolved once: native handler, net/http adapter, or nil
-	ev       *uio.Events
-	_        [64]byte // keep read-mostly server fields off stats stripes
-	stats    counters
-	registry connRegistry // the connections serving HTTP, for Shutdown
+	opts                 Options
+	h                    Handler // resolved once: native handler, net/http adapter, or nil
+	ev                   *uio.Events
+	hasDrivers           atomic.Bool  // true once any connection is hijacked/tunneled to a uio.Handler
+	activeWriteDeadlines atomic.Int64 // live httpConn write deadlines currently armed
+	_                    [64]byte     // keep read-mostly server fields off stats stripes
+	stats                counters
+	registry             connRegistry // the connections serving HTTP, for Shutdown
 
 	mu           sync.Mutex
 	listeners    []uio.Listener
@@ -183,6 +185,7 @@ func (s *Server) onOpen(c uio.Conn) {
 	// A connection adopted already handed to a driver (a CONNECT tunnel leg):
 	// its userdata is the driver, not an HTTP conn. Count it; onClose releases it.
 	if _, ok := c.Userdata().(uio.Handler); ok {
+		s.hasDrivers.Store(true)
 		s.stats.local().activeConns.Add(1)
 		return
 	}
@@ -250,6 +253,9 @@ func (s *Server) onClose(c uio.Conn, err error) {
 
 func (s *Server) onBytesRead(c uio.Conn, n int) {
 	s.stats.local().bytesRead.Add(uint64(n))
+	if !s.hasDrivers.Load() {
+		return
+	}
 	switch v := c.Userdata().(type) {
 	case *httpConn:
 	case uio.TrafficObserver:
@@ -264,6 +270,10 @@ func (s *Server) onBytesWritten(c uio.Conn, n int) {
 	// pooled idle connection carries no deadline and the request path never
 	// touches the timer at all.
 	s.stats.local().bytesWritten.Add(uint64(n))
+	if !s.hasDrivers.Load() && s.opts.Executor == nil &&
+		c.OutboundBuffered() == 0 && s.activeWriteDeadlines.Load() == 0 {
+		return
+	}
 	switch v := c.Userdata().(type) {
 	case *httpConn:
 		if g := v.gate.Load(); g != nil {
