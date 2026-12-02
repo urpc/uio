@@ -41,6 +41,7 @@ const stdWriteVecLimit = 16
 type fdConn struct {
 	readControlAccess
 	writeControlAccess
+	userdataAccess
 	readControl  atomic.Pointer[readcontrol.Control]  // optional read control, independent of readHeld
 	writeControl atomic.Pointer[writecontrol.Control] // optional write control
 	localClosed  atomic.Bool
@@ -590,7 +591,8 @@ func (fc *fdConn) setDriverData(value any) {
 		fc.driver.Store(nil)
 		return
 	}
-	fc.driver.Store(&value)
+	box := value
+	fc.driver.Store(&box)
 }
 
 // runWakeTask runs on the event loop, in submission order, and hands the

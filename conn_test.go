@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/urpc/uio/internal/userdata"
 )
 
 func TestAcquireBufferRejectsNegativeCapacity(t *testing.T) {
@@ -1227,4 +1229,40 @@ func (r *wakeRecorder) firstAt() time.Time {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.times[0]
+}
+
+func TestSetUserdataNilAndBoxZeroAlloc(t *testing.T) {
+	conn := &fdConn{}
+	var marker any = "boxed-userdata"
+	if !userdata.SetBox(conn, &marker) {
+		t.Fatal("userdata.SetBox returned false for fdConn")
+	}
+	if got := conn.Userdata(); got != "boxed-userdata" {
+		t.Fatalf("Userdata() = %v, want %q", got, "boxed-userdata")
+	}
+	if allocs := testing.AllocsPerRun(1000, func() {
+		userdata.SetBox(conn, &marker)
+	}); allocs != 0 {
+		t.Fatalf("userdata.SetBox allocated %.2f objects", allocs)
+	}
+	if allocs := testing.AllocsPerRun(1000, func() {
+		conn.SetUserdata(nil)
+	}); allocs != 0 {
+		t.Fatalf("SetUserdata(nil) allocated %.2f objects", allocs)
+	}
+	if got := conn.Userdata(); got != nil {
+		t.Fatalf("Userdata() after nil = %v, want nil", got)
+	}
+	// Layered connection forwards SetBox to its underlying socket.
+	st := &stack{socket: conn}
+	node := &layerNode{stack: st}
+	if !userdata.SetBox(node, &marker) {
+		t.Fatal("userdata.SetBox returned false for layerNode")
+	}
+	if got := node.Userdata(); got != "boxed-userdata" {
+		t.Fatalf("layered Userdata() = %v, want %q", got, "boxed-userdata")
+	}
+	if !userdata.SetBox(node, nil) || node.Userdata() != nil {
+		t.Fatalf("layered SetBox(nil) did not clear userdata: %v", node.Userdata())
+	}
 }

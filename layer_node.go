@@ -71,6 +71,7 @@ type layerNode struct {
 	readControlAccess
 	writeControlAccess
 	peerAddrAccess
+	userdataAccess
 	readControl  atomic.Pointer[readcontrol.Control]  // this node's delivered input consumer gate
 	writeControl atomic.Pointer[writecontrol.Control] // optional write-progress watchers
 	files        atomic.Pointer[layerFileQueue]       // lazy SendFile range queue; nil unless used
@@ -291,6 +292,7 @@ type socketLower struct {
 	readControlAccess
 	writeControlAccess
 	peerAddrAccess
+	userdataAccess
 	Conn
 	stack *stack
 }

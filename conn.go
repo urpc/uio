@@ -515,7 +515,8 @@ func (fc *commonConn) SetUserdata(value any) {
 		fc.userdata.Store(nil)
 		return
 	}
-	fc.userdata.Store(&value)
+	box := value
+	fc.userdata.Store(&box)
 }
 
 func (fc *commonConn) SetDeadline(t time.Time) error      { return ErrUnsupported }

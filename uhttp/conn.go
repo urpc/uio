@@ -122,18 +122,35 @@ type httpConn struct {
 	// updates across pipelined batches.
 	turnReqs  uint64
 	turnResps uint64
+
+	// selfBox points to the immutable any(hc) header co-allocated in
+	// pooledHTTPConn so onOpen publishes userdata without boxing per connection.
+	selfBox *any
+}
+
+// pooledHTTPConn co-allocates an immutable userdata box alongside httpConn.
+// Keeping box outside httpConn ensures recycle()'s struct reset never writes
+// to the box, so concurrent readers of Conn.Userdata never race with recycle.
+type pooledHTTPConn struct {
+	box  any
+	conn httpConn
 }
 
 // connPool recycles connection state between connections. OnClose is a
 // connection's final callback — uio runs nothing of it afterwards, its
 // observer's reports included — so the state its close releases is free.
 var connPool = sync.Pool{New: func() any {
-	return &httpConn{
-		head:    make([]byte, 0, 1024),
-		respBuf: make([]byte, 0, 512),
-		req:     Request{Header: Header{kv: make([]headerKV, 0, 8)}},
-		rw:      responseWriter{header: Header{kv: make([]headerKV, 0, 4)}},
+	p := &pooledHTTPConn{
+		conn: httpConn{
+			head:    make([]byte, 0, 1024),
+			respBuf: make([]byte, 0, 512),
+			req:     Request{Header: Header{kv: make([]headerKV, 0, 8)}},
+			rw:      responseWriter{header: Header{kv: make([]headerKV, 0, 4)}},
+		},
 	}
+	p.box = &p.conn
+	p.conn.selfBox = &p.box
+	return &p.conn
 }}
 
 // maxPooledBuffer bounds the head and response buffers a recycled connection
@@ -1048,11 +1065,13 @@ func (hc *httpConn) recycle() {
 	header.release()
 	trailer.release()
 	respHeader.release()
+	selfBox := hc.selfBox
 	*hc = httpConn{
 		head:    head,
 		respBuf: resp,
 		req:     Request{Header: header, Trailer: trailer},
 		rw:      responseWriter{header: respHeader},
+		selfBox: selfBox,
 	}
 	connPool.Put(hc)
 }

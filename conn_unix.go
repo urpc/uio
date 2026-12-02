@@ -83,6 +83,7 @@ type fdConn struct {
 	writeControlAccess
 	relayAccess
 	peerAddrAccess
+	userdataAccess
 	fd int32
 	// taskState coalesces readiness and synthetic events in its low bits and
 	// carries, in its top bit, the claim that exactly one task is queued or

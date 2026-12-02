@@ -142,7 +142,8 @@ func (conn *fdConn) setDriverData(value any) {
 		}
 		return
 	}
-	conn.wakeState().driver.Store(&value)
+	box := value
+	conn.wakeState().driver.Store(&box)
 }
 
 // fireWakeTimer runs the connection's own timer callback when its deadline

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/userdata"
 )
 
 // Server is an HTTP/1.1 server built as a uio.Handler. Connections stay plain
@@ -195,7 +196,9 @@ func (s *Server) onOpen(c uio.Conn) {
 		return
 	}
 	hc := newHTTPConn(s, c)
-	c.SetUserdata(hc)
+	if !userdata.SetBox(c, hc.selfBox) {
+		c.SetUserdata(hc)
+	}
 	s.registry.add(hc)
 	s.stats.local().activeConns.Add(1)
 }
