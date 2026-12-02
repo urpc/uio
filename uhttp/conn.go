@@ -52,7 +52,9 @@ type httpConn struct {
 
 	state          connState
 	head           []byte // pooled head accumulation buffer
-	pendingDiscard int    // zero-copy head bytes awaiting Discard once ServeHTTP finishes
+	pendingDiscard int    // zero-copy request bytes (head, plus inline body if inlineReady) awaiting Discard after ServeHTTP
+	inlineBody     []byte // zero-copy body slice aliasing the inbound chunk while ServeHTTP runs
+	inlineReady    bool   // true when body is served directly from inlineBody
 	// trailerBuf holds an inline chunked body's trailer fields, copied out of
 	// inbound so they outlive the read that ends the body.
 	trailerBuf []byte
@@ -250,22 +252,23 @@ func (hc *httpConn) onRead() error {
 					hc.scheduleWake()
 					return nil
 				}
-				// Fast zero-copy single-pass parse for bodyless GET/HEAD
-				// requests that arrive complete in one chunk: skips the
-				// CRLFCRLF pre-scan and the copy into hc.head, discarding the
-				// head right after ServeHTTP returns (or at Hijack).
-				if isFastBodylessPrefix(chunk) {
-					if hc.deferDone.Load() {
-						hc.deferDone.Store(false)
-					}
-					hc.req.reset(hc.remote)
-					consumed, complete, err := tryParseHead(chunk, &hc.req, hc.lim)
-					if err != nil {
-						hc.handleParseError(err)
-						return nil
-					}
-					if complete {
-						hc.headSince = 0
+				// Fast zero-copy single-pass parse when the head starts in a
+				// fresh inbound chunk: skips the CRLFCRLF pre-scan and hc.head
+				// copy. Bodyless requests, complete fixed-length bodies, and
+				// complete single-chunk bodies without trailers all stay
+				// zero-copy through ServeHTTP and discard in one call after.
+				if hc.deferDone.Load() {
+					hc.deferDone.Store(false)
+				}
+				hc.req.reset(hc.remote)
+				consumed, complete, err := tryParseHead(chunk, &hc.req, hc.lim)
+				if err != nil {
+					hc.handleParseError(err)
+					return nil
+				}
+				if complete {
+					hc.headSince = 0
+					if hc.req.Method != MethodConnect {
 						if !hc.req.hasBody() {
 							hc.req.head = chunk[:consumed]
 							hc.pendingDiscard = consumed
@@ -275,14 +278,42 @@ func (hc *httpConn) onRead() error {
 							}
 							continue
 						}
-						// Rare GET/HEAD declaring a body: fall back to owned head buffer.
-						hc.head = append(hc.head[:0], chunk[:consumed]...)
-						_, _ = hc.conn.Discard(consumed)
-						if err := hc.startRequest(); err != nil {
-							return nil
+						if !hc.req.ExpectContinue {
+							if !hc.req.Chunked {
+								if hc.req.ContentLength <= hc.maxBody && int64(len(chunk)-consumed) >= hc.req.ContentLength {
+									total := consumed + int(hc.req.ContentLength)
+									hc.req.head = chunk[:consumed]
+									hc.pendingDiscard = total
+									hc.inlineBody = chunk[consumed:total]
+									hc.inlineReady = true
+									hc.srv.stats.local().totalRequests.Add(1)
+									if err := hc.dispatch(); err != nil {
+										return nil
+									}
+									continue
+								}
+							} else if payload, bodyLen, ok := trySingleChunkNoTrailer(chunk[consumed:], hc.maxBody); ok {
+								hc.req.head = chunk[:consumed]
+								hc.pendingDiscard = consumed + bodyLen
+								hc.inlineBody = payload
+								hc.inlineReady = true
+								hc.srv.stats.local().totalRequests.Add(1)
+								if err := hc.dispatch(); err != nil {
+									return nil
+								}
+								continue
+							}
 						}
-						continue
 					}
+					// Split/multi-chunk/trailer/100-continue/CONNECT/oversize:
+					// copy the head into owned hc.head and re-parse so Request
+					// fields never alias the borrowed inbound chunk across turns.
+					hc.head = append(hc.head[:0], chunk[:consumed]...)
+					_, _ = hc.conn.Discard(consumed)
+					if err := hc.startRequest(); err != nil {
+						return nil
+					}
+					continue
 				}
 			}
 			done, err := hc.accumulateHead()
@@ -416,32 +447,36 @@ func indexHeadEnd(overlap, chunk []byte) int {
 var crlf2 = []byte("\r\n\r\n")
 var respContinue = []byte("HTTP/1.1 100 Continue\r\n\r\n")
 
-// isFastBodylessPrefix reports whether chunk begins with "GET " or "HEAD ",
-// the methods that overwhelmingly carry no request body and can parse directly
-// from the inbound chunk without copying into hc.head.
-func isFastBodylessPrefix(chunk []byte) bool {
-	if len(chunk) >= 4 && chunk[0] == 'G' && chunk[1] == 'E' && chunk[2] == 'T' && chunk[3] == ' ' {
-		return true
-	}
-	return len(chunk) >= 5 && chunk[0] == 'H' && chunk[1] == 'E' && chunk[2] == 'A' && chunk[3] == 'D' && chunk[4] == ' '
-}
-
 func (hc *httpConn) flushPendingDiscard() {
 	if hc.pendingDiscard > 0 {
 		_, _ = hc.conn.Discard(hc.pendingDiscard)
 		hc.pendingDiscard = 0
 	}
+	if hc.inlineReady {
+		hc.inlineReady = false
+		hc.inlineBody = nil
+		hc.body.inline = nil
+		hc.body.done = true
+	}
 }
 
 // preservePendingHead copies a zero-copy head into hc.head and re-points
-// hc.req before discarding it from inbound, so callers that inspect r.RawHead()
-// or r.Header after Hijack/SwitchProtocols never read recycled inbound memory.
+// hc.req before discarding only the head from inbound, so callers that inspect
+// r.RawHead() or r.Header after Hijack/SwitchProtocols never read recycled
+// inbound memory and any unconsumed bytes after the head stay on the socket.
 func (hc *httpConn) preservePendingHead() {
 	if hc.pendingDiscard == 0 {
 		return
 	}
+	discard := len(hc.req.head)
+	if hc.inlineReady && !hc.req.Chunked && hc.body.total > 0 {
+		discard += int(hc.body.total)
+	}
 	hc.head = append(hc.head[:0], hc.req.head...)
-	hc.flushPendingDiscard()
+	_, _ = hc.conn.Discard(discard)
+	hc.pendingDiscard = 0
+	hc.inlineReady = false
+	hc.inlineBody = nil
 	hc.req.reset(hc.remote)
 	_ = parseHead(hc.head, &hc.req, hc.lim)
 	hc.req.head = hc.head
@@ -702,17 +737,17 @@ func (hc *httpConn) bodyReady() (bool, error) {
 			hc.replyError(StatusContentTooLarge)
 			return false, ErrBodyTooLarge
 		}
-		// Reserve room in power-of-two steps, not exactly what arrived: the
-		// gathered block then keeps headroom for many reads, each of which
-		// only appends its bytes into it, instead of copying the whole body
-		// again on every arrival. A body past the pooled block size is
-		// allocated anew only when it crosses a step. The room never exceeds
-		// what the body may hold anyway.
-		room := min(1<<bits.Len(uint(n-1)), int(hc.maxBody)+hc.lim.maxHeaderBytes)
-		if err := hc.conn.ReserveInbound(room); err != nil {
-			return false, nil // wait for room
-		}
 		buf := hc.conn.PeekChunk()
+		if len(buf) < n {
+			// Reserve room in power-of-two steps only when the buffered bytes
+			// actually span multiple inbound blocks: a body that already sits
+			// contiguously in one chunk needs no Gather allocation or copy.
+			room := min(1<<bits.Len(uint(n-1)), int(hc.maxBody)+hc.lim.maxHeaderBytes)
+			if err := hc.conn.ReserveInbound(room); err != nil {
+				return false, nil // wait for room
+			}
+			buf = hc.conn.PeekChunk()
+		}
 		end, done, err := hc.chunks.advance(buf, hc.lim.maxHeaderBytes)
 		switch {
 		case err == ErrHeaderTooLarge:
@@ -756,7 +791,15 @@ func (hc *httpConn) dispatch() error {
 		return hc.dispatchAsync()
 	}
 	// Body reader over inbound (skip initialization for bodyless requests).
-	if hc.req.hasBody() {
+	if hc.inlineReady {
+		hc.body = bodyReader{
+			inline:     hc.inlineBody,
+			inlineMode: true,
+			done:       len(hc.inlineBody) == 0,
+			maxBody:    hc.maxBody,
+		}
+		hc.req.Body = &hc.body
+	} else if hc.req.hasBody() {
 		hc.body = bodyReader{
 			conn:       hc.conn,
 			remaining:  hc.req.ContentLength,

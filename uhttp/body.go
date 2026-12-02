@@ -65,13 +65,15 @@ const (
 // MaxBodyBytes), so reads never block the turn; an async handler reads a
 // streamBody instead.
 type bodyReader struct {
-	conn      uio.Conn
-	remaining int64 // content-length bytes left
-	chunked   bool
-	cstate    chunkState
-	chunkLeft int64
-	done      bool
-	trailer   *Header
+	conn       uio.Conn
+	inline     []byte // zero-copy body slice when head+body arrived in one inbound chunk
+	inlineMode bool   // true when reading from inline rather than conn
+	remaining  int64  // content-length bytes left
+	chunked    bool
+	cstate     chunkState
+	chunkLeft  int64
+	done       bool
+	trailer    *Header
 	// trailerBuf is the connection's own storage for the trailer fields,
 	// reused across requests; see consumeTrailers.
 	trailerBuf *[]byte
@@ -86,6 +88,19 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+	if b.inlineMode {
+		if len(b.inline) == 0 {
+			b.done = true
+			return 0, io.EOF
+		}
+		n := copy(p, b.inline)
+		b.inline = b.inline[n:]
+		b.total += int64(n)
+		if len(b.inline) == 0 {
+			b.done = true
+		}
+		return n, nil
+	}
 	if b.chunked {
 		return b.readChunked(p)
 	}
@@ -99,6 +114,28 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 func (b *bodyReader) WriteTo(dst io.Writer) (int64, error) {
 	if b.done {
 		return 0, nil
+	}
+	if b.inlineMode {
+		if len(b.inline) == 0 {
+			b.done = true
+			return 0, nil
+		}
+		nw, err := dst.Write(b.inline)
+		if nw > len(b.inline) {
+			nw = len(b.inline)
+		}
+		b.inline = b.inline[nw:]
+		b.total += int64(nw)
+		if len(b.inline) == 0 {
+			b.done = true
+		}
+		if err != nil {
+			return int64(nw), err
+		}
+		if len(b.inline) > 0 {
+			return int64(nw), io.ErrShortWrite
+		}
+		return int64(nw), nil
 	}
 	if b.chunked {
 		return b.writeToChunked(dst)
@@ -415,6 +452,45 @@ func validTrailerSection(sec []byte) bool {
 		}
 		sec = sec[j+2:]
 	}
+}
+
+// trySingleChunkNoTrailer checks whether buf starts with a complete, valid
+// zero-trailer chunked body consisting of either a lone 0-chunk or a single
+// data chunk followed by "0\r\n\r\n", within maxBody bytes. When ok is true,
+// payload aliases the unframed data inside buf and consumed is the total framed
+// byte length. Anything else (multi-chunk, trailers, incomplete, malformed, or
+// oversize) returns ok=false so the caller falls back to the general stateBody
+// scanner with identical error/timeout semantics.
+func trySingleChunkNoTrailer(buf []byte, maxBody int64) (payload []byte, consumed int, ok bool) {
+	i := bytes.IndexByte(buf, '\n')
+	if i <= 0 || buf[i-1] != '\r' || i-1 > maxChunkLine {
+		return nil, 0, false
+	}
+	line := buf[:i-1]
+	if ext := bytes.IndexByte(line, ';'); ext >= 0 {
+		line = line[:ext]
+	}
+	size, valid := parseHex(line)
+	if !valid || size > maxBody {
+		return nil, 0, false
+	}
+	dataStart := i + 1
+	if size == 0 {
+		if len(buf) >= dataStart+2 && buf[dataStart] == '\r' && buf[dataStart+1] == '\n' {
+			return nil, dataStart + 2, true
+		}
+		return nil, 0, false
+	}
+	dataEnd := dataStart + int(size)
+	if dataEnd+7 > len(buf) {
+		return nil, 0, false
+	}
+	if buf[dataEnd] == '\r' && buf[dataEnd+1] == '\n' &&
+		buf[dataEnd+2] == '0' && buf[dataEnd+3] == '\r' && buf[dataEnd+4] == '\n' &&
+		buf[dataEnd+5] == '\r' && buf[dataEnd+6] == '\n' {
+		return buf[dataStart:dataEnd], dataEnd + 7, true
+	}
+	return nil, 0, false
 }
 
 // maxChunkLine bounds a chunk-size line, extensions included, as net/http's

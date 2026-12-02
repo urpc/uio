@@ -25,9 +25,11 @@ import (
 const coarseClockTick = 100 * time.Millisecond
 
 type coarseSnapshot struct {
-	nano int64
-	sec  int64
-	date string
+	nano     int64
+	sec      int64
+	date     string
+	dateLine string // "Date: <date>\r\n"
+	okDate   string // "HTTP/1.1 200 OK\r\nDate: <date>\r\n"
 }
 
 var (
@@ -40,16 +42,22 @@ var (
 
 func makeCoarseSnapshot(now time.Time, prev *coarseSnapshot) *coarseSnapshot {
 	sec := now.Unix()
-	var date string
+	var date, dateLine, okDate string
 	if prev != nil && prev.sec == sec {
 		date = prev.date
+		dateLine = prev.dateLine
+		okDate = prev.okDate
 	} else {
 		date = now.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
+		dateLine = "Date: " + date + "\r\n"
+		okDate = "HTTP/1.1 200 OK\r\n" + dateLine
 	}
 	return &coarseSnapshot{
-		nano: now.UnixNano(),
-		sec:  sec,
-		date: date,
+		nano:     now.UnixNano(),
+		sec:      sec,
+		date:     date,
+		dateLine: dateLine,
+		okDate:   okDate,
 	}
 }
 

@@ -299,3 +299,86 @@ func TestDeferResumeReuseAcrossRequests(t *testing.T) {
 		}
 	}
 }
+
+// Pipelined single-chunk POSTs (fixed-length, single-chunk, empty chunked,
+// unread body, SpliceTo, and multi-chunk with trailer) stay strictly framed
+// and aligned across keep-alive turns on both native and stdio backends.
+func TestPipelinedInlinePostAndChunked(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		switch string(r.URI.Path) {
+		case "/echo":
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+			_, _ = w.Write(b)
+		case "/splice":
+			var buf bytes.Buffer
+			if _, err := r.SpliceTo(&buf); err != nil {
+				w.WriteHeader(StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
+			_, _ = w.Write(buf.Bytes())
+		case "/skip":
+			// Deliberately leave the inline body unread; framing must stay aligned.
+			w.Header().Set("Content-Length", "7")
+			_, _ = w.WriteString("skipped")
+		case "/trailer":
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(StatusBadRequest)
+				return
+			}
+			out := string(b) + ":" + r.Trailer.Get("X-Checksum")
+			w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+			_, _ = w.WriteString(out)
+		default:
+			w.Header().Set("Content-Length", "2")
+			_, _ = w.WriteString("ok")
+		}
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+
+	// Send 7 mixed requests in one write so the server parses them from a single
+	// inbound chunk: fixed POST, single-chunk POST, empty chunked POST, unread
+	// fixed POST, SpliceTo chunked POST, multi-chunk+trailer POST, and final GET.
+	wire := "" +
+		"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello" +
+		"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nworld!\r\n0\r\n\r\n" +
+		"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" +
+		"POST /skip HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nignore-me" +
+		"POST /splice HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nspliced\r\n0\r\n\r\n" +
+		"POST /trailer HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\nX-Checksum: 42\r\n\r\n" +
+		"GET /end HTTP/1.1\r\nHost: x\r\n\r\n"
+	if _, err := io.WriteString(c, wire); err != nil {
+		t.Fatal(err)
+	}
+
+	wants := []struct {
+		method string
+		body   string
+	}{
+		{"POST", "hello"},
+		{"POST", "world!"},
+		{"POST", ""},
+		{"POST", "skipped"},
+		{"POST", "spliced"},
+		{"POST", "abcd:42"},
+		{"GET", "ok"},
+	}
+	for i, want := range wants {
+		resp := readResp(t, br, want.method)
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("req %d read body: %v", i, err)
+		}
+		if string(got) != want.body {
+			t.Fatalf("req %d (%s): got %q, want %q", i, want.method, got, want.body)
+		}
+	}
+}

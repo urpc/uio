@@ -578,30 +578,32 @@ func (w *responseWriter) ensureHeader() error {
 // beyond the pooled buffer's growth).
 func (w *responseWriter) serializeHead(hasDate, hasConn bool) {
 	b := w.buf
-	if w.status == StatusOK {
-		b = append(b, "HTTP/1.1 200 OK\r\n"...)
+	if w.status == StatusOK && !w.req.Close && w.req.ProtoMinor == 1 && !hasDate {
+		b = append(b, cachedDateOK()...)
 	} else {
-		b = append(b, "HTTP/1.1 "...)
-		b = strconv.AppendInt(b, int64(w.status), 10)
-		b = append(b, ' ')
-		if t := statusText(w.status); t != "" {
-			b = append(b, t...)
+		if w.status == StatusOK {
+			b = append(b, "HTTP/1.1 200 OK\r\n"...)
+		} else {
+			b = append(b, "HTTP/1.1 "...)
+			b = strconv.AppendInt(b, int64(w.status), 10)
+			b = append(b, ' ')
+			if t := statusText(w.status); t != "" {
+				b = append(b, t...)
+			}
+			b = append(b, crlf...)
 		}
-		b = append(b, crlf...)
-	}
 
-	// Connection: close when the request or framing requires it; an HTTP/1.0
-	// keep-alive response must advertise keep-alive (1.0 closes by default).
-	if w.req.Close {
-		b = append(b, "Connection: close\r\n"...)
-	} else if w.req.ProtoMinor == 0 && !hasConn {
-		b = append(b, "Connection: keep-alive\r\n"...)
-	}
-	// Date (cached per second).
-	if !hasDate {
-		b = append(b, "Date: "...)
-		b = append(b, cachedDate()...)
-		b = append(b, crlf...)
+		// Connection: close when the request or framing requires it; an HTTP/1.0
+		// keep-alive response must advertise keep-alive (1.0 closes by default).
+		if w.req.Close {
+			b = append(b, "Connection: close\r\n"...)
+		} else if w.req.ProtoMinor == 0 && !hasConn {
+			b = append(b, "Connection: keep-alive\r\n"...)
+		}
+		// Date (cached per second).
+		if !hasDate {
+			b = append(b, cachedDateLine()...)
+		}
 	}
 	// Handler headers in order, sanitized against CRLF injection.
 	for i := range w.header.kv {
@@ -611,12 +613,23 @@ func (w *responseWriter) serializeHead(hasDate, hasConn bool) {
 	w.buf = b
 }
 
+// isStandardHeaderKey fast-paths common canonical response header names that
+// are already known valid RFC 9110 tokens, avoiding a per-byte validTokenStr
+// scan on every response.
+func isStandardHeaderKey(k string) bool {
+	switch k {
+	case "Content-Type", "Content-Length", "Content-Encoding", "Connection", "Date", "Server", "Cache-Control", "Vary":
+		return true
+	}
+	return false
+}
+
 // appendSanitizedHeaderStr appends "key: value\r\n", dropping a field whose
 // name is not a token and stripping CRLF/control bytes from the value, so a
 // handler reflecting user input into a header cannot inject extra fields
 // (response splitting, RFC 9112 §5.2).
 func appendSanitizedHeaderStr(b []byte, key, value string) []byte {
-	if !validTokenStr(key) {
+	if !isStandardHeaderKey(key) && !validTokenStr(key) {
 		return b
 	}
 	lk, lv := len(key), len(value)
@@ -774,22 +787,49 @@ func (w *responseWriter) finish() error {
 var dateCache atomic.Pointer[cachedDateValue]
 
 type cachedDateValue struct {
-	sec  int64
-	text string
+	sec      int64
+	text     string
+	dateLine string
+	okDate   string
+}
+
+func loadCachedDate() *cachedDateValue {
+	now := time.Now()
+	sec := now.Unix()
+	if v := dateCache.Load(); v != nil && v.sec == sec {
+		return v
+	}
+	text := now.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
+	dateLine := "Date: " + text + "\r\n"
+	v := &cachedDateValue{
+		sec:      sec,
+		text:     text,
+		dateLine: dateLine,
+		okDate:   "HTTP/1.1 200 OK\r\n" + dateLine,
+	}
+	dateCache.Store(v)
+	return v
 }
 
 func cachedDate() string {
 	if s := coarseState.Load(); s != nil {
 		return s.date
 	}
-	now := time.Now()
-	sec := now.Unix()
-	if v := dateCache.Load(); v != nil && v.sec == sec {
-		return v.text
+	return loadCachedDate().text
+}
+
+func cachedDateLine() string {
+	if s := coarseState.Load(); s != nil {
+		return s.dateLine
 	}
-	text := now.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
-	dateCache.Store(&cachedDateValue{sec: sec, text: text})
-	return text
+	return loadCachedDate().dateLine
+}
+
+func cachedDateOK() string {
+	if s := coarseState.Load(); s != nil {
+		return s.okDate
+	}
+	return loadCachedDate().okDate
 }
 
 // Defer parks this request's response: the handler returns at once, the
