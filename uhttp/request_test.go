@@ -382,3 +382,101 @@ func TestPipelinedInlinePostAndChunked(t *testing.T) {
 		}
 	}
 }
+
+func TestResponseHeadFastPathAndFallbacks(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		switch string(r.URI.Path) {
+		case "/explicit-date":
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Date", "Wed, 21 Oct 2015 07:28:00 GMT")
+			w.Header().Set("Content-Length", "4")
+			_, _ = w.WriteString("date")
+		case "/cl-and-te":
+			w.Header().Set("Content-Length", "99")
+			w.Header().Set("Transfer-Encoding", "chunked")
+			_, _ = w.WriteString("chunk")
+		case "/lower-cl":
+			w.Header().Set("content-length", "5")
+			_, _ = w.WriteString("lower")
+		case "/dup-cl":
+			w.Header().Add("Content-Length", "3")
+			w.Header().Add("Content-Length", "3")
+			_, _ = w.WriteString("dup")
+		case "/sanitize-ct":
+			w.Header().Set("Content-Type", "text/plain\r\nX-Injected: bad")
+			w.Header().Set("Content-Length", "3")
+			_, _ = w.WriteString("san")
+		case "/query-check":
+			out := string(r.URI.Path) + "|" + string(r.URI.RawQuery) + "|" + r.Header.Get("Host")
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Length", strconv.Itoa(len(out)))
+			_, _ = w.WriteString(out)
+		default:
+			w.WriteHeader(StatusNotFound)
+		}
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+
+	// Pipeline all edge cases over one keep-alive connection, including a
+	// lowercase "host:" header and a long origin target with '?' past byte 8.
+	wire := "" +
+		"GET /explicit-date HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /cl-and-te HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /lower-cl HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /dup-cl HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /sanitize-ct HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /query-check?a=1&b=2 HTTP/1.1\r\nhost: lower.example\r\nUser-Agent: test\r\n\r\n"
+	if _, err := io.WriteString(c, wire); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := readResp(t, br, "GET")
+	if got := resp.Header.Get("Date"); got != "Wed, 21 Oct 2015 07:28:00 GMT" {
+		t.Fatalf("explicit Date = %q", got)
+	}
+	if b, _ := io.ReadAll(resp.Body); string(b) != "date" {
+		t.Fatalf("explicit-date body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if resp.ContentLength != -1 {
+		t.Fatalf("cl-and-te should stream chunked, got ContentLength=%d", resp.ContentLength)
+	}
+	if b, _ := io.ReadAll(resp.Body); string(b) != "chunk" {
+		t.Fatalf("cl-and-te body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if b, _ := io.ReadAll(resp.Body); string(b) != "lower" {
+		t.Fatalf("lower-cl body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if b, _ := io.ReadAll(resp.Body); string(b) != "dup" {
+		t.Fatalf("dup-cl body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if resp.Header.Get("X-Injected") != "" {
+		t.Fatalf("CRLF injection was not stripped: %v", resp.Header)
+	}
+	if b, _ := io.ReadAll(resp.Body); string(b) != "san" {
+		t.Fatalf("sanitize-ct body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if b, _ := io.ReadAll(resp.Body); string(b) != "/query-check|a=1&b=2|lower.example" {
+		t.Fatalf("query-check body = %q", b)
+	}
+
+	// Control byte after '?' in query must still be rejected as 400.
+	c2, br2 := dial(t, addr)
+	if _, err := io.WriteString(c2, "GET /query-check?ok=\x01bad HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp = readResp(t, br2, "GET")
+	if resp.StatusCode != StatusBadRequest {
+		t.Fatalf("control byte in query status = %d, want 400", resp.StatusCode)
+	}
+}

@@ -503,6 +503,79 @@ func (w *responseWriter) ensureHeader() error {
 	if w.status == 0 {
 		w.status = StatusOK
 	}
+	// Single-pass fast path for the common HTTP/1.1 200 OK keep-alive response
+	// with a body: builds the wire head while validating framing in one walk
+	// over w.header.kv. Special headers (Date, Transfer-Encoding, duplicate or
+	// non-plain Content-Length) rewind w.buf and fall back to ensureHeaderSlow.
+	if w.status == StatusOK && !w.req.Close && w.req.ProtoMinor == 1 && w.req.Method != MethodHead {
+		if w.ensureHeaderFastOK() {
+			return nil
+		}
+	}
+	return w.ensureHeaderSlow()
+}
+
+func (w *responseWriter) ensureHeaderFastOK() bool {
+	b := append(w.buf[:0], cachedDateOK()...)
+	var hasCL bool
+	for i := range w.header.kv {
+		k := w.header.kv[i].key
+		v := w.header.kv[i].value
+		switch k {
+		case "Content-Type":
+			if isCleanASCIIHeaderVal(v) {
+				b = appendCleanHeader(b, k, v)
+			} else {
+				b = appendSanitizedHeaderStr(b, k, v)
+			}
+		case "Content-Length":
+			if hasCL {
+				goto slow
+			}
+			n, ok := parsePlainDecimal(v)
+			if !ok {
+				goto slow
+			}
+			hasCL = true
+			w.hasCL = true
+			w.contentLen = n
+			// parsePlainDecimal already proved every byte of v is '0'..'9'.
+			b = appendCleanHeader(b, k, v)
+		default:
+			switch len(k) {
+			case 4:
+				if equalFoldStrLower(k, "date") {
+					goto slow
+				}
+			case 14:
+				if equalFoldStrLower(k, "content-length") {
+					goto slow
+				}
+			case 17:
+				if equalFoldStrLower(k, "transfer-encoding") {
+					goto slow
+				}
+			}
+			b = appendSanitizedHeaderStr(b, k, v)
+		}
+	}
+	if !hasCL {
+		w.chunked = true
+		w.header.kv = append(w.header.kv, headerKV{key: "Transfer-Encoding", value: "chunked"})
+		b = append(b, "Transfer-Encoding: chunked\r\n"...)
+	}
+	b = append(b, '\r', '\n')
+	w.buf = b
+	w.headPending = true
+	return true
+slow:
+	w.hasCL = false
+	w.contentLen = 0
+	w.buf = b[:0]
+	return false
+}
+
+func (w *responseWriter) ensureHeaderSlow() error {
 	w.noBody = w.req.Method == MethodHead ||
 		w.status < 200 || w.status == StatusNoContent || w.status == StatusNotModified
 
@@ -624,6 +697,26 @@ func isStandardHeaderKey(k string) bool {
 	return false
 }
 
+// appendCleanHeader appends "key: value\r\n" assuming key is a valid token and
+// value contains only printable ASCII bytes.
+func appendCleanHeader(b []byte, key, value string) []byte {
+	lk, lv := len(key), len(value)
+	need := lk + lv + 4
+	n := len(b)
+	if cap(b)-n < need {
+		b = append(b, make([]byte, need)...)
+		b = b[:n]
+	}
+	dst := b[n : n+need]
+	copy(dst, key)
+	dst[lk] = ':'
+	dst[lk+1] = ' '
+	copy(dst[lk+2:], value)
+	dst[lk+2+lv] = '\r'
+	dst[lk+3+lv] = '\n'
+	return b[:n+need]
+}
+
 // appendSanitizedHeaderStr appends "key: value\r\n", dropping a field whose
 // name is not a token and stripping CRLF/control bytes from the value, so a
 // handler reflecting user input into a header cannot inject extra fields
@@ -632,22 +725,8 @@ func appendSanitizedHeaderStr(b []byte, key, value string) []byte {
 	if !isStandardHeaderKey(key) && !validTokenStr(key) {
 		return b
 	}
-	lk, lv := len(key), len(value)
-	need := lk + lv + 4
 	if isCleanASCIIHeaderVal(value) {
-		n := len(b)
-		if cap(b)-n < need {
-			b = append(b, make([]byte, need)...)
-			b = b[:n]
-		}
-		dst := b[n : n+need]
-		copy(dst, key)
-		dst[lk] = ':'
-		dst[lk+1] = ' '
-		copy(dst[lk+2:], value)
-		dst[lk+2+lv] = '\r'
-		dst[lk+3+lv] = '\n'
-		return b[:n+need]
+		return appendCleanHeader(b, key, value)
 	}
 	b = append(b, key...)
 	b = append(b, ':', ' ')

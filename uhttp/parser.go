@@ -119,14 +119,46 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 			return 0, false, ErrBadRequest
 		}
 		key := line[:colon]
-		// No whitespace allowed between field-name and colon (smuggling).
-		if key[len(key)-1] == ' ' || key[len(key)-1] == '\t' {
-			return 0, false, ErrSmuggling
+		// Fast path for canonical title-case header names: already known valid
+		// RFC 9110 tokens (no trailing OWS) and require no case-folding.
+		var protoKey uint8
+		canonical := true
+		switch string(key) {
+		case "Host":
+			protoKey = 1
+		case "Content-Length":
+			protoKey = 2
+		case "Transfer-Encoding":
+			protoKey = 3
+		case "Connection":
+			protoKey = 4
+		case "Expect":
+			protoKey = 5
+		case "Upgrade":
+			protoKey = 6
+		case "User-Agent", "Accept", "Accept-Encoding", "Content-Type",
+			"Accept-Language", "Cache-Control", "Origin", "Referer", "Authorization", "Cookie":
+			// Common non-framing headers: valid token, no protocol capture.
+		default:
+			canonical = false
+			// No whitespace allowed between field-name and colon (smuggling).
+			if key[len(key)-1] == ' ' || key[len(key)-1] == '\t' {
+				return 0, false, ErrSmuggling
+			}
+			if !validToken(key) {
+				return 0, false, ErrBadRequest
+			}
 		}
-		if !validToken(key) {
-			return 0, false, ErrBadRequest
+		// Typical wire format is "Key: value" (one leading space, no trailing
+		// OWS): peel a single leading space inline and only call trimOWS when
+		// additional OWS remains.
+		value := line[colon+1:]
+		if len(value) > 0 && value[0] == ' ' {
+			value = value[1:]
 		}
-		value := trimOWS(line[colon+1:])
+		if len(value) > 0 && (value[0] == ' ' || value[0] == '\t' || value[len(value)-1] == ' ' || value[len(value)-1] == '\t') {
+			value = trimOWS(value)
+		}
 		if !validHeaderValue(value) {
 			return 0, false, ErrBadRequest
 		}
@@ -138,40 +170,73 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 
 		// Capture protocol-significant headers in the same pass so framing and
 		// connection checks avoid rescanning req.Header.kv.
-		switch len(key) {
-		case 4:
-			if equalFoldLower(key, "host") {
+		if canonical {
+			switch protoKey {
+			case 1:
 				hostCount++
 				hostEmpty = len(value) == 0
-			}
-		case 6:
-			if !hasExpect && equalFoldLower(key, "expect") {
-				hasExpect = true
-				expectVal = value
-			}
-		case 7:
-			if !hasUpgrade && equalFoldLower(key, "upgrade") {
-				hasUpgrade = true
-				upgradeVal = value
-			}
-		case 10:
-			if !hasConn && equalFoldLower(key, "connection") {
-				hasConn = true
-				connVal = value
-			}
-		case 14:
-			if equalFoldLower(key, "content-length") {
+			case 2:
 				if clCount == 0 {
 					clFirst = value
 				}
 				clCount++
-			}
-		case 17:
-			if equalFoldLower(key, "transfer-encoding") {
+			case 3:
 				if teCount == 0 {
 					teFirst = value
 				}
 				teCount++
+			case 4:
+				if !hasConn {
+					hasConn = true
+					connVal = value
+				}
+			case 5:
+				if !hasExpect {
+					hasExpect = true
+					expectVal = value
+				}
+			case 6:
+				if !hasUpgrade {
+					hasUpgrade = true
+					upgradeVal = value
+				}
+			}
+		} else {
+			switch len(key) {
+			case 4:
+				if equalFoldLower(key, "host") {
+					hostCount++
+					hostEmpty = len(value) == 0
+				}
+			case 6:
+				if !hasExpect && equalFoldLower(key, "expect") {
+					hasExpect = true
+					expectVal = value
+				}
+			case 7:
+				if !hasUpgrade && equalFoldLower(key, "upgrade") {
+					hasUpgrade = true
+					upgradeVal = value
+				}
+			case 10:
+				if !hasConn && equalFoldLower(key, "connection") {
+					hasConn = true
+					connVal = value
+				}
+			case 14:
+				if equalFoldLower(key, "content-length") {
+					if clCount == 0 {
+						clFirst = value
+					}
+					clCount++
+				}
+			case 17:
+				if equalFoldLower(key, "transfer-encoding") {
+					if teCount == 0 {
+						teFirst = value
+					}
+					teCount++
+				}
 			}
 		}
 	}
@@ -179,34 +244,38 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 
 func parseRequestLine(line []byte, req *Request, lim limits) error {
 	// METHOD SP TARGET SP VERSION
-	sp1 := bytes.IndexByte(line, ' ')
-	if sp1 <= 0 {
-		return ErrBadRequest
-	}
-	methodBytes := line[:sp1]
-	method, standard := standardMethod(methodBytes)
-	if !standard {
-		if !validToken(methodBytes) {
+	var method string
+	var rest []byte
+	switch {
+	case len(line) >= 4 && string(line[:4]) == "GET ":
+		method = MethodGet
+		rest = line[4:]
+	case len(line) >= 5 && string(line[:5]) == "POST ":
+		method = MethodPost
+		rest = line[5:]
+	default:
+		sp1 := bytes.IndexByte(line, ' ')
+		if sp1 <= 0 {
 			return ErrBadRequest
 		}
-		method = string(methodBytes)
+		methodBytes := line[:sp1]
+		var standard bool
+		method, standard = standardMethod(methodBytes)
+		if !standard {
+			if !validToken(methodBytes) {
+				return ErrBadRequest
+			}
+			method = string(methodBytes)
+		}
+		rest = line[sp1+1:]
 	}
-	rest := line[sp1+1:]
-	sp2 := bytes.LastIndexByte(rest, ' ')
-	if sp2 <= 0 {
+	// A valid HTTP/1.x request line ends with " HTTP/1.1" or " HTTP/1.0"
+	// (9 bytes), preceded by a non-empty target.
+	if len(rest) < 10 || rest[len(rest)-9] != ' ' {
 		return ErrBadRequest
 	}
-	target := rest[:sp2]
-	version := rest[sp2+1:]
-	if len(target) == 0 || len(target) > lim.maxURILen {
-		return ErrURITooLong
-	}
-	if !validTarget(target) {
-		return ErrBadRequest
-	}
-	if len(version) != 8 {
-		return ErrBadRequest
-	}
+	target := rest[:len(rest)-9]
+	version := rest[len(rest)-8:]
 	switch string(version) {
 	case "HTTP/1.1":
 		req.ProtoMajor, req.ProtoMinor = 1, 1
@@ -215,7 +284,27 @@ func parseRequestLine(line []byte, req *Request, lim limits) error {
 	default:
 		return ErrBadRequest
 	}
+	if len(target) > lim.maxURILen {
+		return ErrURITooLong
+	}
 	req.Method = method
+	if target[0] == '/' && method != MethodConnect {
+		// Origin-form (the common case): validate target and split on '?' in
+		// one pass.
+		q, ok := scanOriginTarget(target)
+		if !ok {
+			return ErrBadRequest
+		}
+		if q >= 0 {
+			req.URI = URI{Raw: target, Path: target[:q], RawQuery: target[q+1:]}
+		} else {
+			req.URI = URI{Raw: target, Path: target}
+		}
+		return nil
+	}
+	if !validTarget(target) {
+		return ErrBadRequest
+	}
 	req.URI = parseURI(target, method)
 	return nil
 }
@@ -322,25 +411,29 @@ func resolveFraming(
 	return nil
 }
 
+// parsePlainDecimal parses a 1..18 digit ASCII decimal integer without
+// allocation. Up to 18 digits never overflows int64 and guarantees every byte
+// is a printable ASCII digit.
+func parsePlainDecimal(s string) (int64, bool) {
+	if len(s) == 0 || len(s) > 18 {
+		return 0, false
+	}
+	var n int64
+	for i := 0; i < len(s); i++ {
+		d := s[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		n = n*10 + int64(d)
+	}
+	return n, true
+}
+
 // parseContentLength parses a possibly comma-separated Content-Length whose
 // members must all be identical non-negative integers. Zero-allocation.
 func parseContentLength(b []byte) (int64, error) {
-	// Fast path for a single plain decimal integer (the 99.999% case):
-	// up to 18 digits never overflows int64 and needs no comma/OWS scan.
-	if len(b) > 0 && len(b) <= 18 {
-		var n int64
-		ok := true
-		for i := 0; i < len(b); i++ {
-			d := b[i] - '0'
-			if d > 9 {
-				ok = false
-				break
-			}
-			n = n*10 + int64(d)
-		}
-		if ok {
-			return n, nil
-		}
+	if n, ok := parsePlainDecimal(b2s(b)); ok {
+		return n, nil
 	}
 	return parseContentLengthSlow(b)
 }
@@ -472,6 +565,42 @@ func validTokenStr(s string) bool {
 }
 
 func isTokenChar(c byte) bool { return invalidToken[c] == 0 }
+
+// scanOriginTarget validates an origin-form request-target (same rule as
+// validTarget) and returns the index of the first '?' (or -1) in one pass.
+func scanOriginTarget(b []byte) (int, bool) {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		w := uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 |
+			uint64(b[i+4])<<32 | uint64(b[i+5])<<40 | uint64(b[i+6])<<48 | uint64(b[i+7])<<56
+		xq := w ^ 0x3f3f3f3f3f3f3f3f
+		hasQ := (xq - 0x0101010101010101) &^ xq
+		if ((w | (w - 0x2121212121212121) | (w + 0x0101010101010101) | hasQ) & 0x8080808080808080) != 0 {
+			goto slow
+		}
+	}
+	for ; i < len(b); i++ {
+		c := b[i]
+		if byte(c-0x21) >= 0x5e || c == '?' {
+			goto slow
+		}
+	}
+	return -1, true
+slow:
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c <= 0x20 || c == 0x7f {
+			return -1, false
+		}
+		if c == '?' {
+			if !validTarget(b[i+1:]) {
+				return -1, false
+			}
+			return i, true
+		}
+	}
+	return -1, true
+}
 
 // validTarget rejects control characters and spaces in the request-target.
 func validTarget(b []byte) bool {

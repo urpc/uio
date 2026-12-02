@@ -84,6 +84,10 @@ func (h *Header) Values(key string) []string {
 
 // Set replaces all values for key with one. No copy of key/value.
 func (h *Header) Set(key, value string) {
+	if len(h.kv) == 0 {
+		h.kv = append(h.kv, headerKV{key: key, value: value})
+		return
+	}
 	for i := range h.kv {
 		if equalFoldStr(h.kv[i].key, key) {
 			h.kv[i].key = key

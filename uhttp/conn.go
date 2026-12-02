@@ -116,6 +116,12 @@ type httpConn struct {
 	// server's registry while it serves HTTP; see connRegistry.
 	prev, next *httpConn
 	registered bool
+
+	// Per-turn request/response counts accumulated during onRead and flushed
+	// to the local stats stripe once per turn, avoiding per-request atomic
+	// updates across pipelined batches.
+	turnReqs  uint64
+	turnResps uint64
 }
 
 // connPool recycles connection state between connections. OnClose is a
@@ -243,6 +249,22 @@ func (hc *httpConn) onRead() error {
 	if hc.lingering {
 		return hc.linger()
 	}
+	err := hc.onReadLoop()
+	if hc.turnReqs != 0 || hc.turnResps != 0 {
+		st := hc.srv.stats.local()
+		if hc.turnReqs != 0 {
+			st.totalRequests.Add(hc.turnReqs)
+			hc.turnReqs = 0
+		}
+		if hc.turnResps != 0 {
+			st.totalResponses.Add(hc.turnResps)
+			hc.turnResps = 0
+		}
+	}
+	return err
+}
+
+func (hc *httpConn) onReadLoop() error {
 	for !hc.closed && !hc.lingering {
 		switch hc.state {
 		case stateHead:
@@ -272,7 +294,7 @@ func (hc *httpConn) onRead() error {
 						if !hc.req.hasBody() {
 							hc.req.head = chunk[:consumed]
 							hc.pendingDiscard = consumed
-							hc.srv.stats.local().totalRequests.Add(1)
+							hc.turnReqs++
 							if err := hc.dispatch(); err != nil {
 								return nil
 							}
@@ -286,7 +308,7 @@ func (hc *httpConn) onRead() error {
 									hc.pendingDiscard = total
 									hc.inlineBody = chunk[consumed:total]
 									hc.inlineReady = true
-									hc.srv.stats.local().totalRequests.Add(1)
+									hc.turnReqs++
 									if err := hc.dispatch(); err != nil {
 										return nil
 									}
@@ -297,7 +319,7 @@ func (hc *httpConn) onRead() error {
 								hc.pendingDiscard = consumed + bodyLen
 								hc.inlineBody = payload
 								hc.inlineReady = true
-								hc.srv.stats.local().totalRequests.Add(1)
+								hc.turnReqs++
 								if err := hc.dispatch(); err != nil {
 									return nil
 								}
@@ -515,7 +537,7 @@ func (hc *httpConn) startRequest() error {
 		return err
 	}
 	hc.req.head = hc.head // zero-copy raw head for a protocol handoff
-	hc.srv.stats.local().totalRequests.Add(1)
+	hc.turnReqs++
 
 	// Reject an oversized declared body before acknowledging 100-continue, so a
 	// known 413 is not preceded by a wasted 100 Continue.
@@ -776,7 +798,9 @@ func (hc *httpConn) bodyReady() (bool, error) {
 // dispatch runs the handler for a complete request, finishes the response,
 // drains any unread body, and resets for keep-alive or closes.
 func (hc *httpConn) dispatch() error {
-	hc.idle.Store(false)
+	if hc.idle.Load() {
+		hc.idle.Store(false)
+	}
 	// CONNECT establishes a tunnel rather than a request/response exchange.
 	if hc.req.Method == MethodConnect {
 		if hc.req.hasBody() {
@@ -833,18 +857,17 @@ func (hc *httpConn) dispatch() error {
 		// func wakes the connection and finalizeDeferred completes it. The
 		// write deadline already follows those off-turn flushes.
 		hc.state = stateDeferred
-		hc.idle.Store(false)
 		return nil
 	}
 	finishErr := hc.rw.finish()
 	hc.respBuf = hc.rw.buf
-	hc.srv.stats.local().totalResponses.Add(1)
+	hc.turnResps++
 
 	// Drain unread body so the next request parses cleanly (bounded).
 	drainErr := hc.drainBody()
 
 	hijacked := hc.rw.hijacked
-	closeConn := hc.req.Close || hc.rw.req.Close || finishErr != nil || drainErr != nil || hijacked || hc.srv.shuttingDown.Load()
+	closeConn := hc.req.Close || finishErr != nil || drainErr != nil || hijacked || hc.srv.shuttingDown.Load()
 
 	if hijacked {
 		hc.handOver()      // the handoff driver owns the connection and its timers
