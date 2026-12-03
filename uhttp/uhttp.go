@@ -40,6 +40,7 @@ const (
 	MethodHead    = "HEAD"
 	MethodPost    = "POST"
 	MethodPut     = "PUT"
+	MethodPatch   = "PATCH"
 	MethodDelete  = "DELETE"
 	MethodConnect = "CONNECT"
 	MethodOptions = "OPTIONS"
@@ -53,11 +54,14 @@ const (
 	StatusEarlyHints         = 103
 	StatusOK                 = 200
 	StatusNoContent          = 204
+	StatusMovedPermanently   = 301
 	StatusNotModified        = 304
+	StatusTemporaryRedirect  = 307
 	StatusBadRequest         = 400
 	StatusUnauthorized       = 401
 	StatusForbidden          = 403
 	StatusNotFound           = 404
+	StatusMethodNotAllowed   = 405
 	StatusRequestTimeout     = 408
 	StatusLengthRequired     = 411
 	StatusPreconditionFailed = 412
@@ -103,8 +107,12 @@ func statusText(code int) string {
 		return "OK"
 	case 204:
 		return "No Content"
+	case 301:
+		return "Moved Permanently"
 	case 304:
 		return "Not Modified"
+	case 307:
+		return "Temporary Redirect"
 	case 400:
 		return "Bad Request"
 	case 401:
@@ -113,6 +121,8 @@ func statusText(code int) string {
 		return "Forbidden"
 	case 404:
 		return "Not Found"
+	case 405:
+		return "Method Not Allowed"
 	case 408:
 		return "Request Timeout"
 	case 411:

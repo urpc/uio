@@ -713,6 +713,8 @@ func standardMethod(b []byte) (string, bool) {
 		return MethodHead, true
 	case MethodPut:
 		return MethodPut, true
+	case MethodPatch:
+		return MethodPatch, true
 	case MethodDelete:
 		return MethodDelete, true
 	case MethodConnect:

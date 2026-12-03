@@ -47,7 +47,16 @@ type Request struct {
 
 	ctx context.Context
 
+	params      [8]pathParam // inline zero-alloc path parameters populated by ServeMux
+	extraParams []pathParam  // overflow when a route binds more than 8 parameters
+	nparams     uint8        // active entries in params (0..8)
+
 	bodyClaim bool // ReceiveFile/SpliceTo claim the body once (handler goroutine only)
+}
+
+type pathParam struct {
+	name  string
+	value []byte // aliases r.URI.Path for ServeMux matches
 }
 
 // reset clears per-request fields before parseHead while preserving the
@@ -64,7 +73,93 @@ func (r *Request) reset(remote netip.AddrPort) {
 	r.UpgradeProtocol = ""
 	r.head = nil
 	r.ctx = nil
+	r.resetPathParams()
 	r.bodyClaim = false
+}
+
+func (r *Request) resetPathParams() {
+	if n := r.nparams; n > 0 {
+		for i := uint8(0); i < n; i++ {
+			r.params[i].name = ""
+			r.params[i].value = nil
+		}
+		r.nparams = 0
+	}
+	if len(r.extraParams) > 0 {
+		clear(r.extraParams)
+		r.extraParams = r.extraParams[:0]
+	}
+}
+
+func (r *Request) rollbackPathParams(savedN uint8, savedExtra int) {
+	if r.nparams != savedN {
+		for i := savedN; i < r.nparams; i++ {
+			r.params[i].name = ""
+			r.params[i].value = nil
+		}
+		r.nparams = savedN
+	}
+	if len(r.extraParams) != savedExtra {
+		clear(r.extraParams[savedExtra:])
+		r.extraParams = r.extraParams[:savedExtra]
+	}
+}
+
+func (r *Request) paramCount() int {
+	return int(r.nparams) + len(r.extraParams)
+}
+
+func (r *Request) addPathParam(name string, value []byte) {
+	if int(r.nparams) < len(r.params) {
+		r.params[r.nparams] = pathParam{name: name, value: value}
+		r.nparams++
+		return
+	}
+	r.extraParams = append(r.extraParams, pathParam{name: name, value: value})
+}
+
+// PathValue returns the value for the named path wildcard bound by ServeMux,
+// or "" if not present. The returned string aliases r.URI.Path and is valid
+// for the duration of the handler call; copy it if retained beyond the call.
+func (r *Request) PathValue(name string) string {
+	return b2s(r.PathValueBytes(name))
+}
+
+// PathValueBytes returns the value for the named path wildcard bound by
+// ServeMux as a read-only zero-copy byte slice aliasing r.URI.Path, or nil if
+// not present. Do not mutate the returned bytes; copy them if retained beyond
+// the handler call.
+func (r *Request) PathValueBytes(name string) []byte {
+	for i := uint8(0); i < r.nparams; i++ {
+		if r.params[i].name == name {
+			return r.params[i].value
+		}
+	}
+	for i := range r.extraParams {
+		if r.extraParams[i].name == name {
+			return r.extraParams[i].value
+		}
+	}
+	return nil
+}
+
+// SetPathValue sets name to value so handlers and tests can inspect or
+// override wildcard bindings on r.
+func (r *Request) SetPathValue(name, value string) {
+	val := s2b(value)
+	for i := uint8(0); i < r.nparams; i++ {
+		if r.params[i].name == name {
+			r.params[i].value = val
+			return
+		}
+	}
+	for i := range r.extraParams {
+		if r.extraParams[i].name == name {
+			r.extraParams[i].value = val
+			return
+		}
+	}
+	r.addPathParam(name, val)
 }
 
 // Context returns the request's context, cancelled when the connection closes.

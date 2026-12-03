@@ -127,6 +127,42 @@ a negative value to disable them. The underlying transport is still reachable
 through `Server.Events()` for advanced hooks or custom layers; ordinary serving
 needs only `Options`, `Serve`, and `Listen`.
 
+## Routing (`ServeMux`)
+
+`NewServeMux` provides a lock-free, zero-allocation router following Go 1.22+
+pattern syntax:
+
+```go
+mux := uhttp.NewServeMux()
+mux.HandleFunc("GET /{$}", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+	_, _ = w.WriteString("home\n")
+})
+mux.HandleFunc("GET /users/{id}", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+	_, _ = w.WriteString("user " + r.PathValue("id") + "\n")
+})
+mux.HandleFunc("GET /static/{path...}", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+	_, _ = w.Write(r.PathValueBytes("path"))
+})
+mux.NotFound = uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
+	w.WriteHeader(uhttp.StatusNotFound)
+})
+
+srv := uhttp.NewServer(uhttp.Options{Handler: mux})
+```
+
+- **Patterns**: optional method prefix (`GET` matches `HEAD` unless `HEAD` is
+  registered separately), static paths (O(1) flat lookup), single-segment
+  wildcards (`{id}`), catch-all wildcards (`{path...}`), subtree prefixes
+  (`/files/`), and exact-end anchors (`/{$}`). Invalid or conflicting patterns
+  panic on registration.
+- **Zero-copy parameters**: `r.PathValue(name)` and `r.PathValueBytes(name)`
+  alias `r.URI.Path` for the duration of the handler call (copy if retained).
+- **Redirects & fallbacks**: non-canonical paths (`//`, `/.`, `/..`) and missing
+  trailing slashes on subtrees redirect automatically (`301` for `GET`/`HEAD`,
+  `307` for other methods, preserving query strings). Unmatched routes invoke
+  `NotFound` (default `404`) or `MethodNotAllowed` after setting `Allow`
+  (default `405`).
+
 ## Behind `net/http`
 
 `AdaptHandler` converts any `net/http.Handler` — a `http.ServeMux`, an existing

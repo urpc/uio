@@ -521,6 +521,39 @@ func (hc *httpConn) preservePendingHead() {
 			discard += int(hc.body.total)
 		}
 	}
+	// Preserve any ServeMux path parameters bound before Hijack/SwitchProtocols/
+	// Defer by recording their byte range inside the old URI.Path and re-basing
+	// them onto the reparsed hc.head copy.
+	type savedParam struct {
+		name  string
+		value []byte
+		start int // >= 0 when value aliased oldPath[start:end]
+		end   int
+	}
+	var savedParams []savedParam
+	if n := hc.req.paramCount(); n > 0 {
+		oldPath := hc.req.URI.Path
+		base := uintptr(unsafe.Pointer(unsafe.SliceData(oldPath)))
+		limit := base + uintptr(len(oldPath))
+		savedParams = make([]savedParam, 0, n)
+		capture := func(p pathParam) {
+			sp := savedParam{name: p.name, value: p.value, start: -1}
+			if len(oldPath) > 0 && len(p.value) <= len(oldPath) {
+				ptr := uintptr(unsafe.Pointer(unsafe.SliceData(p.value)))
+				if ptr >= base && ptr+uintptr(len(p.value)) <= limit {
+					sp.start = int(ptr - base)
+					sp.end = sp.start + len(p.value)
+				}
+			}
+			savedParams = append(savedParams, sp)
+		}
+		for i := uint8(0); i < hc.req.nparams; i++ {
+			capture(hc.req.params[i])
+		}
+		for _, p := range hc.req.extraParams {
+			capture(p)
+		}
+	}
 	hc.head = append(hc.head[:0], hc.req.head...)
 	_, _ = hc.conn.Discard(discard)
 	hc.pendingDiscard = 0
@@ -532,6 +565,16 @@ func (hc *httpConn) preservePendingHead() {
 	hc.req.reset(hc.remote)
 	_ = parseHead(hc.head, &hc.req, hc.lim)
 	hc.req.head = hc.head
+	if len(savedParams) > 0 {
+		newPath := hc.req.URI.Path
+		for _, sp := range savedParams {
+			if sp.start >= 0 && sp.end <= len(newPath) {
+				hc.req.addPathParam(sp.name, newPath[sp.start:sp.end])
+			} else {
+				hc.req.addPathParam(sp.name, sp.value)
+			}
+		}
+	}
 }
 
 func (hc *httpConn) handleParseError(err error) {
