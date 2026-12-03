@@ -500,22 +500,35 @@ func (hc *httpConn) flushPendingDiscard() {
 }
 
 // preservePendingHead copies a zero-copy head into hc.head and re-points
-// hc.req before discarding only the head from inbound, so callers that inspect
-// r.RawHead() or r.Header after Hijack/SwitchProtocols never read recycled
-// inbound memory and any unconsumed bytes after the head stay on the socket.
+// hc.req before discarding the consumed bytes from inbound, so callers that
+// inspect r.RawHead() or r.Header after Hijack/SwitchProtocols never read
+// recycled inbound memory and any unconsumed bytes after the head stay on the
+// socket.
 func (hc *httpConn) preservePendingHead() {
 	if hc.pendingDiscard == 0 {
 		return
 	}
 	discard := len(hc.req.head)
-	if hc.inlineReady && !hc.req.Chunked && hc.body.total > 0 {
-		discard += int(hc.body.total)
+	if hc.inlineReady {
+		if hc.req.Chunked {
+			if hc.body.done {
+				// Complete single-chunk body already consumed by the handler:
+				// discard the framed chunked body bytes too so they do not
+				// leak into the hijacked stream.
+				discard = hc.pendingDiscard
+			}
+		} else if hc.body.total > 0 {
+			discard += int(hc.body.total)
+		}
 	}
 	hc.head = append(hc.head[:0], hc.req.head...)
 	_, _ = hc.conn.Discard(discard)
 	hc.pendingDiscard = 0
 	hc.inlineReady = false
 	hc.inlineBody = nil
+	hc.body.inline = nil
+	hc.body.inlineMode = false
+	hc.body.done = true
 	hc.req.reset(hc.remote)
 	_ = parseHead(hc.head, &hc.req, hc.lim)
 	hc.req.head = hc.head
@@ -893,17 +906,15 @@ func (hc *httpConn) dispatch() error {
 	hc.respBuf = hc.rw.buf
 	hc.turnResps++
 
-	// Drain unread body so the next request parses cleanly (bounded).
-	drainErr := hc.drainBody()
-
 	hijacked := hc.rw.hijacked
-	closeConn := hc.req.Close || finishErr != nil || drainErr != nil || hijacked || hc.srv.shuttingDown.Load()
-
 	if hijacked {
 		hc.handOver()      // the handoff driver owns the connection and its timers
 		_ = hc.conn.Wake() // drain bytes buffered after the handoff
 		return nil
 	}
+	// Drain unread body so the next request parses cleanly (bounded).
+	drainErr := hc.drainBody()
+	closeConn := hc.req.Close || finishErr != nil || drainErr != nil || hc.srv.shuttingDown.Load()
 	if closeConn {
 		hc.closed = true
 		_ = hc.conn.Close()

@@ -21,6 +21,7 @@ package uio
 import (
 	"errors"
 	"io"
+	"math/bits"
 	"net"
 	"unsafe"
 
@@ -147,6 +148,16 @@ func (conn *fdConn) coalesceBlockSize() int {
 	return min(64<<10, conn.events().readBufSize*2)
 }
 
+// borrowHeadroom is the maximum capacity of a borrowed turn-local scratch
+// buffer (matching bytebuf's power-of-two size class for coalesceBlockSize).
+func (conn *fdConn) borrowHeadroom() int {
+	n := conn.coalesceBlockSize()
+	if n <= 1 {
+		return 1
+	}
+	return 1 << bits.Len(uint(n-1))
+}
+
 // coalesceOwnedMax is the largest owned buffer a corked round copies into its
 // outbound tail for its size alone: up to here the copy costs less than the
 // writev segment it saves.
@@ -192,7 +203,7 @@ func (conn *fdConn) queueOwnedWrite(owned *bytebuf.Buffer, size int) (int, error
 		bytebuf.ReleaseBuffer(owned)
 		return 0, net.ErrClosed
 	}
-	if !conn.reservePending(int64(size)) {
+	if !conn.reservePendingOutside(int64(size)) {
 		conn.submitMu.Unlock()
 		return 0, conn.errOutboundOverflow()
 	}
@@ -215,6 +226,30 @@ func (conn *fdConn) reservePending(size int64) bool {
 			return false
 		}
 		if conn.pending.CompareAndSwap(old, old+size) {
+			return true
+		}
+	}
+}
+
+// reservePendingOutside reserves size for a cross-goroutine writer while
+// respecting an in-flight BorrowTurnWrite (Dekker paired with writeBorrowFlag
+// in BorrowTurnWrite) so CommitTurnWrite cannot exceed MaxOutboundBuffered.
+func (conn *fdConn) reservePendingOutside(size int64) bool {
+	limit := int64(conn.payloadLimit())
+	if limit <= 0 {
+		conn.pending.Add(size)
+		return true
+	}
+	for {
+		old := conn.pending.Load()
+		if size > limit-old {
+			return false
+		}
+		if conn.pending.CompareAndSwap(old, old+size) {
+			if conn.writeState.Load()&writeBorrowFlag != 0 && old+size+int64(conn.borrowHeadroom()) > limit {
+				conn.pending.Add(-size)
+				return false
+			}
 			return true
 		}
 	}
@@ -594,9 +629,14 @@ func (conn *fdConn) dropScratch() {
 		return
 	}
 	conn.scratch = nil
+	basePlusOne := holder.borrowBasePlusOne.Swap(0)
 	if out := holder.out; out != nil {
-		if n := out.Len(); n > 0 {
-			conn.pending.Add(-int64(n))
+		committed := out.Len()
+		if basePlusOne > 0 {
+			committed = int(basePlusOne - 1)
+		}
+		if committed > 0 {
+			conn.pending.Add(-int64(committed))
 		}
 		bytebuf.ReleaseBuffer(out)
 		holder.out = nil

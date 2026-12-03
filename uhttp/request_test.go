@@ -26,6 +26,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/urpc/uio"
 )
 
 // On a sync handler, ReceiveFile/SpliceTo fall back to a buffered copy.
@@ -478,5 +480,80 @@ func TestResponseHeadFastPathAndFallbacks(t *testing.T) {
 	resp = readResp(t, br2, "GET")
 	if resp.StatusCode != StatusBadRequest {
 		t.Fatalf("control byte in query status = %d, want 400", resp.StatusCode)
+	}
+}
+
+// Hijacking after reading a complete single-chunk chunked body on the inline
+// fast path must discard the framed chunk bytes cleanly so the hijacked stream
+// begins at the post-request bytes rather than the chunked body framing.
+func TestHijackAfterInlineSingleChunkBody(t *testing.T) {
+	rawHeadCh := make(chan string, 1)
+	bodyCh := make(chan string, 1)
+	hijackErrCh := make(chan error, 1)
+
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			hijackErrCh <- err
+			return
+		}
+		bodyCh <- string(body)
+		c, err := w.Hijack()
+		if err != nil {
+			hijackErrCh <- err
+			return
+		}
+		rawHeadCh <- string(r.RawHead())
+		// Install a raw echo driver that sends any bytes following the HTTP request.
+		c.SetUserdata(uio.FuncHandler{
+			Read: func(c uio.Conn) error {
+				n := c.InboundBuffered()
+				if n == 0 {
+					return nil
+				}
+				buf := make([]byte, n)
+				nr, _ := c.Read(buf)
+				if nr > 0 {
+					_, _ = c.Write(buf[:nr])
+					_ = c.Flush()
+				}
+				return nil
+			},
+		})
+		_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+		_ = c.Flush()
+		hijackErrCh <- nil
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+
+	// Send the single-chunk request and raw post-hijack bytes in one write so the
+	// inline chunked fast path fires.
+	wire := "POST /hijack HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"5\r\nhello\r\n0\r\n\r\n" +
+		"RAW-AFTER-HIJACK"
+	if _, err := io.WriteString(c, wire); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-hijackErrCh; err != nil {
+		t.Fatalf("hijack handler err: %v", err)
+	}
+	if got := <-bodyCh; got != "hello" {
+		t.Fatalf("request body = %q, want hello", got)
+	}
+	if head := <-rawHeadCh; !strings.HasPrefix(head, "POST /hijack HTTP/1.1\r\n") {
+		t.Fatalf("preserved RawHead = %q", head)
+	}
+	resp := readResp(t, br, "POST")
+	_, _ = io.ReadAll(resp.Body)
+
+	// The echoed raw bytes must be exactly "RAW-AFTER-HIJACK", with no leftover
+	// "5\r\nhello\r\n0\r\n\r\n" framing from the chunked body.
+	gotRaw := make([]byte, len("RAW-AFTER-HIJACK"))
+	if _, err := io.ReadFull(br, gotRaw); err != nil {
+		t.Fatalf("read echoed raw bytes: %v", err)
+	}
+	if string(gotRaw) != "RAW-AFTER-HIJACK" {
+		t.Fatalf("hijacked stream got %q, want %q", gotRaw, "RAW-AFTER-HIJACK")
 	}
 }

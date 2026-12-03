@@ -1336,3 +1336,62 @@ func TestBorrowAndCommitTurnWrite(t *testing.T) {
 	conn.scratch = nil
 	conn.ioOwner.Store(0)
 }
+
+func TestBorrowTurnWriteBoundsConcurrentOutsideWriteAndDropScratch(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+
+	// MaxOutboundBuffered is large enough for one scratch block (2*4KiB=8KiB)
+	// plus 1 KiB of spare room, so BorrowTurnWrite succeeds.
+	ev := &Events{ReadBufferSize: 4 << 10, WriteBufferedThreshold: 64, MaxOutboundBuffered: 9 << 10}
+	if err := ev.initConfig(); err != nil {
+		t.Fatal(err)
+	}
+	loop, err := newEventLoop(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loop.closePoller(nil)
+
+	conn := &fdConn{fd: int32(fds[0]), turn: turnCorked}
+	conn.entry = ev.plainEntry()
+	conn.loop = loop
+	conn.ioOwner.Store(currentGoroutineID())
+	holder := ev.readPool.Get()
+	conn.scratch = holder
+
+	buf, ok := conn.BorrowTurnWrite(16)
+	if !ok || buf == nil {
+		t.Fatal("BorrowTurnWrite failed")
+	}
+	// An external writer attempting to reserve 2 KiB while the 8 KiB scratch is
+	// borrowed would let CommitTurnWrite push pending past 9 KiB, so it must be
+	// refused with ErrOutboundOverflow.
+	if conn.reservePendingOutside(2 << 10) {
+		t.Fatal("reservePendingOutside bypassed BorrowTurnWrite headroom")
+	}
+	// A 1 KiB external write still fits alongside the full 8 KiB scratch headroom.
+	if !conn.reservePendingOutside(1 << 10) {
+		t.Fatal("reservePendingOutside refused write that fits alongside headroom")
+	}
+	conn.pending.Add(-(1 << 10))
+
+	// Appending to the borrowed buffer without calling CommitTurnWrite and then
+	// dropping scratch (simulating an abnormal turn exit) must not underflow
+	// conn.pending below zero.
+	dst, ok := buf.TryReserve(32)
+	if !ok {
+		t.Fatal("TryReserve failed")
+	}
+	copy(dst, "uncommitted-borrowed-bytes-12345")
+	conn.dropScratch()
+	conn.releaseWrite()
+	if got := conn.pending.Load(); got != 0 {
+		t.Fatalf("conn.pending after uncommitted dropScratch = %d, want 0", got)
+	}
+	conn.ioOwner.Store(0)
+}

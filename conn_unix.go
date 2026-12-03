@@ -173,6 +173,11 @@ const (
 	// behind the last of them (see outTargetLocked). It changes under
 	// submitMu, with the ranges.
 	writeFileTailFlag
+	// writeBorrowFlag marks a turn-local scratch borrow (BorrowTurnWrite)
+	// under payloadLimit whose bytes are not yet added to conn.pending.
+	// Cross-goroutine writers reserve borrowHeadroom while it is set so
+	// CommitTurnWrite cannot push conn.pending past MaxOutboundBuffered.
+	writeBorrowFlag
 )
 
 // Bits in fdConn.turn, read and written only by the running turn. The cork

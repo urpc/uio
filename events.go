@@ -69,6 +69,11 @@ type Executor interface {
 type readBuffer struct {
 	bytes []byte
 	out   *bytebuf.Buffer
+	// borrowBasePlusOne is 0 unless BorrowTurnWrite lent out and CommitTurnWrite
+	// has not accounted the appended bytes yet; when positive, borrowBasePlusOne-1
+	// is the number of bytes already accounted in conn.pending so dropScratch
+	// never underflows conn.pending on an abnormal turn exit.
+	borrowBasePlusOne atomic.Int64
 }
 
 // entry is what one endpoint — a Listen, a Dial, an Adopt — hands each of

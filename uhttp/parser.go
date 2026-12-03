@@ -74,9 +74,9 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 		teFirst    []byte
 		clCount    int
 		clFirst    []byte
-		hasExpect  bool
+		expectCnt  int
 		expectVal  []byte
-		hasConn    bool
+		connCnt    int
 		connVal    []byte
 		hasUpgrade bool
 		upgradeVal []byte
@@ -88,7 +88,7 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 			if consumed > lim.maxHeaderBytes {
 				return 0, false, ErrHeaderTooLarge
 			}
-			if err := resolveFraming(req, hostCount, hostEmpty, teCount, teFirst, clCount, clFirst, hasExpect, expectVal, hasConn, connVal, hasUpgrade, upgradeVal); err != nil {
+			if err := resolveFraming(req, hostCount, hostEmpty, teCount, teFirst, clCount, clFirst, expectCnt, expectVal, connCnt, connVal, hasUpgrade, upgradeVal); err != nil {
 				return 0, false, err
 			}
 			return consumed, true, nil
@@ -186,15 +186,15 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 				}
 				teCount++
 			case 4:
-				if !hasConn {
-					hasConn = true
+				if connCnt == 0 {
 					connVal = value
 				}
+				connCnt++
 			case 5:
-				if !hasExpect {
-					hasExpect = true
+				if expectCnt == 0 {
 					expectVal = value
 				}
+				expectCnt++
 			case 6:
 				if !hasUpgrade {
 					hasUpgrade = true
@@ -209,9 +209,11 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 					hostEmpty = len(value) == 0
 				}
 			case 6:
-				if !hasExpect && equalFoldLower(key, "expect") {
-					hasExpect = true
-					expectVal = value
+				if equalFoldLower(key, "expect") {
+					if expectCnt == 0 {
+						expectVal = value
+					}
+					expectCnt++
 				}
 			case 7:
 				if !hasUpgrade && equalFoldLower(key, "upgrade") {
@@ -219,9 +221,11 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 					upgradeVal = value
 				}
 			case 10:
-				if !hasConn && equalFoldLower(key, "connection") {
-					hasConn = true
-					connVal = value
+				if equalFoldLower(key, "connection") {
+					if connCnt == 0 {
+						connVal = value
+					}
+					connCnt++
 				}
 			case 14:
 				if equalFoldLower(key, "content-length") {
@@ -316,8 +320,8 @@ func resolveFraming(
 	hostCount int, hostEmpty bool,
 	teCount int, teFirst []byte,
 	clCount int, clFirst []byte,
-	hasExpect bool, expectVal []byte,
-	hasConn bool, connVal []byte,
+	expectCnt int, expectVal []byte,
+	connCnt int, connVal []byte,
 	hasUpgrade bool, upgradeVal []byte,
 ) error {
 	if teCount > 0 {
@@ -381,22 +385,56 @@ func resolveFraming(
 
 	// Expect (RFC 9110 §10.1.1): only 100-continue is understood; any other
 	// expectation is refused with 417. HTTP/1.0 MUST ignore the expectation.
-	if req.ProtoMinor == 1 && hasExpect {
-		if equalFoldLower(expectVal, "100-continue") {
-			req.ExpectContinue = true
+	if req.ProtoMinor == 1 && expectCnt > 0 {
+		if expectCnt == 1 {
+			if equalFoldLower(expectVal, "100-continue") {
+				req.ExpectContinue = true
+			} else {
+				return ErrExpectationFailed
+			}
 		} else {
-			return ErrExpectationFailed
+			for i := range req.Header.kv {
+				if equalFoldStrLower(req.Header.kv[i].key, "expect") {
+					if equalFoldLower(s2b(req.Header.kv[i].value), "100-continue") {
+						req.ExpectContinue = true
+					} else {
+						return ErrExpectationFailed
+					}
+				}
+			}
 		}
 	}
 
-	if hasConn {
-		hasClose := containsToken(connVal, "close")
+	if connCnt > 0 {
+		var hasClose, hasKeep, hasUp bool
+		if connCnt == 1 {
+			hasClose = containsToken(connVal, "close")
+			if req.ProtoMinor == 0 {
+				hasKeep = containsToken(connVal, "keep-alive")
+			}
+			hasUp = containsToken(connVal, "upgrade")
+		} else {
+			for i := range req.Header.kv {
+				if equalFoldStrLower(req.Header.kv[i].key, "connection") {
+					v := s2b(req.Header.kv[i].value)
+					if containsToken(v, "close") {
+						hasClose = true
+					}
+					if req.ProtoMinor == 0 && containsToken(v, "keep-alive") {
+						hasKeep = true
+					}
+					if containsToken(v, "upgrade") {
+						hasUp = true
+					}
+				}
+			}
+		}
 		if req.ProtoMinor == 0 {
-			req.Close = hasClose || !containsToken(connVal, "keep-alive")
+			req.Close = hasClose || !hasKeep
 		} else {
 			req.Close = hasClose
 		}
-		req.Upgrade = containsToken(connVal, "upgrade")
+		req.Upgrade = hasUp
 	} else if req.ProtoMinor == 0 {
 		req.Close = true
 	}

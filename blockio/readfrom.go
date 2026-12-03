@@ -68,29 +68,49 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 	}
 
 	var total int64
-	for attempt := range 2 {
-		sent, err := uio.SendFile(c.raw, file, -1, want-total)
-		total += sent
-		if limit != nil {
-			limit.N -= sent
-		}
-		if err == nil {
-			// Wait until the range is mostly on the wire, matching socket semantics.
-			return total, c.gate.waitRoom(0, false)
-		}
-		if !errors.Is(err, uio.ErrOutboundOverflow) {
-			return total, err
-		}
-		// If the queue had bytes ahead of us on a native stream with a small
-		// MaxOutboundBuffered, wait once for progress and retry SendFile before
-		// falling back to userspace chunks.
-		if attempt == 0 && total == 0 && c.raw.OutboundBuffered() > 0 {
-			if werr := c.gate.waitRoom(0, true); werr != nil {
-				return 0, werr
+	// Submit file ranges in bounded writeWindow slices so SetWriteDeadline
+	// stops further queuing promptly instead of handing a multi-gigabyte file
+	// to the transport before the first deadline check.
+	for total < want {
+		step := min(want-total, int64(writeWindow))
+		fallback := false
+		for attempt := range 2 {
+			if err := c.gate.waitRoom(0, false); err != nil {
+				return total, err
 			}
-			continue
+			sent, err := uio.SendFile(c.raw, file, -1, step)
+			total += sent
+			if limit != nil {
+				limit.N -= sent
+			}
+			if err == nil {
+				if sent == 0 {
+					return total, c.gate.waitRoom(0, false)
+				}
+				break
+			}
+			if !errors.Is(err, uio.ErrOutboundOverflow) {
+				return total, err
+			}
+			// If the queue had bytes ahead of us on a native stream with a small
+			// MaxOutboundBuffered, wait once for progress and retry SendFile before
+			// falling back to userspace chunks.
+			if attempt == 0 && sent == 0 && c.raw.OutboundBuffered() > 0 {
+				if werr := c.gate.waitRoom(0, true); werr != nil {
+					return total, werr
+				}
+				continue
+			}
+			fallback = true
+			break
 		}
-		break
+		if fallback {
+			break
+		}
+	}
+	if total >= want {
+		// Wait until the range is mostly on the wire, matching socket semantics.
+		return total, c.gate.waitRoom(0, false)
 	}
 
 	// Fallback for transports where SendFile buffers in userspace and refused

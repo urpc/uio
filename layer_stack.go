@@ -192,6 +192,10 @@ type stack struct {
 	shutsPending atomic.Int32
 	// filePumps counts layers that currently hold queued SendFile ranges.
 	filePumps atomic.Int32
+	// fileDrain bounds a graceful close waiting on queued SendFile ranges so a
+	// stalled peer cannot hold the connection and duplicated file descriptors
+	// indefinitely before socketClose installs its own linger bound.
+	fileDrain atomic.Pointer[stackDrainBound]
 
 	// turnPhase tracks the turn lifecycle: turnIdle outside a turn, turnActive
 	// while layer/handler callbacks run (DeferTurnFlush / InOwnTurn may return
@@ -237,6 +241,54 @@ type timerSlot struct {
 	every time.Duration
 }
 
+// stackDrainBound is a graceful close's timer while queued SendFile ranges
+// drain through layers before socketClose runs.
+type stackDrainBound struct {
+	timer *time.Timer
+	wait  time.Duration
+}
+
+func (c *stack) armFileDrain() {
+	if c.fileDrain.Load() != nil || c.closedStack() || c.filePumps.Load() == 0 {
+		return
+	}
+	wait := lingerTimeout
+	bound := &stackDrainBound{wait: wait}
+	bound.timer = time.AfterFunc(wait, c.escalateFileDrain)
+	if !c.fileDrain.CompareAndSwap(nil, bound) {
+		bound.timer.Stop()
+		return
+	}
+	if c.closedStack() || c.filePumps.Load() == 0 || c.state.Load()&stackPhaseMask != stackDraining {
+		c.stopFileDrain()
+	}
+}
+
+func (c *stack) resetFileDrain() {
+	if bound := c.fileDrain.Load(); bound != nil {
+		bound.timer.Reset(bound.wait)
+	}
+}
+
+func (c *stack) stopFileDrain() {
+	if bound := c.fileDrain.Swap(nil); bound != nil {
+		bound.timer.Stop()
+	}
+}
+
+func (c *stack) escalateFileDrain() {
+	if c.state.Load()&stackPhaseMask != stackDraining || c.filePumps.Load() == 0 {
+		return
+	}
+	c.stopFileDrain()
+	c.closePlan.Swap(nil)
+	var cause error = net.ErrClosed
+	if held := c.closeCause.Load(); held != nil && *held != nil {
+		cause = *held
+	}
+	_ = c.endAtSocket(cause, false, false)
+}
+
 // turn is one turn of the socket: each opened layer bottom up, its due
 // timer first, then the Handler. Every turn reaches the Handler once it is
 // open, whether or not a layer delivered anything.
@@ -264,11 +316,13 @@ func (c *stack) turn() error {
 				return c.failTurn(err)
 			}
 			if c.filePumps.Load() > 0 {
+				c.armFileDrain()
 				if more {
 					c.requestTurn()
 				}
 				return nil
 			}
+			c.stopFileDrain()
 		}
 		c.runClosePlan()
 		c.settle()
@@ -521,6 +575,9 @@ func (c *stack) notifyWrite(sent int) {
 		return
 	}
 	if c.filePumps.Load() > 0 {
+		if sent > 0 {
+			c.resetFileDrain()
+		}
 		c.requestTurn()
 	}
 	for _, layer := range c.layers {
@@ -970,6 +1027,7 @@ func (c *stack) closed(err error) {
 		return
 	}
 	c.stopTimers()
+	c.stopFileDrain()
 	c.closePlan.Store(nil)
 	if c.topOpen.Load() {
 		c.top.OnClose(c.topConn(), err)

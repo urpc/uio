@@ -211,6 +211,41 @@ func TestConnectionCloseHTTP10(t *testing.T) {
 	}
 }
 
+func TestRepeatedConnectionAndExpectHeaders(t *testing.T) {
+	var req Request
+	head := "GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n"
+	if err := parseHead([]byte(head), &req, defaultLimits()); err != nil {
+		t.Fatal(err)
+	}
+	if !req.Close {
+		t.Fatal("second Connection: close header was ignored")
+	}
+
+	var reqUp Request
+	headUp := "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+	if err := parseHead([]byte(headUp), &reqUp, defaultLimits()); err != nil {
+		t.Fatal(err)
+	}
+	if !reqUp.Upgrade || reqUp.UpgradeProtocol != "websocket" {
+		t.Fatalf("second Connection: Upgrade ignored: upgrade=%v proto=%q", reqUp.Upgrade, reqUp.UpgradeProtocol)
+	}
+
+	var req10 Request
+	head10 := "GET / HTTP/1.0\r\nConnection: foo\r\nConnection: keep-alive\r\n\r\n"
+	if err := parseHead([]byte(head10), &req10, defaultLimits()); err != nil {
+		t.Fatal(err)
+	}
+	if req10.Close {
+		t.Fatal("HTTP/1.0 second Connection: keep-alive was ignored")
+	}
+
+	var reqExp Request
+	headExp := "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nExpect: 100-continue\r\nExpect: unknown\r\n\r\n"
+	if err := parseHead([]byte(headExp), &reqExp, defaultLimits()); !errors.Is(err, ErrExpectationFailed) {
+		t.Fatalf("repeated invalid Expect err = %v, want ErrExpectationFailed", err)
+	}
+}
+
 func TestParseHeadMalformed(t *testing.T) {
 	lim := defaultLimits()
 	cases := []struct {

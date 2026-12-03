@@ -443,10 +443,12 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 			seg.file = nil
 		}
 		if !seg.trailing.Empty() {
+			// Keep trailingBytes and pending accounted until OnWrite completes:
+			// decrementing beforehand would let a concurrent Write see pending==0
+			// and bypass the queue ahead of blk (violating FIFO) or leave a
+			// transient hole in OutboundBuffered.
 			blk := seg.trailing.PopBlock()
 			blen := int64(blk.Len())
-			fq.trailingBytes -= blen
-			fq.pending.Add(-blen)
 			fq.mu.Unlock()
 			if closeMe != nil {
 				_ = closeMe.Close()
@@ -458,12 +460,13 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 						blk.Discard(nw)
 						pumped += nw
 					}
-					rem := int64(blk.Len())
 					fq.mu.Lock()
 					if fq.lenLocked() > 0 {
+						if nw > 0 {
+							fq.trailingBytes -= int64(nw)
+							fq.pending.Add(-int64(nw))
+						}
 						fq.frontLocked().trailing.PrependOwned(blk)
-						fq.trailingBytes += rem
-						fq.pending.Add(rem)
 					} else {
 						bytebuf.ReleaseBuffer(blk)
 					}
@@ -473,10 +476,30 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 					}
 					return false, nil
 				}
+				fq.mu.Lock()
+				if fq.lenLocked() > 0 {
+					fq.trailingBytes -= blen
+					fq.pending.Add(-blen)
+				}
+				fq.mu.Unlock()
 				bytebuf.ReleaseBuffer(blk)
 				return false, werr
 			}
 			bytebuf.ReleaseBuffer(blk)
+			fq.mu.Lock()
+			if fq.lenLocked() > 0 {
+				fq.trailingBytes -= blen
+				fq.pending.Add(-blen)
+				front := fq.frontLocked()
+				if front.remain == 0 && front.trailing.Empty() {
+					fq.popFrontLocked()
+					if fq.lenLocked() == 0 && fq.active {
+						fq.active = false
+						c.filePumps.Add(-1)
+					}
+				}
+			}
+			fq.mu.Unlock()
 			if nw < int(blen) {
 				return false, io.ErrShortWrite
 			}

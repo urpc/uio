@@ -152,6 +152,9 @@ func (c *Conn) OutboundBuffered() int {
 	if !c.batchHandoffActive() && c.writes.mu.TryLock() {
 		if c.batch != nil {
 			batch = c.batch.Len()
+			if basePlusOne := c.turnBasePlusOne; basePlusOne > 0 {
+				batch -= int(basePlusOne - 1)
+			}
 		}
 		c.writes.mu.Unlock()
 	}

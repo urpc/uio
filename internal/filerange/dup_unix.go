@@ -20,7 +20,6 @@ package filerange
 
 import (
 	"os"
-	"runtime"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -29,23 +28,34 @@ import (
 // Dup returns an independent *os.File referring to the same open file
 // description as f, marked close-on-exec, so callers may close f while a
 // queued file range continues reading from the duplicate.
+//
+// SyscallConn keeps f's fd alive under Go's fd reference lock and avoids
+// f.Fd()'s side effect of switching the descriptor into blocking mode.
 func Dup(f *os.File) (*os.File, error) {
 	if f == nil {
 		return nil, os.ErrInvalid
 	}
-	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
-	runtime.KeepAlive(f)
+	sc, err := f.SyscallConn()
 	if err != nil {
-		if err == unix.EINVAL || err == unix.ENOSYS {
-			fd, err = syscall.Dup(int(f.Fd()))
-			runtime.KeepAlive(f)
-			if err != nil {
-				return nil, err
-			}
-			syscall.CloseOnExec(fd)
-		} else {
-			return nil, err
-		}
+		return nil, err
 	}
-	return os.NewFile(uintptr(fd), f.Name()), nil
+	var (
+		dupFD  int
+		dupErr error
+	)
+	if err := sc.Control(func(fd uintptr) {
+		dupFD, dupErr = unix.FcntlInt(fd, unix.F_DUPFD_CLOEXEC, 0)
+		if dupErr == unix.EINVAL || dupErr == unix.ENOSYS {
+			dupFD, dupErr = syscall.Dup(int(fd))
+			if dupErr == nil {
+				syscall.CloseOnExec(dupFD)
+			}
+		}
+	}); err != nil {
+		return nil, err
+	}
+	if dupErr != nil {
+		return nil, dupErr
+	}
+	return os.NewFile(uintptr(dupFD), f.Name()), nil
 }

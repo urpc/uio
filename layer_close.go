@@ -61,6 +61,7 @@ func (l *layerNode) endClose(cause error, graceful, fromAbove bool) error {
 			}
 			return nil
 		}
+		c.stopFileDrain()
 		c.closePlan.Swap(nil)
 		err := c.endAtSocket(cause, false, false)
 		if !fromAbove && errors.Is(err, net.ErrClosed) && !c.closedStack() {
@@ -87,7 +88,9 @@ func (c *stack) runClosePlan() {
 	}
 	if plan.graceful && c.filePumps.Load() > 0 {
 		// Graceful close waits for queued SendFile ranges to drain before
-		// running OnClosing hooks and closing the socket.
+		// running OnClosing hooks and closing the socket, bounded by
+		// lingerTimeout so a stalled peer cannot leak descriptors.
+		c.armFileDrain()
 		c.requestTurn()
 		return
 	}

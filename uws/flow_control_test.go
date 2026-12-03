@@ -48,10 +48,15 @@ func TestBackpressureBoundsInbound(t *testing.T) {
 
 type turnReserveMock struct {
 	writeProbeConn
-	buf      [64]byte
-	borrow   *uio.Buffer
+	buf       [64]byte
+	borrow    *uio.Buffer
 	committed int
-	err      error
+	buffered  int
+	err       error
+}
+
+func (m *turnReserveMock) OutboundBuffered() int {
+	return m.buffered
 }
 
 func (m *turnReserveMock) ReserveTurnWrite(n int) ([]byte, bool, error) {
@@ -1144,10 +1149,14 @@ func TestReadPausedAndStartupGuardContracts(t *testing.T) {
 		t.Fatalf("TurnReserver overflow = %v", err)
 	}
 
-	// Exercise borrowed turn-write batching path (fast pipelined batch + commit).
+	// Exercise borrowed turn-write batching path (fast pipelined batch + commit),
+	// verifying OutboundBuffered does not double-count already-committed prefix
+	// bytes in the borrowed scratch.
 	trMock.err = nil
 	trMock.borrow = uio.AcquireBuffer(128)
 	defer uio.ReleaseBuffer(trMock.borrow)
+	_, _ = trMock.borrow.Write([]byte("prefix"))
+	trMock.buffered = trMock.borrow.Len()
 	trConn.initFastSend()
 	trConn.beginWriteBatch()
 	if err := trConn.SendText("pipelined-1"); err != nil {
@@ -1156,9 +1165,16 @@ func TestReadPausedAndStartupGuardContracts(t *testing.T) {
 	if err := trConn.SendText("pipelined-2"); err != nil {
 		t.Fatalf("borrowed batch SendText 2 = %v", err)
 	}
+	wantBatched := (2 + len("pipelined-1")) + (2 + len("pipelined-2"))
+	if gotBuffered := trConn.OutboundBuffered(); gotBuffered != trMock.buffered+wantBatched {
+		t.Fatalf("OutboundBuffered under borrowed batch = %d, want %d", gotBuffered, trMock.buffered+wantBatched)
+	}
 	trConn.endRound(trConn.state.Load())
-	if trMock.committed != (2+len("pipelined-1"))+(2+len("pipelined-2")) {
-		t.Fatalf("committed = %d, want %d", trMock.committed, (2+len("pipelined-1"))+(2+len("pipelined-2")))
+	if trMock.committed != wantBatched {
+		t.Fatalf("committed = %d, want %d", trMock.committed, wantBatched)
+	}
+	if got := trConn.OutboundBuffered(); got != trMock.buffered {
+		t.Fatalf("OutboundBuffered after endRound = %d, want %d", got, trMock.buffered)
 	}
 }
 

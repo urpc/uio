@@ -23,6 +23,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -347,6 +349,158 @@ func TestSendFileUnifiedAdmissionAndFIFO(t *testing.T) {
 				t.Fatalf("%s FIFO mismatch: got %d bytes, want %d", tc.name, len(got), len(want))
 			}
 		})
+	}
+}
+
+// A layered layer's trailing bytes behind a SendFile range must keep FIFO order
+// against concurrent Write calls from another goroutine even while pumpFiles is
+// executing OnWrite on the last trailing block.
+func TestSendFileLayeredTrailingWriteFIFO(t *testing.T) {
+	const fileSize = 64 << 10
+	path, fileData := patternFile(t, fileSize)
+	trail := []byte("TRAIL-MARKER-001")
+	concurrent := []byte("CONCURRENT-AFTER-TRAIL-002")
+
+	inTrailOnWrite := make(chan struct{})
+	releaseTrail := make(chan struct{})
+	var armed atomic.Bool
+	var once sync.Once
+
+	hookLayer := trailingHookLayerFactory(func(ctx LayerContext, p []byte) (int, error) {
+		if armed.Load() && bytes.Contains(p, trail) {
+			once.Do(func() { close(inTrailOnWrite) })
+			<-releaseTrail
+		}
+		return ctx.Lower().Write(p)
+	})
+
+	connCh := make(chan Conn, 1)
+	ev := &Events{}
+	ev.Handler = FuncHandler{
+		Read: func(c Conn) error {
+			_, _ = c.Discard(-1)
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			n, err := SendFile(c, f, 0, -1)
+			_ = f.Close()
+			if err != nil || n != int64(len(fileData)) {
+				t.Errorf("SendFile = (%d, %v)", n, err)
+				return err
+			}
+			armed.Store(true)
+			if _, err := c.Write(trail); err != nil {
+				t.Errorf("Write trail: %v", err)
+				return err
+			}
+			connCh <- c
+			return nil
+		},
+	}
+
+	cli := dialServed(t, ev, WithLayers(hookLayer))
+	if _, err := cli.Write([]byte("go")); err != nil {
+		t.Fatal(err)
+	}
+	srvConn := <-connCh
+
+	select {
+	case <-inTrailOnWrite:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for trailing OnWrite")
+	}
+
+	// While pumpFiles is inside OnWrite(trail), an external Write must queue
+	// behind trail instead of bypassing the file queue ahead of it.
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := srvConn.Write(concurrent)
+		if err == nil {
+			err = srvConn.Close()
+		}
+		writeErr <- err
+	}()
+
+	// Give the concurrent Write a moment to run against the live queue before
+	// releasing trail's OnWrite.
+	time.Sleep(20 * time.Millisecond)
+	close(releaseTrail)
+
+	if err := <-writeErr; err != nil {
+		t.Fatalf("concurrent write/close: %v", err)
+	}
+
+	want := make([]byte, 0, len(fileData)+len(trail)+len(concurrent))
+	want = append(want, fileData...)
+	want = append(want, trail...)
+	want = append(want, concurrent...)
+	got, err := io.ReadAll(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("FIFO order violated: got %d bytes, want %d (tail=%q)", len(got), len(want), got[max(0, len(got)-64):])
+	}
+}
+
+type trailingHookLayerFactory func(LayerContext, []byte) (int, error)
+
+func (f trailingHookLayerFactory) Attach(LayerContext) LayerHandler {
+	return &trailingHookLayer{onWrite: f}
+}
+
+type trailingHookLayer struct {
+	PassThrough
+	onWrite func(LayerContext, []byte) (int, error)
+}
+
+func (l *trailingHookLayer) OnWrite(ctx LayerContext, p []byte) (int, error) {
+	return l.onWrite(ctx, p)
+}
+
+// Graceful Close on a layered connection with a queued SendFile range must still
+// respect LingerTimeout when the peer stops reading, closing the connection and
+// releasing duplicated file descriptors instead of hanging indefinitely.
+func TestSendFileLayeredGracefulCloseBoundsStalledPeer(t *testing.T) {
+	saved := lingerTimeout
+	lingerTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { lingerTimeout = saved })
+
+	const fileSize = 8 << 20
+	path, _ := patternFile(t, fileSize)
+
+	closed := make(chan struct{})
+	ev := &Events{MaxOutboundBuffered: 32 << 10}
+	ev.Handler = FuncHandler{
+		Read: func(c Conn) error {
+			_, _ = c.Discard(-1)
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			_, err = SendFile(c, f, 0, -1)
+			_ = f.Close()
+			if err != nil {
+				t.Errorf("SendFile: %v", err)
+				return err
+			}
+			return c.Close()
+		},
+		Close: func(Conn, error) {
+			close(closed)
+		},
+	}
+
+	cli := dialServed(t, ev, WithLayers(PassThroughLayer))
+	if _, err := cli.Write([]byte("go")); err != nil {
+		t.Fatal(err)
+	}
+	// Never read from cli so the socket send buffer fills and pumpFiles stalls.
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("layered SendFile graceful Close hung on stalled peer")
 	}
 }
 

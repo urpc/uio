@@ -19,7 +19,9 @@ package blockio
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -587,5 +589,37 @@ func TestRegressionInlinePathPauseCloseAndDetach(t *testing.T) {
 	close(release)
 	if n := <-readDone; n != 2048 {
 		t.Fatalf("Read during Close = %d, want 2048", n)
+	}
+}
+
+// TestReadFromWriteDeadlineStopsLargeSendFile verifies that ReadFrom submits
+// regular files in bounded slices so SetWriteDeadline stops queuing promptly
+// against a peer that stopped reading rather than handing the entire file to
+// the transport up front.
+func TestReadFromWriteDeadlineStopsLargeSendFile(t *testing.T) {
+	c1, c2, stop := startInternalPair(t)
+	defer stop()
+	_ = c2 // peer intentionally never reads
+
+	const fileSize = 8 << 20
+	path := t.TempDir() + "/large.bin"
+	if err := os.WriteFile(path, make([]byte, fileSize), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	if err := c1.SetWriteDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := c1.ReadFrom(f)
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("ReadFrom err = %v, want os.ErrDeadlineExceeded (n=%d)", err, n)
+	}
+	if n >= fileSize {
+		t.Fatalf("ReadFrom queued entire %d-byte file before deadline fired", fileSize)
 	}
 }

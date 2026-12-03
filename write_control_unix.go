@@ -88,9 +88,28 @@ func (conn *fdConn) BorrowTurnWrite(minCap int) (*bytebuf.Buffer, bool) {
 	if minCap <= 0 || conn.isDatagram() || !conn.directOwner() || conn.scratch == nil || conn.turn&turnFlushing != 0 || conn.outputClosed() {
 		return nil, false
 	}
+	limit := int64(conn.payloadLimit())
+	var borrowFlag uint32
+	if limit > 0 {
+		borrowFlag = writeBorrowFlag
+	}
 	took := !conn.turnHoldsWrite()
-	if took && !conn.tryClaimWrite(writeTurnHeldFlag) {
-		return nil, false
+	if took {
+		if !conn.tryClaimWrite(writeTurnHeldFlag | borrowFlag) {
+			return nil, false
+		}
+	} else if borrowFlag != 0 {
+		// Publish writeBorrowFlag before reading conn.pending (Dekker paired
+		// with reservePendingOutside) so concurrent external writers see either
+		// the flag or we see their pending increment below.
+		conn.writeState.Or(borrowFlag)
+	}
+	releaseOnFail := func() {
+		if took {
+			conn.releaseWriteAndKick()
+		} else if borrowFlag != 0 {
+			conn.writeState.And(^borrowFlag)
+		}
 	}
 	holder := conn.scratch
 	out := holder.out
@@ -100,9 +119,7 @@ func (conn *fdConn) BorrowTurnWrite(minCap int) (*bytebuf.Buffer, bool) {
 	}
 	pending := conn.pending.Load()
 	if pending != int64(used) {
-		if took {
-			conn.releaseWriteAndKick()
-		}
+		releaseOnFail()
 		return nil, false
 	}
 	if out == nil {
@@ -111,17 +128,14 @@ func (conn *fdConn) BorrowTurnWrite(minCap int) (*bytebuf.Buffer, bool) {
 	}
 	avail := out.Available()
 	if avail < minCap {
-		if took {
-			conn.releaseWriteAndKick()
-		}
+		releaseOnFail()
 		return nil, false
 	}
-	if limit := int64(conn.payloadLimit()); limit > 0 && pending+int64(avail) > limit {
-		if took {
-			conn.releaseWriteAndKick()
-		}
+	if limit > 0 && (avail > conn.borrowHeadroom() || pending+int64(avail) > limit) {
+		releaseOnFail()
 		return nil, false
 	}
+	holder.borrowBasePlusOne.Store(int64(used) + 1)
 	return out, true
 }
 
@@ -130,6 +144,12 @@ func (conn *fdConn) BorrowTurnWrite(minCap int) (*bytebuf.Buffer, bool) {
 func (conn *fdConn) CommitTurnWrite(n int) {
 	if n > 0 {
 		conn.pending.Add(int64(n))
+	}
+	if holder := conn.scratch; holder != nil {
+		holder.borrowBasePlusOne.Store(0)
+	}
+	if conn.writeState.Load()&writeBorrowFlag != 0 {
+		conn.writeState.And(^writeBorrowFlag)
 	}
 }
 
