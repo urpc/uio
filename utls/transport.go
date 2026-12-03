@@ -39,43 +39,35 @@ type transport struct {
 }
 
 // Read is crypto/tls reading the transport; see the type's comment.
+// Runs exclusively on the connection's serialized turn (including the
+// handshake coroutine resumed synchronously via iter.Pull).
 func (t *transport) Read(p []byte) (int, error) {
 	c := t.c
-	c.mu.Lock()
 	for {
-		if n := t.serveLocked(p); n > 0 {
-			c.mu.Unlock()
+		if n := t.serve(p); n > 0 {
 			return n, nil
 		}
-		if c.transportClosed || c.ended {
-			c.mu.Unlock()
+		if c.transportClosed.Load() || c.ended.Load() {
 			return 0, errClosed
 		}
 		if c.lowerEnded {
-			c.mu.Unlock()
 			return 0, io.EOF // the stream below ended: no more bytes come
 		}
 		if c.yield == nil {
-			c.mu.Unlock()
 			return 0, errWouldBlock
 		}
 		// Hand control back to the round that runs us; the next round goes
 		// on from here with what it carries, or the stop ends us.
-		suspend := c.yield
-		c.mu.Unlock()
-		waiting := suspend(struct{}{})
-		c.mu.Lock()
-		if !waiting {
-			c.mu.Unlock()
+		if !c.yield(struct{}{}) {
 			return 0, net.ErrClosed
 		}
 	}
 }
 
-// serveLocked copies into p the ciphertext the connection holds — what
-// earlier turns carried in pending, then the chunk the current turn lent —
-// no further than the end of the record under way. It requires c.mu.
-func (t *transport) serveLocked(p []byte) int {
+// serve copies into p the ciphertext the connection holds — what earlier turns
+// carried in pending, then the chunk the current turn lent — no further than
+// the end of the record under way.
+func (t *transport) serve(p []byte) int {
 	c := t.c
 	n := 0
 	if c.readAt < len(c.pending) {
@@ -83,7 +75,7 @@ func (t *transport) serveLocked(p []byte) int {
 		c.readAt += k
 		n += k
 		if c.readAt == len(c.pending) {
-			c.releasePendingLocked()
+			c.releasePending()
 		}
 		if n == len(p) || c.rec.atBoundary() {
 			return n
@@ -106,14 +98,15 @@ func (t *transport) Write(p []byte) (int, error) {
 		return 0, errClosed
 	}
 	c.outMu.Lock()
-	defer c.outMu.Unlock()
 	if len(c.outPending) > 0 {
 		if err := c.flushOutPendingLocked(); err != nil {
+			c.outMu.Unlock()
 			return 0, err
 		}
 		if len(c.outPending) > 0 {
 			c.outPending = append(c.outPending, p...)
 			c.outHeld.Store(int64(len(c.outPending)))
+			c.outMu.Unlock()
 			return len(p), nil
 		}
 	}
@@ -122,10 +115,13 @@ func (t *transport) Write(p []byte) (int, error) {
 		if errors.Is(err, uio.ErrOutboundOverflow) {
 			c.outPending = append(c.outPending, p[n:]...)
 			c.outHeld.Store(int64(len(c.outPending)))
+			c.outMu.Unlock()
 			return len(p), nil
 		}
+		c.outMu.Unlock()
 		return 0, err
 	}
+	c.outMu.Unlock()
 	return len(p), nil
 }
 

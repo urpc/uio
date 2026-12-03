@@ -38,12 +38,13 @@ type conn struct {
 	tlsLayer *tlsLayer
 	ctx      uio.LayerContext
 
-	// mu carries the engine's own state: the ciphertext pending, the
-	// handshake's coroutine handles and the flags. crypto/tls is called
-	// without it.
-	mu sync.Mutex
-
+	// tls is published once in OnOpen before ready becomes true and read by
+	// writers after ready.Load().
 	tls *stdtls.Conn
+	// Turn-owned read state: OnOpen, OnRead, pump, finishLive, transport.Read
+	// (including the handshake coroutine run synchronously via iter.Pull) and
+	// OnClose are all serialized by UIO's connection turn, so these fields
+	// need no lock.
 	rec recordCursor
 	// pending is ciphertext the connection below delivered that the engine
 	// has not read, from readAt on. live is the current turn's chunk, lent by
@@ -62,11 +63,15 @@ type conn struct {
 	stop   func()
 	yield  func(struct{}) bool
 
-	ready           bool // the handshake settled
-	ended           bool // the connection's OnClose ran
-	transportClosed bool // crypto/tls closed the transport
-	readEnded       bool // the peer's close_notify or a read failure
-	lowerEnded      bool // the stream below ended; read below it reports io.EOF
+	ready           atomic.Bool // the handshake settled (publishes tls)
+	ended           atomic.Bool // the connection's OnClose ran
+	transportClosed atomic.Bool // crypto/tls closed the transport
+	readEnded       bool        // turn-owned: the peer's close_notify or a read failure
+	lowerEnded      bool        // turn-owned: the stream below ended; read below reports io.EOF
+
+	// writeMu serializes OnWrite and OnWritev so multi-record vectored writes
+	// cannot interleave with concurrent writers.
+	writeMu sync.Mutex
 
 	// outMu and outPending stage encrypted TLS records when a windowed lower
 	// layer (such as ukcp) transiently returns uio.ErrOutboundOverflow, keeping
@@ -77,10 +82,13 @@ type conn struct {
 }
 
 var (
-	_ uio.LayerHandler                     = (*conn)(nil)
-	_ uio.CloseWriter                      = (*conn)(nil)
-	_ uio.LayerCloser                      = (*conn)(nil)
-	_ uio.OutboundHolder                   = (*conn)(nil)
+	_ uio.LayerHandler   = (*conn)(nil)
+	_ uio.CloseWriter    = (*conn)(nil)
+	_ uio.LayerCloser    = (*conn)(nil)
+	_ uio.OutboundHolder = (*conn)(nil)
+	_ interface {
+		OnWritev(uio.LayerContext, [][]byte) (int, error)
+	} = (*conn)(nil)
 	_ interface{ State() ConnectionState } = (*conn)(nil)
 )
 
@@ -91,7 +99,6 @@ func (c *conn) OnOpen(ctx uio.LayerContext) {
 		_ = ctx.Abort(err)
 		return
 	}
-	c.mu.Lock()
 	engine := &transport{c: c}
 	if c.tlsLayer.client {
 		c.tls = stdtls.Client(engine, c.tlsLayer.config)
@@ -99,8 +106,6 @@ func (c *conn) OnOpen(ctx uio.LayerContext) {
 		c.tls = stdtls.Server(engine, c.tlsLayer.config)
 	}
 	c.resume, c.stop = iter.Pull(handshake(c))
-	resume := c.resume
-	c.mu.Unlock()
 	// The layer's own timer bounds the handshake: OnTimer closes a
 	// connection still negotiating, and the close ends the handshake.
 	if timeout := c.tlsLayer.handshakeTimeout; timeout >= 0 {
@@ -109,7 +114,7 @@ func (c *conn) OnOpen(ctx uio.LayerContext) {
 	// The first flight needs no data: a client writes its ClientHello here.
 	// A server's handshake asks to read at once and suspends until a turn
 	// brings bytes.
-	if _, waiting := resume(); !waiting {
+	if _, waiting := c.resume(); !waiting {
 		c.settle(ctx)
 	}
 }
@@ -118,15 +123,12 @@ func (c *conn) OnOpen(ctx uio.LayerContext) {
 // out, the deadline it ran under is cleared, and the layers above open — or
 // a failure ends the connection with its cause. It runs on a turn.
 func (c *conn) settle(ctx uio.LayerContext) {
-	c.mu.Lock()
 	c.resume, c.stop, c.yield = nil, nil, nil
 	if err := c.tls.Handshake(); err != nil { // the settled result
-		c.mu.Unlock()
 		_ = ctx.Abort(err)
 		return
 	}
-	c.ready = true
-	c.mu.Unlock()
+	c.ready.Store(true)
 	_ = ctx.SetTimer(time.Time{}) // the handshake's bound
 	// What arrived with the last flight may hold records already.
 	if err := c.pump(ctx); err != nil {
@@ -147,9 +149,7 @@ func (c *conn) handshakeTimeout() time.Duration {
 // where the transport's reads find it.
 func handshake(c *conn) func(func(struct{}) bool) {
 	return func(yield func(struct{}) bool) {
-		c.mu.Lock()
 		c.yield = yield
-		c.mu.Unlock()
 		_ = c.tls.Handshake() // the settled result is read where it ends
 	}
 }
@@ -159,7 +159,6 @@ func handshake(c *conn) func(func(struct{}) bool) {
 // as far as the staging bound leaves room.
 func (c *conn) OnRead(ctx uio.LayerContext) error {
 	lower := ctx.Lower()
-	c.mu.Lock()
 	if c.resume != nil {
 		// Take no more than the staging bound unread: the handshake reads
 		// what arrives as it arrives, so this binds only what a flood sends
@@ -168,7 +167,7 @@ func (c *conn) OnRead(ctx uio.LayerContext) error {
 		// handshake read this.
 		chunk := lower.PeekChunk()
 		if len(chunk) == 0 {
-			c.noteLowerEndLocked(lower)
+			c.noteLowerEnd(lower)
 		}
 		bound := max(c.stagingBound(), handshakeTakeFloor)
 		if room := bound - (len(c.pending) - c.readAt); len(chunk) > room {
@@ -176,7 +175,6 @@ func (c *conn) OnRead(ctx uio.LayerContext) error {
 		}
 		c.live, c.liveAt = chunk, 0
 		resume := c.resume
-		c.mu.Unlock()
 		_, waiting := resume()
 		if !waiting {
 			c.settle(ctx)
@@ -194,9 +192,7 @@ func (c *conn) OnRead(ctx uio.LayerContext) error {
 		}
 		return nil
 	}
-	ready, ended := c.ready, c.readEnded
-	c.mu.Unlock()
-	if !ready || ended {
+	if !c.ready.Load() || c.readEnded {
 		return nil
 	}
 	bound := c.stagingBound()
@@ -207,12 +203,9 @@ func (c *conn) OnRead(ctx uio.LayerContext) error {
 		ctx.Upper().Yield()
 		return nil
 	}
-	chunk := lower.PeekChunk()
-	c.mu.Lock()
-	c.live, c.liveAt = chunk, 0
-	c.mu.Unlock()
+	c.live, c.liveAt = lower.PeekChunk(), 0
 	err := c.pump(ctx)
-	if c.finishLive(lower) && err == nil && !c.readEndedNow() {
+	if c.finishLive(lower) && err == nil && !c.readEnded {
 		// The chunk held the stream's end: this turn reads it out, so the
 		// handler hears io.EOF here rather than on a turn that may never
 		// come.
@@ -229,7 +222,6 @@ func (c *conn) OnRead(ctx uio.LayerContext) error {
 // valid until the turn returns, and Discarded here. It reports whether the
 // stream's end became visible with the discard.
 func (c *conn) finishLive(lower uio.Lower) bool {
-	c.mu.Lock()
 	if !c.readEnded {
 		if tail := c.live[c.liveAt:]; len(tail) > 0 {
 			c.pending = append(c.pending, tail...)
@@ -237,25 +229,14 @@ func (c *conn) finishLive(lower uio.Lower) bool {
 	}
 	length := len(c.live)
 	c.live, c.liveAt = nil, 0
-	c.mu.Unlock()
 	if length > 0 {
 		_, _ = lower.Discard(length)
 	}
 	// A held chunk is unread bytes by definition: the end below shows only
 	// once it is consumed.
-	c.mu.Lock()
 	ended := c.lowerEnded
-	c.noteLowerEndLocked(lower)
-	became := !ended && c.lowerEnded
-	c.mu.Unlock()
-	return became
-}
-
-// readEndedNow reports the engine's end flag.
-func (c *conn) readEndedNow() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.readEnded
+	c.noteLowerEnd(lower)
+	return !ended && c.lowerEnded
 }
 
 // pump decrypts into the layer's delivery space, one record at a time,
@@ -265,33 +246,33 @@ func (c *conn) readEndedNow() bool {
 // chunk would carry its tail through a copy into the next round. It runs on
 // a turn.
 func (c *conn) pump(ctx uio.LayerContext) error {
+	upper := ctx.Upper()
+	reserveBound := max(c.stagingBound(), readBufferSize)
 	for {
-		c.mu.Lock()
-		if c.readEnded || !c.ready || (c.readAt >= len(c.pending) && c.liveAt >= len(c.live) && !c.lowerEnded) {
+		avail := (len(c.pending) - c.readAt) + (len(c.live) - c.liveAt)
+		if c.readEnded || !c.ready.Load() || (avail == 0 && !c.lowerEnded) {
 			// Nothing left for the engine to read: a Read here could only
 			// report errWouldBlock. Once the stream below ended it reads on,
 			// to learn whether it ended at a record's edge or inside one.
-			c.mu.Unlock()
 			return nil
 		}
-		c.mu.Unlock()
-		n, err := c.tls.Read(ctx.Upper().Reserve(readBufferSize)[:readBufferSize])
-		if n > 0 {
-			ctx.Upper().Commit(n)
+		want := readBufferSize
+		if avail > readBufferSize {
+			want = min(avail, reserveBound)
 		}
-		c.mu.Lock()
-		c.compactLocked()
-		c.mu.Unlock()
+		n, err := c.tls.Read(upper.Reserve(want)[:readBufferSize])
+		if n > 0 {
+			upper.Commit(n)
+		}
+		c.compact()
 		if err != nil {
 			if err == errWouldBlock {
 				return nil
 			}
 			if err == io.EOF { // the peer's close_notify
-				c.mu.Lock()
 				c.readEnded = true
 				c.pending, c.readAt = nil, 0
-				c.mu.Unlock()
-				ctx.Upper().End()
+				upper.End()
 				return nil
 			}
 			return err
@@ -299,12 +280,11 @@ func (c *conn) pump(ctx uio.LayerContext) error {
 	}
 }
 
-// noteLowerEndLocked records that the stream below ended, once it holds
-// nothing more: the transport then reports io.EOF to crypto/tls, which tells
-// an end at a record's edge — io.EOF, handed up as the end of the stream —
-// from one inside a record, a truncation it reports as an error. It requires
-// c.mu.
-func (c *conn) noteLowerEndLocked(lower uio.Lower) {
+// noteLowerEnd records that the stream below ended, once it holds nothing
+// more: the transport then reports io.EOF to crypto/tls, which tells an end at
+// a record's edge — io.EOF, handed up as the end of the stream — from one
+// inside a record, a truncation it reports as an error.
+func (c *conn) noteLowerEnd(lower uio.Lower) {
 	if lower.State()&uio.StateReadEnded != 0 {
 		c.lowerEnded = true
 	}
@@ -313,10 +293,7 @@ func (c *conn) noteLowerEndLocked(lower uio.Lower) {
 // OnTimer is the handshake's bound: a connection still negotiating when it
 // comes due closes.
 func (c *conn) OnTimer(uio.LayerContext) error {
-	c.mu.Lock()
-	ready := c.ready
-	c.mu.Unlock()
-	if ready {
+	if c.ready.Load() {
 		return nil
 	}
 	return errHandshakeTimeout
@@ -325,12 +302,10 @@ func (c *conn) OnTimer(uio.LayerContext) error {
 // OnClose is the connection's end: a handshake still running is stopped
 // with it.
 func (c *conn) OnClose(uio.LayerContext, error) {
-	c.mu.Lock()
-	c.ended = true
+	c.ended.Store(true)
 	stop := c.stop
 	c.resume, c.stop, c.yield = nil, nil, nil
 	c.pending, c.readAt = nil, 0
-	c.mu.Unlock()
 	c.outMu.Lock()
 	c.outPending = nil
 	c.outHeld.Store(0)
@@ -381,47 +356,142 @@ func (c *conn) flushOutPendingLocked() error {
 
 // OnWrite encrypts what the layer above writes, from any goroutine.
 func (c *conn) OnWrite(_ uio.LayerContext, p []byte) (int, error) {
-	if c.outHeld.Load() > 0 {
-		if err := c.flushOutPending(); err != nil {
-			return 0, err
-		}
-		if c.outHeld.Load() > 0 {
-			return 0, uio.ErrOutboundOverflow
-		}
-	}
 	engine, err := c.engine()
 	if err != nil {
 		return 0, err
 	}
-	return engine.Write(p)
+	c.writeMu.Lock()
+	if c.outHeld.Load() > 0 {
+		if err := c.flushOutPending(); err != nil {
+			c.writeMu.Unlock()
+			return 0, err
+		}
+		if c.outHeld.Load() > 0 {
+			c.writeMu.Unlock()
+			return 0, uio.ErrOutboundOverflow
+		}
+	}
+	n, err := engine.Write(p)
+	c.writeMu.Unlock()
+	return n, err
+}
+
+// OnWritev encrypts a vectored write without copying large trailing payloads:
+// leading segments are packed into at most one 16 KiB TLS record buffer so
+// small headers coalesce with the body into a single record, while any
+// >= 16 KiB remainder of a segment goes straight to crypto/tls zero-copy.
+func (c *conn) OnWritev(_ uio.LayerContext, vec [][]byte) (int, error) {
+	engine, err := c.engine()
+	if err != nil {
+		return 0, err
+	}
+	totalSize := 0
+	for _, seg := range vec {
+		totalSize += len(seg)
+	}
+	if totalSize == 0 {
+		return 0, nil
+	}
+	c.writeMu.Lock()
+	if c.outHeld.Load() > 0 {
+		if err := c.flushOutPending(); err != nil {
+			c.writeMu.Unlock()
+			return 0, err
+		}
+		if c.outHeld.Load() > 0 {
+			c.writeMu.Unlock()
+			return 0, uio.ErrOutboundOverflow
+		}
+	}
+	var (
+		buf   *uio.Buffer
+		dst   []byte
+		total int
+	)
+	for _, seg := range vec {
+		for len(seg) > 0 {
+			if len(dst) == 0 && len(seg) >= readBufferSize {
+				n, werr := engine.Write(seg)
+				total += n
+				if werr != nil {
+					if buf != nil {
+						uio.ReleaseBuffer(buf)
+					}
+					c.writeMu.Unlock()
+					return total, werr
+				}
+				break
+			}
+			if buf == nil {
+				buf = uio.AcquireBuffer(min(totalSize, readBufferSize))
+				dst = buf.AvailableBuffer()[:0]
+			}
+			room := readBufferSize - len(dst)
+			if len(seg) <= room {
+				dst = append(dst, seg...)
+				break
+			}
+			dst = append(dst, seg[:room]...)
+			seg = seg[room:]
+			n, werr := engine.Write(dst)
+			total += n
+			dst = dst[:0]
+			if werr != nil {
+				uio.ReleaseBuffer(buf)
+				c.writeMu.Unlock()
+				return total, werr
+			}
+		}
+	}
+	if len(dst) > 0 {
+		n, werr := engine.Write(dst)
+		total += n
+		if werr != nil {
+			uio.ReleaseBuffer(buf)
+			c.writeMu.Unlock()
+			return total, werr
+		}
+	}
+	if buf != nil {
+		uio.ReleaseBuffer(buf)
+	}
+	c.writeMu.Unlock()
+	return total, nil
 }
 
 // OnClosing sends the peer close_notify, once what was accepted has left, as
 // the layer above closes the connection.
 func (c *conn) OnClosing(_ uio.LayerContext, cause error) {
 	if cause == nil || errors.Is(cause, io.EOF) {
+		c.writeMu.Lock()
 		_ = c.flushOutPending()
 		if engine, err := c.engine(); err == nil {
 			_ = engine.Close()
 		}
 		_ = c.flushOutPending()
+		c.writeMu.Unlock()
 	}
 }
 
 // CloseWrite sends close_notify one way, then shuts the socket's writing
 // half behind it: the peer's reads end, this end's go on.
 func (c *conn) CloseWrite(ctx uio.LayerContext) error {
+	c.writeMu.Lock()
 	if err := c.flushOutPending(); err != nil {
+		c.writeMu.Unlock()
 		return err
 	}
 	engine, err := c.engine()
 	if err != nil {
+		c.writeMu.Unlock()
 		return err
 	}
-	if err := engine.CloseWrite(); err != nil {
-		return err
+	err = engine.CloseWrite()
+	if err == nil {
+		err = c.flushOutPending()
 	}
-	if err := c.flushOutPending(); err != nil {
+	c.writeMu.Unlock()
+	if err != nil {
 		return err
 	}
 	return ctx.Lower().CloseWrite()
@@ -433,22 +503,16 @@ func (c *conn) CloseWrite(ctx uio.LayerContext) error {
 //
 // Before the handshake settles it reports the zero state without asking
 // crypto/tls: the handshake's coroutine, suspended for input, holds the
-// engine's handshake lock, and asking would wait for it while holding the
-// layer's. After, the engine is asked without the layer's lock.
+// engine's handshake lock, so calling ConnectionState would block on it.
 func (c *conn) State() ConnectionState {
-	c.mu.Lock()
-	engine, ready := c.tls, c.ready
-	c.mu.Unlock()
-	if engine == nil || !ready {
+	if !c.ready.Load() || c.tls == nil {
 		return ConnectionState{}
 	}
-	return engine.ConnectionState()
+	return c.tls.ConnectionState()
 }
 
 func (c *conn) engine() (*stdtls.Conn, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.tls == nil || !c.ready || c.ended {
+	if !c.ready.Load() || c.ended.Load() || c.tls == nil {
 		return nil, net.ErrClosed
 	}
 	return c.tls, nil
@@ -456,15 +520,11 @@ func (c *conn) engine() (*stdtls.Conn, error) {
 
 // transportShutdown is crypto/tls abandoning the transport.
 func (c *conn) transportShutdown() {
-	c.mu.Lock()
-	c.transportClosed = true
-	c.mu.Unlock()
+	c.transportClosed.Store(true)
 }
 
 func (c *conn) isGone() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.ended || c.transportClosed
+	return c.ended.Load() || c.transportClosed.Load()
 }
 
 func (c *conn) stagingBound() int {
@@ -474,18 +534,17 @@ func (c *conn) stagingBound() int {
 	return DefaultStagingBound
 }
 
-// compactLocked drops the ciphertext the engine read; it requires mu.
-func (c *conn) compactLocked() {
+// compact drops the ciphertext the engine read. Turn-only.
+func (c *conn) compact() {
 	if c.readAt > 0 {
 		c.pending = c.pending[:copy(c.pending, c.pending[c.readAt:])]
 		c.readAt = 0
 	}
 }
 
-// releasePendingLocked drops the ciphertext buffer once the engine drained
-// it; it requires mu. The capacity goes with it: a turn's ciphertext is at
-// most one socket read, and keeping it would cost every settled connection a
-// buffer it never fills.
-func (c *conn) releasePendingLocked() {
+// releasePending drops the ciphertext buffer once the engine drained it.
+// The capacity goes with it: a turn's ciphertext is at most one socket read,
+// and keeping it would cost every settled connection a buffer it never fills.
+func (c *conn) releasePending() {
 	c.pending, c.readAt = nil, 0
 }

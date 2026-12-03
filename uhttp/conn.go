@@ -593,6 +593,19 @@ func (hc *httpConn) startRequest() error {
 	}
 	if hc.req.ContentLength > 0 {
 		hc.state = stateBody
+		// When a multi-chunk fixed-length body is already streaming in, pre-size
+		// the inbound delivery buffer (adding one 16 KiB record of headroom for
+		// layered decoders like utls) so arriving chunks land in place instead
+		// of stepping through repeated doubling copies. Guarded by
+		// InboundBuffered >= 16 KiB so an unbacked Content-Length cannot force
+		// pre-allocation.
+		if !async && hc.req.ContentLength > 16<<10 {
+			if buffered := hc.conn.InboundBuffered(); buffered >= 16<<10 && int64(buffered) < hc.req.ContentLength {
+				const maxPreReserve = 256 << 10
+				hint := int(min(hc.req.ContentLength, int64(maxPreReserve-16<<10))) + 16<<10
+				_ = hc.conn.ReserveInbound(hint)
+			}
+		}
 		return nil
 	}
 	// No body: dispatch directly.

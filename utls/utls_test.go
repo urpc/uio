@@ -717,9 +717,7 @@ func TestCiphertextTransportClosureSuspensionAndDelegation(t *testing.T) {
 		t.Fatalf("transport write error=%d,%v", n, err)
 	}
 	c.yield = func(struct{}) bool {
-		c.mu.Lock()
 		c.live = []byte{23, 3, 3, 0, 1, 'x'}
-		c.mu.Unlock()
 		return true
 	}
 	if n, err := wire.Read(make([]byte, 6)); n != 6 || err != nil {
@@ -762,7 +760,7 @@ func TestTLSLayerRejectsUnopenedAndInvalidLifecycleOperations(t *testing.T) {
 	if err := c.OnRead(ctx); err != nil {
 		t.Fatal(err)
 	}
-	c.ready = true
+	c.ready.Store(true)
 	ctx.upper.buffered = DefaultStagingBound
 	if err := c.OnRead(ctx); err != nil || !ctx.upper.yielded {
 		t.Fatal("a full application delivery was not paced")
@@ -771,7 +769,7 @@ func TestTLSLayerRejectsUnopenedAndInvalidLifecycleOperations(t *testing.T) {
 		t.Fatal("a ready TLS connection still timed out its handshake")
 	}
 	c.pending, c.readAt = []byte("consumed-kept"), len("consumed-")
-	c.compactLocked()
+	c.compact()
 	if string(c.pending) != "kept" || c.readAt != 0 {
 		t.Fatal("ciphertext compaction lost the unread suffix")
 	}
@@ -784,7 +782,7 @@ func TestTLSLayerRejectsUnopenedAndInvalidLifecycleOperations(t *testing.T) {
 	ctx.cause = nil
 	bad = &conn{tlsLayer: &tlsLayer{client: true, config: &tls.Config{}, handshakeTimeout: -1}}
 	bad.OnOpen(ctx)
-	if ctx.cause == nil || bad.ready {
+	if ctx.cause == nil || bad.ready.Load() {
 		t.Fatal("failed TLS negotiation opened its application layer")
 	}
 	bad.OnClose(ctx, nil)
@@ -1139,6 +1137,8 @@ func TestUTLSOutboundOverflowStagingPreservesSession(t *testing.T) {
 func TestPostCloseNotifyTrailingBytesDoNotAccumulatePending(t *testing.T) {
 	srvCfg, cliCfg := testConfigs(t)
 	halfDone := make(chan uio.Conn, 1)
+	pendingCh := make(chan int, 1)
+	var checkPending atomic.Bool
 	started := make(chan struct{})
 	var ln uio.Listener
 	var listenErr error
@@ -1149,6 +1149,11 @@ func TestPostCloseNotifyTrailingBytesDoNotAccumulatePending(t *testing.T) {
 		MaxInboundBuffered: 32 << 10,
 		Handler: uio.FuncHandler{
 			Read: func(c uio.Conn) error {
+				if checkPending.Swap(false) {
+					if lc, ok := uio.FindLayer[*conn](c); ok {
+						pendingCh <- len(lc.pending)
+					}
+				}
 				buf := make([]byte, 64)
 				for {
 					n, err := c.Read(buf)
@@ -1206,15 +1211,17 @@ func TestPostCloseNotifyTrailingBytesDoNotAccumulatePending(t *testing.T) {
 	_, _ = rawConn.Write(bytes.Repeat([]byte("X"), 64<<10))
 	time.Sleep(40 * time.Millisecond)
 
-	layerConn, ok := uio.FindLayer[*conn](srvConn)
-	if !ok {
-		t.Fatal("FindLayer[*conn] failed")
+	checkPending.Store(true)
+	if err := srvConn.Wake(); err != nil {
+		t.Fatal(err)
 	}
-	layerConn.mu.Lock()
-	pendingLen := len(layerConn.pending)
-	layerConn.mu.Unlock()
-	if pendingLen != 0 {
-		t.Fatalf("post-close_notify c.pending grew to %d bytes, want 0", pendingLen)
+	select {
+	case pendingLen := <-pendingCh:
+		if pendingLen != 0 {
+			t.Fatalf("post-close_notify c.pending grew to %d bytes, want 0", pendingLen)
+		}
+	case <-time.After(testWait):
+		t.Fatal("timed out inspecting c.pending on connection turn")
 	}
 	_ = srvConn.Close()
 }
@@ -1324,4 +1331,367 @@ func TestSendFileLargeOverTLS(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWritevLargeAndReserveInboundOverTLS(t *testing.T) {
+	srvCfg, cliCfg := testConfigs(t)
+	const bodySize = 100 << 10
+	reqPayload := make([]byte, bodySize)
+	for i := range reqPayload {
+		reqPayload[i] = byte(i*17 + 3)
+	}
+	head := []byte("HEAD:")
+	smallBody := []byte("small-payload")
+
+	var (
+		ln        uio.Listener
+		listenErr error
+		started   = make(chan struct{})
+	)
+	srvEvents := &uio.Events{
+		Pollers:             1,
+		ReadBufferSize:      32 << 10,
+		MaxInboundBuffered:  256 << 10,
+		MaxOutboundBuffered: 512 << 10,
+		Hooks: uio.FuncHandler{
+			Start: func(e *uio.Events) {
+				ln, listenErr = e.Listen("tcp://127.0.0.1:0", uio.WithLayers(ServerLayer(LayerOptions{
+					TLSConfig:    srvCfg,
+					StagingBound: 256 << 10,
+				})))
+				close(started)
+			},
+		},
+		Handler: uio.FuncHandler{
+			Read: func(c uio.Conn) error {
+				if err := c.ReserveInbound(bodySize + 16<<10); err != nil {
+					return err
+				}
+				if c.InboundBuffered() < bodySize {
+					return nil
+				}
+				got := make([]byte, bodySize)
+				if _, err := io.ReadFull(c, got); err != nil {
+					return err
+				}
+				// Exercise both small coalesced Writev (<=16KB) and large
+				// multi-record Writev (>16KB) plus empty leading segments.
+				if _, err := c.Writev([][]byte{nil, head, smallBody}); err != nil {
+					return err
+				}
+				if _, err := c.Writev([][]byte{head, got}); err != nil {
+					return err
+				}
+				return c.CloseWrite()
+			},
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- srvEvents.Serve() }()
+	t.Cleanup(func() {
+		_ = srvEvents.Close(nil)
+		<-done
+	})
+	<-started
+	if listenErr != nil {
+		t.Fatal(listenErr)
+	}
+	defer ln.Close()
+
+	cli, err := tls.DialWithDialer(&net.Dialer{Timeout: testWait}, "tcp", ln.Addr().String(), cliCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SetDeadline(time.Now().Add(20 * time.Second))
+	if _, err := cli.Write(reqPayload); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, 0, len(head)*2+len(smallBody)+len(reqPayload))
+	want = append(want, head...)
+	want = append(want, smallBody...)
+	want = append(want, head...)
+	want = append(want, reqPayload...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %d bytes, want %d bytes", len(got), len(want))
+	}
+}
+
+func TestPumpTinyStagingBoundWithLargeReadBuffer(t *testing.T) {
+	srvCfg, cliCfg := testConfigs(t)
+	const payloadSize = 64 << 10
+	payload := make([]byte, payloadSize)
+	for i := range payload {
+		payload[i] = byte(i*29 + 11)
+	}
+
+	var (
+		ln        uio.Listener
+		listenErr error
+		started   = make(chan struct{})
+	)
+	srvEvents := &uio.Events{
+		Pollers:        1,
+		ReadBufferSize: 64 << 10,
+		Hooks: uio.FuncHandler{
+			Start: func(e *uio.Events) {
+				ln, listenErr = e.Listen("tcp://127.0.0.1:0", uio.WithLayers(ServerLayer(LayerOptions{
+					TLSConfig:    srvCfg,
+					StagingBound: 512,
+				})))
+				close(started)
+			},
+		},
+		Handler: uio.FuncHandler{
+			Read: func(c uio.Conn) error {
+				chunk := c.PeekChunk()
+				if len(chunk) == 0 {
+					return nil
+				}
+				if _, err := c.Write(chunk); err != nil {
+					return err
+				}
+				_, err := c.Discard(len(chunk))
+				return err
+			},
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- srvEvents.Serve() }()
+	t.Cleanup(func() {
+		_ = srvEvents.Close(nil)
+		<-done
+	})
+	<-started
+	if listenErr != nil {
+		t.Fatal(listenErr)
+	}
+	defer ln.Close()
+
+	cli, err := tls.DialWithDialer(&net.Dialer{Timeout: testWait}, "tcp", ln.Addr().String(), cliCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SetDeadline(time.Now().Add(20 * time.Second))
+	errCh := make(chan error, 1)
+	go func() {
+		_, werr := cli.Write(payload)
+		errCh <- werr
+	}()
+	got := make([]byte, payloadSize)
+	if _, err := io.ReadFull(cli, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("echoed payload mismatch under StagingBound < 16 KiB")
+	}
+}
+
+func TestWritevEdgeCasesAndConcurrentCloseOverTLS(t *testing.T) {
+	srvCfg, cliCfg := testConfigs(t)
+
+	t.Run("boundaries", func(t *testing.T) {
+		var (
+			ln        uio.Listener
+			listenErr error
+			started   = make(chan struct{})
+		)
+		makePattern := func(n int, seed byte) []byte {
+			b := make([]byte, n)
+			for i := range b {
+				b[i] = byte(int(seed) + i*7)
+			}
+			return b
+		}
+		segs := [][][]byte{
+			{},
+			{nil, {}},
+			{makePattern(16383, 1)},
+			{makePattern(100, 2), makePattern(16284, 3)}, // exactly 16384 combined
+			{makePattern(100, 4), makePattern(16285, 5)}, // 16385 combined
+			{makePattern(16484, 6), makePattern(200, 7)}, // leading >= 16 KiB + small tail
+			{makePattern(200, 8), makePattern(16484, 9), makePattern(50, 10)},
+		}
+		var want []byte
+		for _, v := range segs {
+			for _, s := range v {
+				want = append(want, s...)
+			}
+		}
+
+		srvEvents := &uio.Events{
+			Pollers: 1,
+			Hooks: uio.FuncHandler{
+				Start: func(e *uio.Events) {
+					ln, listenErr = e.Listen("tcp://127.0.0.1:0", uio.WithLayers(ServerLayer(LayerOptions{TLSConfig: srvCfg})))
+					close(started)
+				},
+			},
+			Handler: uio.FuncHandler{
+				Open: func(c uio.Conn) {
+					for _, v := range segs {
+						if _, err := c.Writev(v); err != nil {
+							_ = c.Abort(err)
+							return
+						}
+					}
+					_ = c.CloseWrite()
+				},
+			},
+		}
+		done := make(chan error, 1)
+		go func() { done <- srvEvents.Serve() }()
+		t.Cleanup(func() {
+			_ = srvEvents.Close(nil)
+			<-done
+		})
+		<-started
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		defer ln.Close()
+
+		cli, err := tls.DialWithDialer(&net.Dialer{Timeout: testWait}, "tcp", ln.Addr().String(), cliCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		_ = cli.SetDeadline(time.Now().Add(20 * time.Second))
+		got, err := io.ReadAll(cli)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("got %d bytes, want %d bytes", len(got), len(want))
+		}
+	})
+
+	t.Run("concurrent-writers-and-close", func(t *testing.T) {
+		const (
+			frameMagic uint32 = 0x55544c53
+			bigBody           = 36 << 10
+			smallBody         = 1024
+		)
+		buildFrame := func(tag byte, bodyLen int) ([]byte, []byte) {
+			hdr := make([]byte, 9)
+			binary.BigEndian.PutUint32(hdr[0:4], frameMagic)
+			binary.BigEndian.PutUint32(hdr[4:8], uint32(bodyLen))
+			hdr[8] = tag
+			body := bytes.Repeat([]byte{tag}, bodyLen)
+			return hdr, body
+		}
+
+		var (
+			ln        uio.Listener
+			listenErr error
+			started   = make(chan struct{})
+			srvConnCh = make(chan uio.Conn, 1)
+		)
+		srvEvents := &uio.Events{
+			Pollers:             1,
+			MaxOutboundBuffered: 4 << 20,
+			Hooks: uio.FuncHandler{
+				Start: func(e *uio.Events) {
+					ln, listenErr = e.Listen("tcp://127.0.0.1:0", uio.WithLayers(ServerLayer(LayerOptions{TLSConfig: srvCfg})))
+					close(started)
+				},
+			},
+			Handler: uio.FuncHandler{
+				Open: func(c uio.Conn) {
+					signal(srvConnCh, c)
+				},
+			},
+		}
+		done := make(chan error, 1)
+		go func() { done <- srvEvents.Serve() }()
+		t.Cleanup(func() {
+			_ = srvEvents.Close(nil)
+			<-done
+		})
+		<-started
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		defer ln.Close()
+
+		cli, err := tls.DialWithDialer(&net.Dialer{Timeout: testWait}, "tcp", ln.Addr().String(), cliCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		_ = cli.SetDeadline(time.Now().Add(20 * time.Second))
+
+		var srvConn uio.Conn
+		select {
+		case srvConn = <-srvConnCh:
+		case <-time.After(testWait):
+			t.Fatal("timed out waiting for server conn")
+		}
+
+		var wg sync.WaitGroup
+		var written atomic.Int32
+		for g := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				tag := byte('A' + id)
+				hdrBig, bodyBig := buildFrame(tag, bigBody)
+				hdrSmall, bodySmall := buildFrame(tag|0x20, smallBody)
+				smallJoined := append(append([]byte(nil), hdrSmall...), bodySmall...)
+				for i := range 20 {
+					var werr error
+					if i%2 == 0 {
+						_, werr = srvConn.Writev([][]byte{hdrBig, bodyBig})
+					} else {
+						_, werr = srvConn.Write(smallJoined)
+					}
+					if werr != nil {
+						return
+					}
+					if written.Add(1) == 12 {
+						_ = srvConn.Close()
+					}
+				}
+			}(g)
+		}
+		got, err := io.ReadAll(cli)
+		wg.Wait()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) == 0 {
+			t.Fatal("expected at least one complete frame before close")
+		}
+		// Every received byte must parse into intact, non-interleaved frames
+		// with no mid-Writev truncation before close_notify.
+		for off := 0; off < len(got); {
+			if len(got)-off < 9 {
+				t.Fatalf("truncated frame header at offset %d/%d", off, len(got))
+			}
+			magic := binary.BigEndian.Uint32(got[off : off+4])
+			if magic != frameMagic {
+				t.Fatalf("corrupted/interleaved frame magic %#x at offset %d", magic, off)
+			}
+			blen := int(binary.BigEndian.Uint32(got[off+4 : off+8]))
+			tag := got[off+8]
+			off += 9
+			if len(got)-off < blen {
+				t.Fatalf("truncated frame body at offset %d: have %d, want %d", off, len(got)-off, blen)
+			}
+			for i := 0; i < blen; i++ {
+				if got[off+i] != tag {
+					t.Fatalf("interleaved byte %#x (want %#x) at frame offset %d", got[off+i], tag, i)
+				}
+			}
+			off += blen
+		}
+	})
 }

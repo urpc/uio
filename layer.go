@@ -156,7 +156,8 @@ type LayerHandler interface {
 	// goroutine and possibly beside other writers: it transforms p, writes
 	// the result with Lower().Write, and reports how much of p it took.
 	// p is the writer's again once it returns; one call carries one write
-	// whole, a Writev's segments joined. What it writes below is never
+	// whole, a Writev's segments joined (unless the layer also implements the
+	// optional OnWritev(LayerContext, [][]byte) (int, error) method). What it writes below is never
 	// refused for the queue's size: the Handler's writes are checked against
 	// MaxOutboundBuffered before they enter the stack. A layer that holds
 	// output of its own — a send window — may refuse a write with

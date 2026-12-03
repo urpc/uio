@@ -37,11 +37,12 @@ import (
 // instead of asserting at every call, and a layer without a capability costs
 // one nil check.
 type layerOps struct {
-	closing     func(LayerContext, error) // LayerCloser
-	closeWriter func(LayerContext) error  // CloseWriter
-	held        func(LayerContext) int    // OutboundHolder
-	turnEnd     func(LayerContext)        // post-turn piggyback/batch flush
-	selfPaced   bool                      // ARQ layer (e.g. ukcp) manages its own receive window
+	closing     func(LayerContext, error)                 // LayerCloser
+	closeWriter func(LayerContext) error                  // CloseWriter
+	held        func(LayerContext) int                    // OutboundHolder
+	turnEnd     func(LayerContext)                        // post-turn piggyback/batch flush
+	writev      func(LayerContext, [][]byte) (int, error) // optional vectored write
+	selfPaced   bool                                      // ARQ layer (e.g. ukcp) manages its own receive window
 }
 
 // opsOf resolves a LayerHandler's optional interfaces.
@@ -58,6 +59,11 @@ func opsOf(h LayerHandler) layerOps {
 	}
 	if finisher, ok := h.(interface{ OnTurnEnd(LayerContext) }); ok {
 		ops.turnEnd = finisher.OnTurnEnd
+	}
+	if wv, ok := h.(interface {
+		OnWritev(LayerContext, [][]byte) (int, error)
+	}); ok {
+		ops.writev = wv.OnWritev
 	}
 	if sp, ok := h.(interface{ SelfPaced() bool }); ok && sp.SelfPaced() {
 		ops.selfPaced = true
@@ -398,11 +404,20 @@ func (l *layerNode) SetWakeInterval(interval time.Duration) error {
 	return l.stack.setTimer(l.slot(), time.Now().Add(interval), interval)
 }
 
-// ReserveInbound succeeds without copying: what a layer delivers is one
-// chunk already. The limit is the connection's, as the socket's is.
+// ReserveInbound checks the connection's inbound limit and, when unread bytes
+// are already delivered, pre-sizes the delivery buffer so subsequent layer
+// deliveries land in place without repeated growth copies. Empty deliveries
+// are released at turn end, so reserving on an empty buffer only checks the
+// limit. Like Conn.ReserveInbound, growth may invalidate slices returned by
+// Peek and PeekChunk.
 func (l *layerNode) ReserveInbound(n int) error {
 	if limit := l.stack.inLimit; limit > 0 && n > limit {
 		return ErrInboundOverflow
+	}
+	if held := l.held(); held > 0 && n > held {
+		if need := n - held; cap(l.delivered)-len(l.delivered) < need {
+			l.ensureRoom(need)
+		}
 	}
 	return nil
 }
@@ -542,6 +557,8 @@ func (l *layerNode) Writev(vec [][]byte) (int, error) {
 		// layer may embed PassThrough and override its write transform.
 		// A packet bottom must join: socket Writev sends separate datagrams.
 		n, err = l.lower.Writev(vec)
+	} else if l.ops.writev != nil {
+		n, err = l.ops.writev(layerCtx{l}, vec)
 	} else {
 		// One write whole, as the socket's Writev is: segments passed one by
 		// one would interleave with another writer's.

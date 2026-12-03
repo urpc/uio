@@ -2547,6 +2547,9 @@ func TestLayerTransportOptionsAndInputStayAtTheirBoundary(t *testing.T) {
 	if err := top.ReserveInbound(3); err != nil {
 		t.Fatal(err)
 	}
+	if top.deliveryBuf != nil {
+		t.Fatal("ReserveInbound on an empty delivery should not retain a pooled buffer")
+	}
 	if err := top.ReserveInbound(4); !errors.Is(err, ErrInboundOverflow) {
 		t.Fatalf("inbound reservation = %v", err)
 	}
