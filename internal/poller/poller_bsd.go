@@ -95,6 +95,13 @@ type Batch struct {
 	parkKq   int
 	parkN    int
 	parkErr  error
+	blocked  bool
+}
+
+// Blocked reports whether the most recent WaitBatch/WaitBatchParked entered
+// the blocking kevent path rather than returning from a parked read.
+func (batch *Batch) Blocked() bool {
+	return batch.blocked
 }
 
 // readParked takes whatever is ready without waiting.
@@ -316,6 +323,7 @@ func (poller *Poller) beginWait() (bool, error) {
 var zeroTimeout unix.Timespec
 
 func (poller *Poller) wait(batch *Batch, out []Event, timeout int, park bool) (int, error) {
+	batch.blocked = false
 	var n int
 	var err error
 	if park && !batch.parkTried {
@@ -332,6 +340,7 @@ func (poller *Poller) wait(batch *Batch, out []Event, timeout int, park bool) (i
 		}
 	}
 	if !park || batch.parkConn == nil {
+		batch.blocked = timeout != 0
 		var timeoutSpec *unix.Timespec
 		if timeout >= 0 {
 			spec := unix.NsecToTimespec(int64(time.Duration(timeout) * time.Millisecond))

@@ -213,8 +213,10 @@ type eventLoop struct {
 
 	// wakeMu guards the wake wheel's lazy construction and, on a loop whose
 	// poller has no kernel timer, the runtime fallback timer. See wake_unix.go.
-	wakeMu    sync.Mutex
-	wakeTimer *time.Timer
+	wakeMu          sync.Mutex
+	wakeTimer       *time.Timer
+	wakeClockHeld   bool
+	wakeClockClosed bool
 
 	// tagMu guards this loop's local chunk of the process-wide watchTags space,
 	// refilled every watchTagChunk registrations to avoid cross-loop contention
@@ -441,6 +443,14 @@ var testHookWaiterStarted func(locked bool)
 // while other Ps may sit idle; yielding runs them at once while the other
 // waiters keep collecting. The only waiter of a process must not yield: it
 // would queue behind the very workers it woke, with nobody collecting.
+//
+// An adaptive waiter that just returned from a quiet blocking wait (<= quietBatch
+// events) skips the Gosched on normal connection submits: under light traffic
+// idle Ps pick up woken workers directly via wakep and the next blocking wait
+// runs through entersyscall, whereas the extra runtime.Gosched ping-pong adds
+// measurable per-request CPU. Rescue wakeups, listener handoffs, and Linux
+// non-blocking raw-probe hits always keep the yield so workers are never
+// starved behind a busy waiter.
 func (loop *eventLoop) serve(waiter *loopWaiter, yield bool) error {
 	for {
 		var n int
@@ -460,17 +470,17 @@ func (loop *eventLoop) serve(waiter *loopWaiter, yield bool) error {
 		if waiter.adaptive {
 			waiter.noteLoad(n)
 		}
-		submitted := loop.dispatch(waiter, waiter.evbuf[:n])
+		submitted, mustYield := loop.dispatch(waiter, waiter.evbuf[:n])
 		if loop.submit(waiter) {
 			submitted = true
 		}
 		if waiter.rescueIn--; waiter.rescueIn <= 0 {
 			waiter.rescueIn = rescueRounds
 			if loop.ioPool.rescue() {
-				submitted = true
+				mustYield = true
 			}
 		}
-		if submitted && yield {
+		if yield && (mustYield || (submitted && !(waiter.adaptive && waiter.block && waiter.batch.Blocked() && n <= quietBatch))) {
 			runtime.Gosched()
 		}
 	}
@@ -479,22 +489,22 @@ func (loop *eventLoop) serve(waiter *loopWaiter, yield bool) error {
 // dispatch folds readiness into the connections it names and hands the
 // listeners it names to the accept runner, handing runnable connections over
 // every flushEvery events. It reports whether anything was submitted before
-// the trailing submit, or the runner woken, so serve yields for them.
+// the trailing submit, and whether the accept runner was woken (mustYield),
+// so serve yields for them.
 //
 // A connection's events carry the tag it was registered with where the
 // backend reports one: its descriptor may have been closed, and the number
 // reused for a new connection, after the poller returned an event for it, and
 // the tag keeps such an event from reaching the new connection. Listeners are
 // registered without a tag.
-func (loop *eventLoop) dispatch(waiter *loopWaiter, events []poller.Event) bool {
-	submitted := false
+func (loop *eventLoop) dispatch(waiter *loopWaiter, events []poller.Event) (submitted, mustYield bool) {
 	countdown := flushEvery
 	for _, event := range events {
 		if event.Tag == 0 {
 			if l := loop.listener(event.FD); l != nil {
 				if loop.accepts.handOff(l) {
 					// Yielding runs the runner at once.
-					submitted = true
+					mustYield = true
 				}
 				continue
 			}
@@ -515,7 +525,7 @@ func (loop *eventLoop) dispatch(waiter *loopWaiter, events []poller.Event) bool 
 			}
 		}
 	}
-	return submitted
+	return submitted, mustYield
 }
 
 func (loop *eventLoop) submit(waiter *loopWaiter) bool {
@@ -823,12 +833,18 @@ func (loop *eventLoop) shutdown(err error) {
 	// The fallback wake timer, when a loop ran on one, stops here: entries
 	// the connections' own release paths cancel cover the rest.
 	loop.wakeMu.Lock()
+	loop.wakeClockClosed = true
 	if loop.wakeTimer != nil {
 		loop.wakeTimer.Stop()
 		loop.wakeTimer = nil
 	}
 	loop.wakeTimerActive.Store(false)
+	releaseClock := loop.wakeClockHeld
+	loop.wakeClockHeld = false
 	loop.wakeMu.Unlock()
+	if releaseClock {
+		releaseWakeCoarseClock()
+	}
 	loop.udpMu.Lock()
 	for server := range loop.udpServers {
 		server.beginShutdown()

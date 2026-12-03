@@ -40,6 +40,10 @@ func (fc *fdConn) SetWriteDeadline(deadline time.Time) error {
 	return fc.applyDeadline(deadlineWrite, deadline)
 }
 
+// wakeDeadlineFarFuture is always false on the portable backend, which has no
+// shared coarse clock.
+func wakeDeadlineFarFuture(int64) bool { return false }
+
 // applyDeadline delegates directly to the blocking net.Conn; unlike native
 // timers, the Go network poller owns interruption and reset semantics. A read
 // deadline the socket accepted is also recorded for a held read, which reads

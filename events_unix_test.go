@@ -1332,3 +1332,73 @@ func TestWatchTagsUniqueAcrossLoopsAndChunks(t *testing.T) {
 		}
 	}
 }
+
+func TestWakeCoarseClockLifecycleAndCancelDoesNotBuildWheel(t *testing.T) {
+	// 1. Closing a connection whose wakeState was allocated without ever
+	// arming a wake timer must not construct the loop's wheel or start the
+	// coarse clock.
+	ev, loop := newContractNativeLoop(t)
+	conn := contractNativeSocket(t, ev, loop)
+	conn.wakeState()
+	conn.cancelWakeTimer()
+	if loop.wake.Load() != nil {
+		t.Fatal("cancelWakeTimer constructed wake wheel for timer-less loop")
+	}
+	if wakeCoarseNow.Load() != 0 {
+		t.Fatalf("coarse clock started without armed wake timer: %d", wakeCoarseNow.Load())
+	}
+
+	// 2. advanceWakeCoarseNow must never resurrect wakeCoarseNow from 0.
+	advanceWakeCoarseNow(time.Now().UnixNano())
+	if wakeCoarseNow.Load() != 0 {
+		t.Fatalf("advanceWakeCoarseNow resurrected zero coarse clock: %d", wakeCoarseNow.Load())
+	}
+
+	// 3. Arming a wake timer on an Events loop activates wakeCoarseNow, and
+	// shutdown stops it cleanly back to 0 without moving backward.
+	started := make(chan struct{})
+	ev2 := &Events{
+		Pollers: 1,
+		Handler: FuncHandler{
+			Open: func(c Conn) {
+				_ = c.SetWakeDeadline(time.Now().Add(30 * time.Second))
+			},
+		},
+		Hooks: FuncHandler{Start: func(*Events) { close(started) }},
+	}
+	done := make(chan error, 1)
+	go func() { done <- ev2.Serve() }()
+	var ev2Closed sync.Once
+	closeEv2 := func() {
+		ev2Closed.Do(func() {
+			_ = ev2.Close(nil)
+			<-done
+		})
+	}
+	t.Cleanup(closeEv2)
+	<-started
+	ln, err := ev2.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	cli, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	waitFor(t, 2*time.Second, func() bool {
+		return wakeCoarseNow.Load() != 0
+	})
+	cur := wakeCoarseNow.Load()
+	advanceWakeCoarseNow(cur - int64(time.Second))
+	if got := wakeCoarseNow.Load(); got < cur {
+		t.Fatalf("advanceWakeCoarseNow moved backward: %d < %d", got, cur)
+	}
+	_ = cli.Close()
+	_ = ln.Close()
+	closeEv2()
+	if got := wakeCoarseNow.Load(); got != 0 {
+		t.Fatalf("wakeCoarseNow not reset to 0 after Events shutdown: %d", got)
+	}
+}

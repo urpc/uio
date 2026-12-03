@@ -1229,7 +1229,8 @@ func (c *stack) takeDue() uint64 {
 	if !c.hasTimers.Load() {
 		return 0
 	}
-	if dueNano := c.armedNano.Load(); dueNano == 0 || time.Now().UnixNano() < dueNano {
+	dueNano := c.armedNano.Load()
+	if dueNano == 0 || wakeDeadlineFarFuture(dueNano) || time.Now().UnixNano() < dueNano {
 		return 0
 	}
 	c.timerMu.Lock()

@@ -485,6 +485,6 @@ func (conn *fdConn) Wake() error {
 		conn.udp.server.queuePeer(conn, true)
 		return nil
 	}
-	conn.scheduleIO(ioEventWake)
+	conn.scheduleIOBehind(ioEventWake)
 	return nil
 }

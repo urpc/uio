@@ -160,7 +160,13 @@ func (conn *fdConn) fireWakeTimer() (skipRead bool, err error) {
 		return false, nil
 	}
 	due := wake.dueNano.Load()
-	if due == 0 || time.Now().UnixNano() < due {
+	if due == 0 {
+		return false, nil
+	}
+	if wakeDeadlineFarFuture(due) {
+		return false, nil
+	}
+	if time.Now().UnixNano() < due {
 		return false, nil
 	}
 	wake.mu.Lock()
@@ -200,7 +206,10 @@ func (conn *fdConn) armWake(when time.Time, every time.Duration) {
 }
 
 // cancelWakeTimer removes the entry from its wheel; the close path calls it
-// once the connection's last flush has left, beside stopDeadlines.
+// once the connection's last flush has left, beside stopDeadlines. It reads
+// loop.wake directly so closing a connection whose cold wakeState was allocated
+// for read/write control or zero-copy never constructs a wheel or starts the
+// coarse clock.
 func (conn *fdConn) cancelWakeTimer() {
 	wake := conn.wake.Load()
 	if wake == nil || conn.loop == nil {
@@ -209,40 +218,175 @@ func (conn *fdConn) cancelWakeTimer() {
 	wake.mu.Lock()
 	wake.armed = false
 	wake.dueNano.Store(0)
-	conn.loop.wakeWheel().Cancel(wake.entry)
+	if w := conn.loop.wake.Load(); w != nil {
+		w.Cancel(wake.entry)
+	}
 	wake.mu.Unlock()
 }
 
-// expireWakeTimers collects the wheel's due deadlines and Wakes each
-// connection — through Wake, which routes a datagram server's child to the
-// server's own turn, so one peer's callbacks never overlap another's. It
-// runs on whichever waiter goroutine the armed kernel timer woke. A due
-// entry of a closing connection is cancelled, not skipped: a periodic entry
-// would otherwise re-arm itself forever.
+// expireWakeTimers collects the wheel's due deadlines and schedules each
+// connection: datagram server children route through queuePeer onto the
+// server's own turn, while stream/standalone connections are batched through
+// ioPool.submitConnBatch (up to expireBatchLimit per batch). It runs on
+// whichever waiter goroutine the armed kernel timer woke, or on the fallback
+// runtime timer. A due entry of a closing connection is cancelled, not
+// skipped: a periodic entry would otherwise re-arm itself forever.
 func (loop *eventLoop) expireWakeTimers() {
-	wheel := loop.wakeWheel()
-	// Waiters of one loop can expire at once, so the slice comes from a pool
-	// rather than the loop; it goes back cleared, holding no connection.
+	wheel := loop.wake.Load()
+	if wheel == nil {
+		return
+	}
+	now := time.Now()
+	advanceWakeCoarseNow(now.UnixNano())
+	// Waiters of one loop can expire at once, so the slices come from pools
+	// rather than the loop; they go back cleared, holding no connection.
 	buffer := dueEntries.Get().(*[]*timewheel.Entry[*fdConn])
-	due := wheel.AdvanceInto(time.Now(), (*buffer)[:0])
-	for _, e := range due {
-		conn := e.Val
-		if conn.isClosing() {
-			wheel.Cancel(e)
-			continue
+	due := wheel.AdvanceInto(now, (*buffer)[:0])
+	if len(due) > 0 {
+		connsBuf := dueConns.Get().(*[]*fdConn)
+		batch := (*connsBuf)[:0]
+		flush := func() {
+			if len(batch) == 0 {
+				return
+			}
+			if !loop.ioPool.submitConnBatch(batch, nil) {
+				for _, c := range batch {
+					c.handleIOSubmitFailure(net.ErrClosed)
+				}
+			}
+			clear(batch)
+			batch = batch[:0]
 		}
-		_ = conn.Wake()
+		for _, e := range due {
+			conn := e.Val
+			if conn.isClosing() {
+				wheel.Cancel(e)
+				continue
+			}
+			if conn.udp != nil && conn.udp.server != nil {
+				conn.udp.server.queuePeer(conn, true)
+				continue
+			}
+			if conn.noteIO(ioEventWake) {
+				batch = append(batch, conn)
+				if len(batch) >= expireBatchLimit {
+					flush()
+				}
+			}
+		}
+		flush()
+		*connsBuf = batch[:0]
+		dueConns.Put(connsBuf)
 	}
 	clear(due)
 	*buffer = due[:0]
 	dueEntries.Put(buffer)
 }
 
+const expireBatchLimit = 256
+
 // dueEntries recycles the slices expireWakeTimers collects into.
 var dueEntries = sync.Pool{New: func() any {
 	due := make([]*timewheel.Entry[*fdConn], 0, 64)
 	return &due
 }}
+
+// dueConns recycles the connection slices expireWakeTimers hands to submitConnBatch.
+var dueConns = sync.Pool{New: func() any {
+	conns := make([]*fdConn, 0, 64)
+	return &conns
+}}
+
+// Shared coarse clock for fireWakeTimer's and stack.takeDue's far-future fast
+// path: started lazily when an Events-owned loop builds its wake wheel and
+// stopped when the last such loop shuts down. Deadlines within
+// wakeCoarseMargin of coarseNow always fall through to time.Now(), so
+// sub-second timers stay exact while long idle/heartbeat deadlines skip vDSO
+// clock_gettime on every OnRead turn. If the system wall clock jumps forward
+// by more than wakeCoarseMargin, a fast-path check may lag by at most one
+// wakeCoarseTick (250 ms) until the next ticker update; kernel timerfd /
+// EVFILT_TIMER expiry still wakes the connection on schedule.
+const (
+	wakeCoarseTick   = 250 * time.Millisecond
+	wakeCoarseMargin = time.Second
+)
+
+var (
+	wakeCoarseNow  atomic.Int64
+	wakeCoarseMu   sync.Mutex
+	wakeCoarseRefs int
+	wakeCoarseStop chan struct{}
+	wakeCoarseDone chan struct{}
+)
+
+func wakeDeadlineFarFuture(dueNano int64) bool {
+	coarse := wakeCoarseNow.Load()
+	return coarse != 0 && dueNano > coarse && dueNano-coarse > int64(wakeCoarseMargin)
+}
+
+// advanceWakeCoarseNow moves wakeCoarseNow forward monotonically while the
+// coarse clock is active (non-zero). Using CAS prevents a late fallback
+// expireWakeTimers from resurrecting wakeCoarseNow after releaseWakeCoarseClock
+// zeroed it, or moving it backward across concurrent loops.
+func advanceWakeCoarseNow(ns int64) {
+	for {
+		cur := wakeCoarseNow.Load()
+		if cur == 0 || ns <= cur {
+			return
+		}
+		if wakeCoarseNow.CompareAndSwap(cur, ns) {
+			return
+		}
+	}
+}
+
+func acquireWakeCoarseClock() {
+	wakeCoarseMu.Lock()
+	if wakeCoarseRefs == 0 {
+		wakeCoarseNow.Store(time.Now().UnixNano())
+		stop := make(chan struct{})
+		done := make(chan struct{})
+		wakeCoarseStop = stop
+		wakeCoarseDone = done
+		go runWakeCoarseClock(stop, done)
+	}
+	wakeCoarseRefs++
+	wakeCoarseMu.Unlock()
+}
+
+func releaseWakeCoarseClock() {
+	wakeCoarseMu.Lock()
+	wakeCoarseRefs--
+	var done chan struct{}
+	if wakeCoarseRefs == 0 {
+		close(wakeCoarseStop)
+		done = wakeCoarseDone
+		wakeCoarseStop, wakeCoarseDone = nil, nil
+	}
+	wakeCoarseMu.Unlock()
+	if done != nil {
+		<-done
+		wakeCoarseMu.Lock()
+		if wakeCoarseRefs == 0 {
+			wakeCoarseNow.Store(0)
+		}
+		wakeCoarseMu.Unlock()
+	}
+}
+
+func runWakeCoarseClock(stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(wakeCoarseTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-ticker.C:
+			advanceWakeCoarseNow(now.UnixNano())
+		}
+	}
+}
 
 // wakeWheel returns the loop's wheel, built on first use: a loop whose
 // connections arm no wake timers holds none. The wheel pointer is published
@@ -257,6 +401,10 @@ func (loop *eventLoop) wakeWheel() *timewheel.Wheel[*fdConn] {
 	defer loop.wakeMu.Unlock()
 	if w := loop.wake.Load(); w != nil {
 		return w
+	}
+	if !loop.wakeClockHeld && !loop.wakeClockClosed && loop.events != nil && len(loop.events.loops) > 0 && !loop.stopping.Load() {
+		acquireWakeCoarseClock()
+		loop.wakeClockHeld = true
 	}
 	w := timewheel.New[*fdConn](wheelTick, wheelBuckets, time.Now(), loop.armWakeTimerLocked)
 	loop.wake.Store(w)
@@ -322,7 +470,7 @@ func (loop *eventLoop) stopRuntimeWakeTimer() {
 func (loop *eventLoop) armRuntimeWakeTimer(delay time.Duration) {
 	loop.wakeMu.Lock()
 	defer loop.wakeMu.Unlock()
-	if delay <= 0 {
+	if delay <= 0 || loop.wakeClockClosed || loop.stopping.Load() {
 		if loop.wakeTimer != nil {
 			loop.wakeTimer.Stop()
 			loop.wakeTimer = nil

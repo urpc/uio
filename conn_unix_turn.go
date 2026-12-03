@@ -67,6 +67,17 @@ func (conn *fdConn) scheduleIO(events uint32) {
 	}
 }
 
+// scheduleIOBehind is scheduleIO for single-connection external wakeups that
+// may wait behind a worker already draining the connection's shard.
+func (conn *fdConn) scheduleIOBehind(events uint32) {
+	if !conn.noteIO(events) {
+		return
+	}
+	if !conn.loop.ioPool.submitBehind(conn) {
+		conn.handleIOSubmitFailure(net.ErrClosed)
+	}
+}
+
 // noteIO folds readiness into this connection and reports whether the caller
 // acquired responsibility for submitting its single in-flight task. The turn
 // reservation is taken before the scheduling claim becomes visible: shutdown

@@ -149,12 +149,28 @@ func (pool *ioTaskPool) submitWriteWaking(conn *fdConn) (accepted, woke bool) {
 // submit schedules one already-serialized connection through the typed task
 // interface without allocating a closure.
 func (pool *ioTaskPool) submit(conn *fdConn) bool {
+	return pool.submitTask(conn, false)
+}
+
+// submitBehind is submit for a single external wakeup (such as Conn.Wake):
+// when a worker is already draining the connection's shard it leaves the turn
+// to that worker instead of spawning extra workers across busy shards, while
+// shardpool's monitor still brings in another worker if a turn blocks.
+func (pool *ioTaskPool) submitBehind(conn *fdConn) bool {
+	return pool.submitTask(conn, true)
+}
+
+func (pool *ioTaskPool) submitTask(conn *fdConn, behind bool) bool {
 	if pool == nil || conn == nil || pool.stopped.Load() {
 		return false
 	}
 	var accepted bool
 	if pool.turns != nil {
-		pool.turns.Submit(conn)
+		if behind {
+			pool.turns.SubmitBehind(conn)
+		} else {
+			pool.turns.Submit(conn)
+		}
 		accepted = true
 	} else {
 		accepted = pool.executor.Submit(conn)

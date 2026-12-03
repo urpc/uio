@@ -257,7 +257,7 @@ func (c *conn) pump(ctx uio.LayerContext) error {
 			return nil
 		}
 		want := readBufferSize
-		if avail > readBufferSize {
+		if upper.Buffered() == 0 && avail > readBufferSize {
 			want = min(avail, reserveBound)
 		}
 		n, err := c.tls.Read(upper.Reserve(want)[:readBufferSize])

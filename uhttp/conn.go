@@ -609,11 +609,13 @@ func (hc *httpConn) startRequest() error {
 		// When a multi-chunk fixed-length body is already streaming in, pre-size
 		// the inbound delivery buffer (adding one 16 KiB record of headroom for
 		// layered decoders like utls) so arriving chunks land in place instead
-		// of stepping through repeated doubling copies. Guarded by
-		// InboundBuffered >= 16 KiB so an unbacked Content-Length cannot force
-		// pre-allocation.
+		// of stepping through repeated doubling copies. Guarded by at least
+		// 8 KiB of buffered body and 16 KiB of total received request bytes
+		// (header + body) so an unbacked Content-Length cannot force
+		// pre-allocation while a single 16 KiB TLS plaintext record still
+		// qualifies.
 		if !async && hc.req.ContentLength > 16<<10 {
-			if buffered := hc.conn.InboundBuffered(); buffered >= 16<<10 && int64(buffered) < hc.req.ContentLength {
+			if buffered := hc.conn.InboundBuffered(); buffered >= 8<<10 && buffered+len(hc.head) >= 16<<10 && int64(buffered) < hc.req.ContentLength {
 				const maxPreReserve = 256 << 10
 				hint := int(min(hc.req.ContentLength, int64(maxPreReserve-16<<10))) + 16<<10
 				_ = hc.conn.ReserveInbound(hint)

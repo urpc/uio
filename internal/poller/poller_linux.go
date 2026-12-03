@@ -109,6 +109,15 @@ type Batch struct {
 	parkEpfd int
 	parkN    int
 	parkErr  error
+	blocked  bool
+}
+
+// Blocked reports whether the most recent WaitBatch/WaitBatchParked entered
+// the blocking epoll_wait syscall (running through the runtime's entersyscall
+// accounting) rather than returning immediately from a non-blocking raw probe
+// or parked read.
+func (batch *Batch) Blocked() bool {
+	return batch.blocked
 }
 
 // readParked takes whatever is ready without waiting. A zero-timeout wait
@@ -373,6 +382,7 @@ func (poller *Poller) beginWait(batch *Batch) (bool, error) {
 // wait takes one round of events and converts them. park selects the parked
 // wait of WaitBatchParked over the probe-and-block of WaitBatch.
 func (poller *Poller) wait(batch *Batch, out []Event, timeout int, park bool) (int, error) {
+	batch.blocked = false
 	var n int
 	var err error
 	if park {
@@ -391,6 +401,7 @@ func (poller *Poller) wait(batch *Batch, out []Event, timeout int, park bool) (i
 			}
 		}
 		if batch.parkConn == nil {
+			batch.blocked = timeout != 0
 			n, err = unix.EpollWait(poller.epfd, batch.rawEvents[:], timeout)
 		}
 	} else if timeout != 0 && rawProbeEnabled {
@@ -406,9 +417,11 @@ func (poller *Poller) wait(batch *Batch, out []Event, timeout int, park bool) (i
 		if errno == 0 && r > 0 {
 			n = int(r)
 		} else {
+			batch.blocked = true
 			n, err = unix.EpollWait(poller.epfd, batch.rawEvents[:], timeout)
 		}
 	} else {
+		batch.blocked = timeout != 0
 		n, err = unix.EpollWait(poller.epfd, batch.rawEvents[:], timeout)
 	}
 	if poller.closed.Load() {
