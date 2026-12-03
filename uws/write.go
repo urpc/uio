@@ -443,15 +443,34 @@ func (c *Conn) sendDeferredClose() {
 	}
 }
 
+// copyShort copies disjoint src into dst (len(dst) >= len(src)) without a
+// runtime.memmove call for payloads up to 8 bytes, using overlapping unaligned
+// word transfers. Callers must ensure dst and src do not overlap.
+func copyShort(dst, src []byte) {
+	n := len(src)
+	if n <= 8 {
+		if n >= 4 {
+			binary.LittleEndian.PutUint32(dst, binary.LittleEndian.Uint32(src))
+			binary.LittleEndian.PutUint32(dst[n-4:], binary.LittleEndian.Uint32(src[n-4:]))
+		} else if n >= 2 {
+			binary.LittleEndian.PutUint16(dst, binary.LittleEndian.Uint16(src))
+			dst[n-1] = src[n-1]
+		} else if n == 1 {
+			dst[0] = src[0]
+		}
+		return
+	}
+	copy(dst, src)
+}
+
 // send validates one complete application message, optionally compresses it,
 // and queues it as one logical message.
 func (c *Conn) send(typ MessageType, payload []byte) error {
-	opcode := frame.Text
-	if typ == BinaryMessage {
-		opcode = frame.Binary
-	} else if typ != TextMessage {
+	// TextMessage == 1 == frame.Text and BinaryMessage == 2 == frame.Binary.
+	if typ-TextMessage > BinaryMessage-TextMessage {
 		return frame.ErrProtocol
 	}
+	opcode := frame.OpCode(typ)
 	c.writes.mu.Lock()
 	st := c.state.Load() & stateSendMask
 	if st == stateOpened|stateFastSend|stateBatching {
@@ -468,7 +487,7 @@ func (c *Conn) send(typ MessageType, payload []byte) error {
 			if batch != nil {
 				if dst, ok := batch.TryReserve(size + 2); ok {
 					dst[0], dst[1] = 0x80|byte(opcode), byte(size)
-					copy(dst[2:], payload)
+					copyShort(dst[2:], payload)
 					c.writes.mu.Unlock()
 					return nil
 				}
@@ -488,7 +507,7 @@ func (c *Conn) send(typ MessageType, payload []byte) error {
 					return err
 				}
 				dst[0], dst[1] = 0x80|byte(opcode), byte(size)
-				copy(dst[2:], payload)
+				copyShort(dst[2:], payload)
 				c.writes.mu.Unlock()
 				return nil
 			}
@@ -937,7 +956,13 @@ func (c *Conn) endRound(st uint32) {
 	c.state.And(^stateBatching)
 	if st&stateBatching != 0 {
 		c.writes.mu.Lock()
-		c.unlockWrite()
+		if c.batch != nil {
+			_ = c.flushBatchLocked()
+		}
+		c.writes.mu.Unlock()
+		if c.writes.close.closePending() {
+			_, _ = c.tryCloseTransport()
+		}
 	}
 }
 

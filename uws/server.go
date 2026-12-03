@@ -226,10 +226,8 @@ func (s *Server) onOpen(raw uio.Conn) {
 	}
 	conn := s.newConnection(raw)
 	hs := newServerHandshake()
-	conn.handshake.Store(hs)
-	conn.beginHandshakeCount(hs)
-	raw.SetUserdata(conn)
-	conn.startHandshakeTimer(conn.config.handshakeTimeout)
+	conn.attachUserdata(raw)
+	conn.initServerHandshake(hs, conn.config.handshakeTimeout)
 }
 
 func (s *Server) newConnection(raw uio.Conn) *Conn {
@@ -242,6 +240,7 @@ func (s *Server) newConnection(raw uio.Conn) *Conn {
 		config:  config,
 		handler: config.handler,
 	}
+	conn.selfBox = conn
 	if config.heartbeatInterval > 0 {
 		conn.heartbeat = &heartbeatState{}
 	}

@@ -8,6 +8,17 @@ import (
 	"testing"
 )
 
+func parseServerRequestFast(block []byte, options ServerOptions) (Request, bool) {
+	if options.CheckOrigin != nil {
+		return Request{}, false
+	}
+	req, consumed, ok := parseServerRequestFastScan(block, len(block))
+	if !ok || consumed != len(block) {
+		return Request{}, false
+	}
+	return req, true
+}
+
 // requireParseAgreement runs both parsers over one complete block and demands
 // identical decisions, fields, and lazily built requests. Whenever the fast
 // path accepts, the net/http path must accept with equal fields; whenever it
@@ -132,6 +143,9 @@ func TestParseServerRequestFastPathAgreement(t *testing.T) {
 		{name: "obs-fold", request: "GET / HTTP/1.1\r\n" + host + upgrade + "X-Folded: one\r\n two\r\n\r\n", verdict: unknown},
 		{name: "target-percent-escape", request: "GET /%zz HTTP/1.1\r\n" + host + upgrade + "\r\n", verdict: reject},
 		{name: "target-space", request: "GET /a b HTTP/1.1\r\n" + host + upgrade + "\r\n", verdict: reject},
+		// ParseRequestURI (viaRequest=true) treats leading // without a scheme as a path, not an authority.
+		{name: "target-double-slash-colon", request: "GET //foo:bar/baz HTTP/1.1\r\n" + host + upgrade + "\r\n", fastPath: true, verdict: accept},
+		{name: "target-single-slash-colon", request: "GET /foo:bar/baz HTTP/1.1\r\n" + host + upgrade + "\r\n", fastPath: true, verdict: accept},
 		// Raw non-ASCII target bytes parse in net/http too; the fast path
 		// leaves them to it.
 		{name: "target-utf8", request: "GET /caf\xc3\xa9 HTTP/1.1\r\n" + host + upgrade + "\r\n", verdict: accept},

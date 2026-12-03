@@ -58,31 +58,24 @@ func init() {
 	}
 }
 
-// parseServerRequestFast validates one complete upgrade header block (ending
-// in \r\n\r\n) without net/http and extracts the fields the upgrade response
-// needs. ok=false hands the block to the net/http parser, which keeps deciding
-// exactly as it always has — error values included. The fast path never
-// rejects: it only accepts a request whose regular grammar it can fully vouch
-// for, so anything accepted here would also have been accepted by the net/http
-// path with equal fields, and everything unusual keeps the old behavior.
-//
-// The win is the shape of a typical upgrade request: a dozen headers, of which
-// the response needs three. net/http allocates a request, a header map, a URL,
-// and a bufio reader to expose all of them; here the block is scanned in place
-// and only the key, subprotocols, and extension offers become strings.
-func parseServerRequestFast(block []byte, options ServerOptions) (Request, bool) {
-	// CheckOrigin receives a net/http request, so those handshakes go to the
-	// full parser, which builds one anyway.
-	if options.CheckOrigin != nil {
-		return Request{}, false
+// parseServerRequestFastScan scans and validates one upgrade header block from
+// the start of data up to maxBytes in a single pass, stopping at the empty
+// line (\r\n\r\n). ok=false hands the block to the net/http parser, which keeps
+// deciding exactly as it always has — error values included. Recognized header
+// names and standard single-token values skip redundant character-table scans
+// because their exact ASCII match already proves grammar validity.
+func parseServerRequestFastScan(data []byte, maxBytes int) (Request, int, bool) {
+	limit := data
+	if maxBytes > 0 && len(limit) > maxBytes {
+		limit = data[:maxBytes]
 	}
-	line, rest, ok := nextHeaderLine(block)
+	line, rest, ok := nextHeaderLine(limit)
 	if !ok || !bytes.HasPrefix(line, fastRequestMethod) || !bytes.HasSuffix(line, fastRequestProto) ||
 		len(line) <= len(fastRequestMethod)+len(fastRequestProto) {
-		return Request{}, false
+		return Request{}, 0, false
 	}
 	if !validFastTarget(line[len(fastRequestMethod) : len(line)-len(fastRequestProto)]) {
-		return Request{}, false
+		return Request{}, 0, false
 	}
 
 	var (
@@ -96,102 +89,166 @@ func parseServerRequestFast(block []byte, options ServerOptions) (Request, bool)
 		lengthSeen   bool
 		protocols    []string
 		extensions   []string
+		terminated   bool
 	)
 	for len(rest) > 0 {
 		line, rest, ok = nextHeaderLine(rest)
 		if !ok {
-			return Request{}, false
+			return Request{}, 0, false
 		}
 		if len(line) == 0 {
-			// The empty line terminates the block, which ends here.
-			if len(rest) != 0 {
-				return Request{}, false
-			}
+			terminated = true
 			break
 		}
 		colon := bytes.IndexByte(line, ':')
 		if colon <= 0 {
-			return Request{}, false
+			return Request{}, 0, false
 		}
 		name := line[:colon]
-		for i := 0; i < len(name); i++ {
-			if !fastTokenTable[name[i]] {
-				return Request{}, false
-			}
-		}
 		value := fastTrimOWS(line[colon+1:])
-		for i := 0; i < len(value); i++ {
-			if c := value[i]; c != '\t' && (c < 0x20 || c >= 0x7f) {
-				return Request{}, false
-			}
-		}
+		matched := false
 		switch len(name) {
 		case 4:
 			if fastEqualFoldASCII(name, "host") {
 				if hostSeen || !validFastHost(value) {
-					return Request{}, false
+					return Request{}, 0, false
 				}
 				hostSeen = true
+				matched = true
 			}
 		case 6:
 			if fastEqualFoldASCII(name, "expect") {
 				// A non-empty Expect is rejected by the net/http path; an empty
 				// one passes and may stay on the fast path.
 				if len(value) != 0 {
-					return Request{}, false
+					return Request{}, 0, false
 				}
+				matched = true
 			}
 		case 7:
 			if fastEqualFoldASCII(name, "upgrade") {
-				upgradeOK = upgradeOK || fastValueHasToken(value, "websocket")
+				if fastEqualFoldASCII(value, "websocket") {
+					upgradeOK = true
+				} else {
+					if !validFastValue(value) {
+						return Request{}, 0, false
+					}
+					upgradeOK = upgradeOK || fastValueHasToken(value, "websocket")
+				}
+				matched = true
 			}
 		case 10:
 			if fastEqualFoldASCII(name, "connection") {
-				connectionOK = connectionOK || fastValueHasToken(value, "upgrade")
+				if fastEqualFoldASCII(value, "upgrade") {
+					connectionOK = true
+				} else {
+					if !validFastValue(value) {
+						return Request{}, 0, false
+					}
+					connectionOK = connectionOK || fastValueHasToken(value, "upgrade")
+				}
+				matched = true
 			}
 		case 14:
 			if fastEqualFoldASCII(name, "content-length") {
 				// Zero is what net/http exposes as ContentLength 0, which the
 				// upgrade check accepts; anything else is left to net/http.
 				if lengthSeen || len(value) != 1 || value[0] != '0' {
-					return Request{}, false
+					return Request{}, 0, false
 				}
 				lengthSeen = true
+				matched = true
 			}
 		case 17:
 			if fastEqualFoldASCII(name, "sec-websocket-key") {
+				if len(value) != 24 {
+					return Request{}, 0, false
+				}
 				keySeen++
 				key = unsafe.String(unsafe.SliceData(value), len(value))
+				matched = true
 			} else if fastEqualFoldASCII(name, "transfer-encoding") {
 				// Any encoding, chunked included, fails the upgrade check in the
 				// net/http path; let it decide.
-				return Request{}, false
+				return Request{}, 0, false
 			}
 		case 21:
 			if fastEqualFoldASCII(name, "sec-websocket-version") {
 				versionSeen++
 				versionOK = len(value) == 2 && value[0] == '1' && value[1] == '3'
+				if !versionOK {
+					return Request{}, 0, false
+				}
+				matched = true
 			}
 		case 22:
 			if fastEqualFoldASCII(name, "sec-websocket-protocol") {
+				if !validFastValue(value) {
+					return Request{}, 0, false
+				}
 				protocols = append(protocols, string(value))
+				matched = true
 			}
 		case 24:
 			if fastEqualFoldASCII(name, "sec-websocket-extensions") {
+				if !validFastValue(value) {
+					return Request{}, 0, false
+				}
 				extensions = append(extensions, string(value))
+				matched = true
+			}
+		}
+		if !matched {
+			if !validFastName(name) || !validFastValue(value) {
+				return Request{}, 0, false
 			}
 		}
 	}
-	if !hostSeen || !upgradeOK || !connectionOK ||
+	if !terminated || !hostSeen || !upgradeOK || !connectionOK ||
 		versionSeen != 1 || !versionOK ||
-		keySeen != 1 || !validKey(key) {
-		return Request{}, false
+		keySeen != 1 || !validKey24(key) {
+		return Request{}, 0, false
 	}
-	tokens, err := parseTokens(protocols)
-	if err != nil {
-		return Request{}, false
+	var tokens []string
+	if len(protocols) > 0 {
+		var err error
+		tokens, err = parseTokens(protocols)
+		if err != nil {
+			return Request{}, 0, false
+		}
 	}
-	return Request{Key: key, Subprotocols: tokens, Extensions: extensions, raw: block}, true
+	consumed := len(limit) - len(rest)
+	return Request{Key: key, Subprotocols: tokens, Extensions: extensions, raw: data[:consumed]}, consumed, true
+}
+
+func validFastName(name []byte) bool {
+	for i := 0; i < len(name); i++ {
+		if !fastTokenTable[name[i]] {
+			return false
+		}
+	}
+	return true
+}
+
+func validFastValue(value []byte) bool {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c != '\t' && (c < 0x20 || c >= 0x7f) {
+			return false
+		}
+	}
+	return true
+}
+
+func validKey24(key string) bool {
+	if len(key) != 24 || key[22] != '=' || key[23] != '=' {
+		return false
+	}
+	for i := 0; i < 22; i++ {
+		if !base64CharTable[key[i]] {
+			return false
+		}
+	}
+	return true
 }
 
 // nextHeaderLine splits one \r\n-terminated line off data.

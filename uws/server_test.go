@@ -374,7 +374,8 @@ func TestHandshakeResourcesDetachExactlyOnce(t *testing.T) {
 			}}
 			conn := &Conn{raw: newScriptedConn()}
 			state.shard = deadlineShardIndexFor(conn)
-			deadlineShardAt(state.shard).arm(conn, deadlineKindHandshake, time.Now().Add(time.Hour).UnixNano(), 1, true)
+			state.shardSet = true
+			deadlineShardAt(state.shard).armNode(&state.deadline, conn, deadlineKindHandshake, time.Now().Add(time.Hour).UnixNano(), 1, true)
 			conn.handshake.Store(state)
 			switch action {
 			case "open":
@@ -403,7 +404,7 @@ func TestHandshakeResourcesDetachExactlyOnce(t *testing.T) {
 			}
 			state.mu.Lock()
 			defer state.mu.Unlock()
-			if deadlineShardAt(state.shard).has(conn, deadlineKindHandshake) {
+			if deadlineShardAt(state.shard).hasNode(&state.deadline) {
 				t.Fatal("handshake deadline retained after completion")
 			}
 			if state.contextStop != nil || state.cleanup != nil {

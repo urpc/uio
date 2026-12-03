@@ -24,14 +24,14 @@ import (
 	"unsafe"
 )
 
-// Handshake and close deadlines are kept in a sharded registry that a scanner
-// goroutine sweeps, instead of one time.AfterFunc per connection. A timer and
-// its closure cost the connection an allocation each plus the runtime's timer
-// bookkeeping, and a churning connection pays it twice — once when it is
-// accepted and once when it closes. Here a pending deadline is a map entry and
-// a few stores; the scanner wakes at the earliest pending deadline, so a
-// timeout still fires within about its scheduled moment, and at most one sweep
-// interval late for a deadline armed while the scanner sleeps.
+// Handshake and close deadlines are kept in a sharded intrusive doubly-linked
+// list that a scanner goroutine sweeps, instead of one time.AfterFunc per
+// connection or a hash map. Each connection embeds its deadlineNode directly
+// inside its pooled handshakeState or lazy closeTimerState, so arming and
+// canceling cost only a few pointer stores under a sharded lock with zero
+// hashing or heap allocation. The scanner wakes at the earliest pending
+// deadline, so a timeout still fires within about its scheduled moment, and at
+// most one sweep interval late for a deadline armed while the scanner sleeps.
 const (
 	// deadlineShards spreads registration traffic across independent cache-line
 	// isolated locks (power of two for cheap masking).
@@ -44,24 +44,31 @@ const (
 	deadlineKindClose
 )
 
-type deadlineKey struct {
-	conn *Conn
-	kind uint8
+// deadlineNode links one handshake or close deadline into its deadlineShard's
+// intrusive doubly-linked list. Every field is guarded by the owning shard's mu.
+type deadlineNode struct {
+	prev, next *deadlineNode
+	conn       *Conn
+	at         int64 // unixnano
+	epoch      uint64
+	kind       uint8
+	active     bool
 }
 
-type deadlineEntry struct {
-	at    int64 // unixnano
+type dueDeadline struct {
+	conn  *Conn
 	epoch uint64
+	kind  uint8
 }
 
 type deadlineShard struct {
 	mu       sync.Mutex
-	pending  map[deadlineKey]deadlineEntry
-	peak     int   // high-water of pending seen, for releasing map capacity
+	head     *deadlineNode
+	tail     *deadlineNode
 	nextWake int64 // unixnano the scanner will next look, 0 while it scans
 	poke     chan struct{}
 	started  bool
-	_        [24]byte // pad to 64B cache line to prevent cross-shard false sharing
+	_        [16]byte // pad to 64B cache line to prevent cross-shard false sharing
 }
 
 var deadlineSet [deadlineShards]deadlineShard
@@ -77,26 +84,38 @@ func deadlineShardIndexFor(c *Conn) uint8 {
 
 func deadlineShardAt(index uint8) *deadlineShard { return &deadlineSet[index] }
 
-// arm records a deadline for conn's kind. replace=false keeps an earlier
-// pending deadline for the same pair, which is what ensureCloseTimer wants;
-// every other caller replaces. epoch identifies the arming, so a cancel from
-// an older arming cannot remove a newer one.
-func (s *deadlineShard) arm(c *Conn, kind uint8, at int64, epoch uint64, replace bool) {
+// armNode records a deadline on node for conn's kind. replace=false keeps an
+// earlier pending deadline already linked on node, which is what
+// ensureCloseTimer wants; every other caller replaces. epoch identifies the
+// arming, so a cancel from an older arming cannot remove a newer one.
+func (s *deadlineShard) armNode(node *deadlineNode, c *Conn, kind uint8, at int64, epoch uint64, replace bool) {
 	s.mu.Lock()
-	if s.pending == nil {
-		s.pending = make(map[deadlineKey]deadlineEntry)
-	}
 	if !s.started {
 		s.started = true
 		s.poke = make(chan struct{}, 1)
 		go s.run()
 	}
-	key := deadlineKey{c, kind}
-	if _, pending := s.pending[key]; !pending || replace {
-		s.pending[key] = deadlineEntry{at: at, epoch: epoch}
-	}
-	if len(s.pending) > s.peak {
-		s.peak = len(s.pending)
+	if node.active {
+		if !replace {
+			s.mu.Unlock()
+			return
+		}
+		node.at = at
+		node.epoch = epoch
+	} else {
+		node.conn = c
+		node.kind = kind
+		node.at = at
+		node.epoch = epoch
+		node.active = true
+		node.prev = s.tail
+		node.next = nil
+		if s.tail != nil {
+			s.tail.next = node
+		} else {
+			s.head = node
+		}
+		s.tail = node
 	}
 	poke := s.nextWake == 0 || at < s.nextWake
 	s.mu.Unlock()
@@ -108,21 +127,38 @@ func (s *deadlineShard) arm(c *Conn, kind uint8, at int64, epoch uint64, replace
 	}
 }
 
-// cancel removes a deadline armed under epoch; a newer arming survives.
-func (s *deadlineShard) cancel(c *Conn, kind uint8, epoch uint64) {
+func (s *deadlineShard) unlinkLocked(node *deadlineNode) {
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		s.head = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		s.tail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+	node.conn = nil
+	node.active = false
+}
+
+// cancelNode removes a deadline armed under epoch; a newer arming survives.
+func (s *deadlineShard) cancelNode(node *deadlineNode, epoch uint64) {
 	s.mu.Lock()
-	if entry, ok := s.pending[deadlineKey{c, kind}]; ok && entry.epoch == epoch {
-		delete(s.pending, deadlineKey{c, kind})
+	if node.active && node.epoch == epoch {
+		s.unlinkLocked(node)
 	}
 	s.mu.Unlock()
 }
 
-// has reports whether a deadline for the pair is still pending.
-func (s *deadlineShard) has(c *Conn, kind uint8) bool {
+// hasNode reports whether node is currently linked in this shard.
+func (s *deadlineShard) hasNode(node *deadlineNode) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.pending[deadlineKey{c, kind}]
-	return ok
+	active := node.active
+	s.mu.Unlock()
+	return active
 }
 
 // run sweeps this shard until the process ends. Server lifecycle does not own
@@ -131,39 +167,35 @@ func (s *deadlineShard) has(c *Conn, kind uint8) bool {
 func (s *deadlineShard) run() {
 	timer := time.NewTimer(deadlineMaxSweep)
 	defer timer.Stop()
+	var due []dueDeadline
 	for {
 		now := time.Now().UnixNano()
-		var due []deadlineKey
-		var epochs []uint64
+		due = due[:0]
 		next := int64(0)
 		s.mu.Lock()
-		for key, entry := range s.pending {
-			if entry.at <= now {
-				due = append(due, key)
-				epochs = append(epochs, entry.epoch)
-				delete(s.pending, key)
+		for n := s.head; n != nil; {
+			nextNode := n.next
+			if n.at <= now {
+				due = append(due, dueDeadline{conn: n.conn, kind: n.kind, epoch: n.epoch})
+				s.unlinkLocked(n)
+				n = nextNode
 				continue
 			}
-			if next == 0 || entry.at < next {
-				next = entry.at
+			if next == 0 || n.at < next {
+				next = n.at
 			}
+			n = nextNode
 		}
 		wait := int64(deadlineMaxSweep)
 		if next != 0 && next-now < wait {
 			wait = next - now
 		}
 		s.nextWake = now + wait
-		// Go maps never give capacity back, and a dial wave grows this one to
-		// its peak within a second. Once that wave is over, start fresh so the
-		// high-water mark is not held for the process lifetime.
-		if len(s.pending) == 0 && s.peak > 64 {
-			s.pending = make(map[deadlineKey]deadlineEntry)
-			s.peak = 0
-		}
 		s.mu.Unlock()
 
-		for i, key := range due {
-			key.conn.fireDeadline(key.kind, epochs[i])
+		for i := range due {
+			due[i].conn.fireDeadline(due[i].kind, due[i].epoch)
+			due[i].conn = nil
 		}
 
 		timer.Reset(time.Duration(wait))

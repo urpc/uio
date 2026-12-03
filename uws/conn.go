@@ -26,6 +26,7 @@ import (
 	"unsafe"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/userdata"
 	"github.com/urpc/uio/internal/writecontrol"
 	"github.com/urpc/uio/uws/internal/compress"
 	"github.com/urpc/uio/uws/internal/frame"
@@ -38,28 +39,42 @@ import (
 // fields every message touches come first, so they share as few cache lines
 // as the struct's size class allows.
 type Conn struct {
-	raw         uio.Lower
-	reserver    writecontrol.TurnReserver
-	config      *connConfig
-	handler     Handler
-	parser      *frame.Parser    // retained only while a frame spans input reads
-	assembler   *frame.Assembler // retained only while a fragmented message is open
-	compression *compressionState
-	heartbeat   *heartbeatState
-	batch       *uio.Buffer // small frames batched during a read round (borrowed from reserver or owned); guarded by writes.mu
-	userData    any
-	metadata    atomic.Pointer[connMetadata]
-	handshake   atomic.Pointer[handshakeState]
-	writes      connWriteState
+	// Hot per-message and per-round fields packed into the first two cache lines
+	// (0..127) so steady-state reads and writes touch two lines instead of three.
+	raw      uio.Lower
+	reserver writecontrol.TurnReserver
+	handler  Handler
+	batch    *uio.Buffer // small frames batched during a read round (borrowed from reserver or owned); guarded by writes.mu
+	config   *connConfig
 
-	readFrames int32 // frames delivered in the current read round
+	writes connWriteState
+	// state packs connection lifecycle, round batching, read pause, and fast-send
+	// eligibility bits into one word so hot paths pay a single atomic load.
+	state atomic.Uint32
 	// turnBasePlusOne is 0 when batch is nil or owned by Conn; when positive,
 	// batch is borrowed from reserver and bytes before turnBasePlusOne-1 were
 	// already committed to the transport. Guarded by writes.mu.
 	turnBasePlusOne int32
-	// state packs connection lifecycle, round batching, read pause, and fast-send
-	// eligibility bits into one word so hot paths pay a single atomic load.
-	state atomic.Uint32
+	readFrames      int32 // frames delivered in the current read round
+	parser          *frame.Parser    // retained only while a frame spans input reads
+	assembler       *frame.Assembler // retained only while a fragmented message is open
+	heartbeat       *heartbeatState
+
+	// Cold lifecycle and optional fields (128..183).
+	compression *compressionState
+	metadata    atomic.Pointer[connMetadata]
+	handshake   atomic.Pointer[handshakeState]
+	userData    any
+	// selfBox holds c itself as a pre-boxed interface value set once at
+	// creation and never mutated afterward, so attaching c to uio.Conn via
+	// userdata.SetBox avoids a per-connection heap allocation.
+	selfBox any
+}
+
+func (c *Conn) attachUserdata(raw uio.Conn) {
+	if !userdata.SetBox(raw, &c.selfBox) {
+		raw.SetUserdata(c)
+	}
 }
 
 // setRaw installs the transport the connection runs on and subscribes to
@@ -143,7 +158,7 @@ type connWriteState struct {
 // These fields represent independent obligations rather than one phase: a
 // Close frame can wait for outbound room while earlier bytes are still
 // retiring. The cold closeAux (holding transitionMu and any deferred Close
-// payload) is allocated lazily so normal connections keep the 176B size class.
+// payload) is allocated lazily so normal connections keep their compact size class.
 type connCloseProgress struct {
 	aux   atomic.Pointer[closeAux]
 	flags atomic.Uint32
@@ -235,6 +250,7 @@ type heartbeatState struct {
 // graceful-close deadline from callback and timer goroutines.
 type closeTimerState struct {
 	mu       sync.Mutex
+	deadline deadlineNode
 	shard    uint8
 	hasShard bool // the shard is picked once and then never changes
 }
@@ -266,6 +282,7 @@ type connMetadata struct {
 // upgrade request a handler may ask for during OnOpen.
 type handshakeState struct {
 	mu          sync.Mutex
+	deadline    deadlineNode
 	data        []byte
 	upgrade     *httpUpgrade
 	request     *handshake.Request // native upgrade request, exposed through Request()
@@ -288,7 +305,9 @@ type serverHandshake struct {
 	request handshake.Request
 }
 
-var serverHandshakes = sync.Pool{New: func() any { return new(serverHandshake) }}
+var serverHandshakes = sync.Pool{New: func() any {
+	return &serverHandshake{state: handshakeState{pooled: true}}
+}}
 
 // maxPooledHandshakeData bounds the gathered header bytes a recycled
 // handshake keeps the buffer of: a split upgrade request is rare, and a large
@@ -296,9 +315,7 @@ var serverHandshakes = sync.Pool{New: func() any { return new(serverHandshake) }
 const maxPooledHandshakeData = 4 << 10
 
 func newServerHandshake() *handshakeState {
-	h := serverHandshakes.Get().(*serverHandshake)
-	h.state.pooled = true
-	return &h.state
+	return &serverHandshakes.Get().(*serverHandshake).state
 }
 
 // requestSlot returns the request a parsed upgrade is kept in: the pooled

@@ -426,7 +426,7 @@ func (d *Dialer) onOpen(raw uio.Conn) {
 	setup.attach(raw)
 	conn := setup.conn
 	conn.beginHandshakeCount(conn.handshake.Load())
-	raw.SetUserdata(conn)
+	conn.attachUserdata(raw)
 	conn.startHandshakeTimer(conn.config.handshakeTimeout)
 	conn.watchHandshakeContext(setup.Context)
 	d.sendRequest(raw, setup)
@@ -447,6 +447,7 @@ func (d *Dialer) newClientConn(raw uio.Conn, setup *dialSetup) *Conn {
 		handler:  handler,
 		userData: setup.userdata,
 	}
+	conn.selfBox = conn
 	if config.heartbeatInterval > 0 {
 		conn.heartbeat = &heartbeatState{}
 	}

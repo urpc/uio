@@ -88,6 +88,15 @@ func ParseServerRequest(data []byte, options ServerOptions) (Request, int, error
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxBytes
 	}
+	// The fast path scans and validates a regular upgrade header block in a
+	// single pass without net/http or a separate \r\n\r\n prescan. Anything
+	// incomplete, oversized, or outside its grammar falls through to the
+	// reference path below, keeping every error value identical.
+	if options.CheckOrigin == nil {
+		if request, consumed, ok := parseServerRequestFastScan(data, maxBytes); ok {
+			return request, consumed, nil
+		}
+	}
 	end := bytes.Index(data, []byte("\r\n\r\n"))
 	if end < 0 {
 		if len(data) > maxBytes {
@@ -98,12 +107,6 @@ func ParseServerRequest(data []byte, options ServerOptions) (Request, int, error
 	end += 4
 	if end > maxBytes {
 		return Request{}, 0, ErrBadRequest
-	}
-	// The fast path recognizes a regular upgrade request without net/http.
-	// Anything outside its grammar is decided by the full parser below, so an
-	// unusual request keeps its exact previous behavior, errors included.
-	if request, ok := parseServerRequestFast(data[:end], options); ok {
-		return request, end, nil
 	}
 	return parseServerRequestNetHTTP(data[:end], options)
 }
@@ -348,6 +351,10 @@ func acceptKey(key string) string {
 }
 
 func writeAcceptKey(out []byte, key string) {
+	if len(key) == 24 && len(out) >= sha1Base64Size {
+		writeAcceptKey24(out, key)
+		return
+	}
 	var challenge [64]byte
 	if len(key)+len(webSocketGUID) > len(challenge) {
 		h := sha1.New()
