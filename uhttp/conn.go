@@ -1115,6 +1115,17 @@ func (hc *httpConn) handOver() {
 
 func (hc *httpConn) onClose() {
 	hc.closed = true
+	if hc.turnReqs != 0 || hc.turnResps != 0 {
+		st := hc.srv.stats.local()
+		if hc.turnReqs != 0 {
+			st.totalRequests.Add(hc.turnReqs)
+			hc.turnReqs = 0
+		}
+		if hc.turnResps != 0 {
+			st.totalResponses.Add(hc.turnResps)
+			hc.turnResps = 0
+		}
+	}
 	if hc.wdAt.Load() != 0 {
 		hc.wdMu.Lock()
 		if hc.wdAt.Swap(0) != 0 {

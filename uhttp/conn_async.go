@@ -308,7 +308,7 @@ func (hc *httpConn) finalizeAsync() error {
 func (hc *httpConn) finalizeDeferred() error {
 	finishErr := hc.rw.finish()
 	hc.respBuf = hc.rw.buf
-	hc.srv.stats.local().totalResponses.Add(1)
+	hc.turnResps++
 	drainErr := hc.drainBody()
 	if hc.rw.hijacked {
 		hc.handOver()

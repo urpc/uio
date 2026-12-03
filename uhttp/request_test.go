@@ -413,6 +413,26 @@ func TestResponseHeadFastPathAndFallbacks(t *testing.T) {
 			w.Header().Set("Content-Type", "text/plain")
 			w.Header().Set("Content-Length", strconv.Itoa(len(out)))
 			_, _ = w.WriteString(out)
+		case "/json-gzip":
+			w.Header().Add("Content-Type", "application/json")
+			w.Header().Add("Content-Encoding", "gzip")
+			w.Header().Add("Content-Length", "2")
+			_, _ = w.WriteString("{}")
+		case "/json-utf8-br":
+			w.Header().Add("Content-Type", "application/json; charset=utf-8")
+			w.Header().Add("Content-Encoding", "br")
+			w.Header().Add("Content-Length", "2")
+			_, _ = w.WriteString("[]")
+		case "/text-utf8-ce":
+			w.Header().Add("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Add("Content-Encoding", "deflate")
+			w.Header().Add("Content-Length", "2")
+			_, _ = w.WriteString("ok")
+		case "/sanitize-ce":
+			w.Header().Add("Content-Type", "text/plain")
+			w.Header().Add("Content-Encoding", "gzip\r\nX-CE-Injected: bad")
+			w.Header().Add("Content-Length", "2")
+			_, _ = w.WriteString("ce")
 		default:
 			w.WriteHeader(StatusNotFound)
 		}
@@ -428,7 +448,11 @@ func TestResponseHeadFastPathAndFallbacks(t *testing.T) {
 		"GET /lower-cl HTTP/1.1\r\nHost: x\r\n\r\n" +
 		"GET /dup-cl HTTP/1.1\r\nHost: x\r\n\r\n" +
 		"GET /sanitize-ct HTTP/1.1\r\nHost: x\r\n\r\n" +
-		"GET /query-check?a=1&b=2 HTTP/1.1\r\nhost: lower.example\r\nUser-Agent: test\r\n\r\n"
+		"GET /query-check?a=1&b=2 HTTP/1.1\r\nhost: lower.example\r\nUser-Agent: test\r\n\r\n" +
+		"GET /json-gzip HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /json-utf8-br HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /text-utf8-ce HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /sanitize-ce HTTP/1.1\r\nHost: x\r\n\r\n"
 	if _, err := io.WriteString(c, wire); err != nil {
 		t.Fatal(err)
 	}
@@ -470,6 +494,38 @@ func TestResponseHeadFastPathAndFallbacks(t *testing.T) {
 	resp = readResp(t, br, "GET")
 	if b, _ := io.ReadAll(resp.Body); string(b) != "/query-check|a=1&b=2|lower.example" {
 		t.Fatalf("query-check body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if resp.Header.Get("Content-Type") != "application/json" || resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("json-gzip headers = %v", resp.Header)
+	}
+	if b, _ := io.ReadAll(resp.Body); string(b) != "{}" {
+		t.Fatalf("json-gzip body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if resp.Header.Get("Content-Type") != "application/json; charset=utf-8" || resp.Header.Get("Content-Encoding") != "br" {
+		t.Fatalf("json-utf8-br headers = %v", resp.Header)
+	}
+	if b, _ := io.ReadAll(resp.Body); string(b) != "[]" {
+		t.Fatalf("json-utf8-br body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if resp.Header.Get("Content-Type") != "text/plain; charset=utf-8" || resp.Header.Get("Content-Encoding") != "deflate" {
+		t.Fatalf("text-utf8-ce headers = %v", resp.Header)
+	}
+	if b, _ := io.ReadAll(resp.Body); string(b) != "ok" {
+		t.Fatalf("text-utf8-ce body = %q", b)
+	}
+
+	resp = readResp(t, br, "GET")
+	if resp.Header.Get("X-CE-Injected") != "" {
+		t.Fatalf("Content-Encoding CRLF injection was not stripped: %v", resp.Header)
+	}
+	if b, _ := io.ReadAll(resp.Body); string(b) != "ce" {
+		t.Fatalf("sanitize-ce body = %q", b)
 	}
 
 	// Control byte after '?' in query must still be rejected as 400.

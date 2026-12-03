@@ -190,8 +190,8 @@ func (h *recordingHandler) OnOpen(*Conn) {
 
 func (h *recordingHandler) OnMessage(_ *Conn, message Message) {
 	h.mu.Lock()
-	h.messages = append(h.messages, string(message.Payload))
-	h.events = append(h.events, string(message.Payload))
+	h.messages = append(h.messages, string(message.Bytes()))
+	h.events = append(h.events, string(message.Bytes()))
 	h.mu.Unlock()
 }
 

@@ -523,10 +523,23 @@ func (w *responseWriter) ensureHeaderFastOK() bool {
 		v := w.header.kv[i].value
 		switch k {
 		case "Content-Type":
-			if isCleanASCIIHeaderVal(v) {
-				b = appendCleanHeader(b, k, v)
-			} else {
-				b = appendSanitizedHeaderStr(b, k, v)
+			switch v {
+			case "text/plain":
+				b = append(b, "Content-Type: text/plain\r\n"...)
+			case "application/json":
+				b = append(b, "Content-Type: application/json\r\n"...)
+			case "application/octet-stream":
+				b = append(b, "Content-Type: application/octet-stream\r\n"...)
+			case "text/plain; charset=utf-8":
+				b = append(b, "Content-Type: text/plain; charset=utf-8\r\n"...)
+			case "application/json; charset=utf-8":
+				b = append(b, "Content-Type: application/json; charset=utf-8\r\n"...)
+			default:
+				if isCleanASCIIHeaderVal(v) {
+					b = appendCleanHeader(b, k, v)
+				} else {
+					b = appendSanitizedHeaderStr(b, k, v)
+				}
 			}
 		case "Content-Length":
 			if hasCL {
@@ -540,7 +553,22 @@ func (w *responseWriter) ensureHeaderFastOK() bool {
 			w.hasCL = true
 			w.contentLen = n
 			// parsePlainDecimal already proved every byte of v is '0'..'9'.
-			b = appendCleanHeader(b, k, v)
+			b = append(b, "Content-Length: "...)
+			b = append(b, v...)
+			b = append(b, '\r', '\n')
+		case "Content-Encoding":
+			switch v {
+			case "gzip":
+				b = append(b, "Content-Encoding: gzip\r\n"...)
+			case "br":
+				b = append(b, "Content-Encoding: br\r\n"...)
+			default:
+				if isCleanASCIIHeaderVal(v) {
+					b = appendCleanHeader(b, k, v)
+				} else {
+					b = appendSanitizedHeaderStr(b, k, v)
+				}
+			}
 		default:
 			switch len(k) {
 			case 4:

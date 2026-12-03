@@ -86,35 +86,43 @@ var (
 )
 
 // Message is one complete text or binary WebSocket message.
+// Its payload is valid until OnMessage returns; call Clone before retaining it
+// or handing it to another goroutine.
 type Message struct {
-	// Type identifies whether Payload contains text or binary data.
-	Type MessageType
-	// Payload is valid until OnMessage returns. Call Clone before retaining it
-	// or handing it to another goroutine.
-	Payload []byte
+	typ     MessageType
+	payload []byte
+}
+
+// NewMessage builds a Message with typ and payload without copying payload.
+func NewMessage(typ MessageType, payload []byte) Message {
+	return Message{typ: typ, payload: payload}
+}
+
+// Type reports whether the message carries text or binary data.
+func (m Message) Type() MessageType {
+	return m.typ
 }
 
 // Clone returns an independently owned copy of m.
 func (m Message) Clone() Message {
-	m.Payload = append([]byte(nil), m.Payload...)
+	m.payload = append([]byte(nil), m.payload...)
 	return m
 }
 
-// Text returns Payload as a string without copying, for the common echo —
-// handing a text message straight back to SendText. Like Payload, it is valid
-// only until OnMessage returns; call Clone to keep either past it.
+// Text returns the payload as a string without copying, for the common echo —
+// handing a text message straight back to SendText. It is valid only until
+// OnMessage returns; call Clone to keep the bytes past it.
 func (m Message) Text() string {
-	if len(m.Payload) == 0 {
+	if len(m.payload) == 0 {
 		return ""
 	}
-	return unsafe.String(unsafe.SliceData(m.Payload), len(m.Payload))
+	return unsafe.String(unsafe.SliceData(m.payload), len(m.payload))
 }
 
-// Bytes returns Payload, the counterpart of Text for a binary message handed
-// straight back to SendBinary. It is Payload itself, valid on the same terms:
-// only until OnMessage returns unless cloned.
+// Bytes returns the message payload without copying, valid only until
+// OnMessage returns unless cloned.
 func (m Message) Bytes() []byte {
-	return m.Payload
+	return m.payload
 }
 
 // CloseEvent describes why a WebSocket connection closed.

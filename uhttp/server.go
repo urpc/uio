@@ -60,9 +60,12 @@ func NewServer(opts Options) *Server {
 			BytesRead:    s.onBytesRead,
 			BytesWritten: s.onBytesWritten,
 		},
-		AllowHalfOpen:      opts.AllowHalfOpen,
-		ReadBufferSize:     opts.ReadBufferSize,
-		MaxInboundBuffered: saturatingInboundLimit(opts.maxBodyBytes(), opts.maxHeaderBytes()),
+		Pollers:             opts.Pollers,
+		ReusePort:           opts.ReusePort,
+		AllowHalfOpen:       opts.AllowHalfOpen,
+		ReadBufferSize:      opts.ReadBufferSize,
+		MaxOutboundBuffered: opts.MaxOutboundBuffered,
+		MaxInboundBuffered:  saturatingInboundLimit(opts.maxBodyBytes(), opts.maxHeaderBytes()),
 	}
 	return s
 }

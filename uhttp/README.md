@@ -113,21 +113,19 @@ read when the server starts.
 | `BodyTimeout` | 60 s | Time to receive the request body. A body streamed to an async handler may instead stall this long at a time; see [Async handlers](#async-handlers). |
 | `IdleTimeout` | 60 s | Keep-alive idle time — from the end of a response to the next request's first byte — before the connection closes. |
 | `WriteTimeout` | 30 s | Response write deadline: a stall with no bytes sent for this long closes the connection. Progress pushes it back, so a slow but steady client receives a reply of any length; not the idle period. |
+| `Pollers` | uio default | Event loop count; `0` uses uio's adaptive default. |
+| `ReusePort` | off | Sets `SO_REUSEPORT` on listeners so each event loop accepts on its own socket; recommended under multi-core connection churn. |
 | `AllowHalfOpen` | off | Allows responding after the peer half-closes its write side. |
-| `ReadBufferSize` | uio default (4 KiB) | Bytes per socket read. |
+| `ReadBufferSize` | uio default (4 KiB) | Bytes per socket read (e.g. `32 << 10` for TLS workloads). |
+| `MaxOutboundBuffered` | unlimited (`0`) | Per-connection outbound queue cap in bytes. |
 | `ConnectDial` | nil | Enables `CONNECT` tunneling by dialing the requested authority; nil answers 501. |
 | `ConnectTimeout` | off (`0`) | Bounds the `CONNECT` target dial when positive. |
 | `ConnectIdleTimeout` | 5 m | Closes a `CONNECT` tunnel idle this long in either direction; negative disables the watchdog. |
 
 The request-target is limited to 8 KiB (longer is answered 414). Timeouts accept
-a negative value to disable them. The underlying transport is reached through
-`Server.Events()` for advanced tuning (`Pollers`, `Executor`, layers); ordinary
-serving needs only `Serve` / `Listen`.
-
-Under connection churn on a multi-core host, set `srv.Events().ReusePort = true`
-before `Serve`. Each event loop then accepts on a listening socket of its own;
-one shared listener accepts every connection on a single goroutine, which caps
-the rate new connections are taken at however many cores serve them.
+a negative value to disable them. The underlying transport is still reachable
+through `Server.Events()` for advanced hooks or custom layers; ordinary serving
+needs only `Options`, `Serve`, and `Listen`.
 
 ## Behind `net/http`
 

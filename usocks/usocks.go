@@ -113,6 +113,12 @@ type Options struct {
 	UDPReassemblyTimeout time.Duration // abandons an incomplete UDP fragment sequence; default 5s (RFC 1928 minimum)
 	MaxUDPAssociations   int           // caps live UDP associations; 0 = unlimited
 
+	// Transport tuning forwarded to the underlying uio.Events (zero uses defaults).
+	Pollers             int  // event loop count; 0 = uio adaptive default
+	ReusePort           bool // set SO_REUSEPORT on listeners (one socket per loop)
+	ReadBufferSize      int  // socket read buffer; 0 = 64 KiB
+	MaxOutboundBuffered int  // per-connection outbound queue cap; 0 = unlimited
+
 	// Dial customizes how a CONNECT target is reached. It returns an established
 	// connection to the target — for example a tunnel through an upstream SOCKS5
 	// proxy (see DialSOCKS5) — which the server adopts into its own Events and

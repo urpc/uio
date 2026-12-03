@@ -45,7 +45,7 @@ import (
 type wsEcho struct{}
 
 func (wsEcho) OnOpen(c *uws.Conn)                 { fmt.Println("ws open:", c.RemoteAddr()) }
-func (wsEcho) OnMessage(c *uws.Conn, m uws.Message) { _ = c.Send(m.Type, m.Payload) }
+func (wsEcho) OnMessage(c *uws.Conn, m uws.Message) { _ = c.Send(m.Type(), m.Bytes()) }
 func (wsEcho) OnClose(c *uws.Conn, _ uws.CloseEvent) { fmt.Println("ws close:", c.RemoteAddr()) }
 
 func main() {

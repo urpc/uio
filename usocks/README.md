@@ -114,6 +114,10 @@ every relay has stopped.
 | `UDPIdleTimeout` | 60 s | Closes a UDP association idle this long. |
 | `UDPReassemblyTimeout` | 5 s | Abandons an incomplete UDP fragment sequence (RFC 1928 minimum is 5 s). |
 | `MaxUDPAssociations` | 0 | Caps live UDP associations; 0 is unlimited. |
+| `Pollers` | uio default | Event loop count; `0` uses uio's adaptive default. |
+| `ReusePort` | off | Sets `SO_REUSEPORT` on listeners so each event loop accepts on its own socket. |
+| `ReadBufferSize` | 64 KiB | Bytes per socket read. |
+| `MaxOutboundBuffered` | unlimited (`0`) | Per-connection outbound queue cap in bytes. |
 
 > **Production note.** A target dial runs synchronously on the connection's
 > worker, bounded by `DialTimeout`. With `MaxConcurrentDials` left at 0

@@ -58,11 +58,7 @@ func (echo) OnOpen(*uws.Conn)                  {}
 func (echo) OnClose(*uws.Conn, uws.CloseEvent) {}
 
 func (echo) OnMessage(c *uws.Conn, m uws.Message) {
-	if m.Type == uws.TextMessage {
-		_ = c.SendText(m.Text())
-	} else {
-		_ = c.SendBinary(m.Bytes())
-	}
+	_ = c.Send(m.Type(), m.Bytes())
 }
 
 func main() {
@@ -129,7 +125,7 @@ for {
 	if err != nil {
 		break // a *uws.CloseError once the queued messages ran out
 	}
-	log.Printf("%s", message.Payload)
+	log.Printf("%s", message.Bytes())
 }
 ```
 
@@ -155,7 +151,7 @@ The callback form, for one handler serving every connection a dialer makes:
 type client struct{}
 
 func (client) OnOpen(c *uws.Conn)                  { _ = c.SendText("hello") }
-func (client) OnMessage(c *uws.Conn, m uws.Message) { log.Printf("%s", m.Payload) }
+func (client) OnMessage(c *uws.Conn, m uws.Message) { log.Printf("%s", m.Bytes()) }
 func (client) OnClose(c *uws.Conn, e uws.CloseEvent) {
 	if e.Err != nil {
 		log.Println("closed:", e.Err)
@@ -373,10 +369,10 @@ For messages, keep to `Server` and `Dialer`.
 
 ## Rules of the road
 
-- **Payloads are borrowed.** `Message.Payload` is valid until `OnMessage`
-  returns. Call `Message.Clone` to keep it or hand it to another goroutine.
-  `Message.Text` and `Message.Bytes` hand the payload back to `SendText` and
-  `SendBinary` without copying, for echoes.
+- **Payloads are borrowed.** `Message.Bytes()` and `Message.Text()` are valid
+  until `OnMessage` returns. Call `Message.Clone` to keep the bytes or hand the
+  message to another goroutine. `Conn.Send(m.Type(), m.Bytes())`, `SendText`,
+  and `SendBinary` frame the payload synchronously without copying.
 - **Accepted is not delivered.** A nil error from `SendText`, `SendBinary` or
   `Ping` means the message was queued in order, not that the peer has it.
   Outbound queues are bounded by `MaxOutboundBuffered`, past which non-blocking

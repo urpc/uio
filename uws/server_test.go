@@ -82,16 +82,16 @@ func TestServerHTTPHandlerEcho(t *testing.T) {
 	}
 	select {
 	case message := <-serverHandler.message:
-		if string(message.Payload) != payload {
-			t.Fatalf("server message length = %d, want %d", len(message.Payload), len(payload))
+		if string(message.Bytes()) != payload {
+			t.Fatalf("server message length = %d, want %d", len(message.Bytes()), len(payload))
 		}
 	case <-time.After(testIOTimeout()):
 		t.Fatal("server did not receive message")
 	}
 	select {
 	case message := <-clientHandler.message:
-		if string(message.Payload) != "world" {
-			t.Fatalf("client message = %q", message.Payload)
+		if string(message.Bytes()) != "world" {
+			t.Fatalf("client message = %q", message.Bytes())
 		}
 	case <-time.After(testIOTimeout()):
 		t.Fatal("client did not receive echo")
@@ -709,7 +709,7 @@ func (h *wssRecorder) OnOpen(c *Conn) {
 }
 
 func (h *wssRecorder) OnMessage(c *Conn, m Message) {
-	h.got <- string(m.Payload)
+	h.got <- string(m.Bytes())
 	_ = c.SendText(m.Text())
 }
 
@@ -867,7 +867,7 @@ func TestWSSServerAdoptsHTTPUpgradesWithoutTLS(t *testing.T) {
 type quietRecorder struct{ *wssRecorder }
 
 func (h quietRecorder) OnMessage(_ *Conn, m Message) {
-	h.got <- string(m.Payload)
+	h.got <- string(m.Bytes())
 }
 
 func TestWSSAuthorizeSeesTLS(t *testing.T) {

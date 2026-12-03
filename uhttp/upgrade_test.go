@@ -45,7 +45,7 @@ type wsEchoHandler struct{}
 
 func (wsEchoHandler) OnOpen(*uws.Conn) {}
 func (wsEchoHandler) OnMessage(c *uws.Conn, m uws.Message) {
-	_ = c.Send(m.Type, m.Payload)
+	_ = c.Send(m.Type(), m.Bytes())
 }
 func (wsEchoHandler) OnClose(*uws.Conn, uws.CloseEvent) {}
 

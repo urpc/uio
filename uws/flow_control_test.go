@@ -698,8 +698,8 @@ func TestExternalPauseResumeSocketBufferedFrames(t *testing.T) {
 					if calls == 1 {
 						paused <- c.PauseRead()
 					}
-					messages <- string(m.Payload)
-					if err := c.Send(m.Type, m.Payload); err != nil {
+					messages <- string(m.Bytes())
+					if err := c.Send(m.Type(), m.Bytes()); err != nil {
 						t.Error(err)
 					}
 				}}

@@ -410,7 +410,7 @@ func (c *Conn) consumeShortFrame(src []byte, limit int) (int, bool, error) {
 		return size, true, nil
 	}
 	if handler := c.handler; handler != nil {
-		handler.OnMessage(c, Message{Type: messageType(opcode), Payload: payload})
+		handler.OnMessage(c, Message{typ: messageType(opcode), payload: payload})
 	}
 	return size, true, nil
 }
@@ -566,7 +566,7 @@ func (c *Conn) consumeFrames(data []byte) (int, error) {
 						return consumed, frame.ErrInvalidUTF8
 					}
 					if st&stateClosing == 0 && handler != nil {
-						handler.OnMessage(c, Message{Type: messageType(opcode), Payload: payload})
+						handler.OnMessage(c, Message{typ: messageType(opcode), payload: payload})
 					}
 					frames++
 					if heartbeat != nil {
@@ -1098,7 +1098,7 @@ func (c *Conn) acceptFrame(f frame.Frame) error {
 			if f.Opcode == frame.Text && cfg.ValidateUTF8 && !frame.ValidUTF8(f.Payload) {
 				return frame.ErrInvalidUTF8
 			}
-			return c.notifyMessage(Message{Type: messageType(f.Opcode), Payload: f.Payload})
+			return c.notifyMessage(Message{typ: messageType(f.Opcode), payload: f.Payload})
 		}
 		if frame.IsControl(f.Opcode) || ((f.Opcode == frame.Text || f.Opcode == frame.Binary) && f.Fin) {
 			return frame.AcceptSingle(f, &c.config.assembler, c.acceptControl, c.acceptMessage)
@@ -1134,10 +1134,10 @@ func (c *Conn) acceptMessage(message frame.Message) error {
 			if message.Opcode == frame.Text && c.utf8ValidationEnabled() && !frame.ValidUTF8(payload) {
 				return frame.ErrInvalidUTF8
 			}
-			return c.notifyMessage(Message{Type: messageType(message.Opcode), Payload: payload})
+			return c.notifyMessage(Message{typ: messageType(message.Opcode), payload: payload})
 		})
 	}
-	return c.notifyMessage(Message{Type: messageType(message.Opcode), Payload: message.Payload})
+	return c.notifyMessage(Message{typ: messageType(message.Opcode), payload: message.Payload})
 }
 
 // acceptControl handles Ping/Pong/Close inline with frame order. Pong nonces

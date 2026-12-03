@@ -633,3 +633,18 @@ func TestSaturatingInboundLimit(t *testing.T) {
 		t.Fatalf("MaxInboundBuffered overflowed: %d", srv.Events().MaxInboundBuffered)
 	}
 }
+
+func TestServerOptionsForwardedToEvents(t *testing.T) {
+	srv := NewServer(Options{
+		Pollers:             3,
+		ReusePort:           true,
+		AllowHalfOpen:       true,
+		ReadBufferSize:      32 << 10,
+		MaxOutboundBuffered: 1 << 20,
+	})
+	ev := srv.Events()
+	if ev.Pollers != 3 || !ev.ReusePort || !ev.AllowHalfOpen ||
+		ev.ReadBufferSize != 32<<10 || ev.MaxOutboundBuffered != 1<<20 {
+		t.Fatalf("forwarded events = %+v", ev)
+	}
+}

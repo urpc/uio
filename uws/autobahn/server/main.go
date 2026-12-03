@@ -29,14 +29,7 @@ const closeInternalError = 1011
 func (echoHandler) OnOpen(*uws.Conn) {}
 
 func (echoHandler) OnMessage(conn *uws.Conn, message uws.Message) {
-	var err error
-	switch message.Type {
-	case uws.TextMessage:
-		err = conn.SendText(message.Text())
-	case uws.BinaryMessage:
-		err = conn.SendBinary(message.Bytes())
-	}
-	if err != nil {
+	if err := conn.Send(message.Type(), message.Bytes()); err != nil {
 		_ = conn.Close(closeInternalError, "echo failed")
 	}
 }

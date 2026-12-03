@@ -392,7 +392,7 @@ func (sizeRecorder) OnOpen(*Conn) {
 }
 
 func (r sizeRecorder) OnMessage(_ *Conn, m Message) {
-	r.sizes <- len(m.Payload)
+	r.sizes <- len(m.Bytes())
 }
 
 func (sizeRecorder) OnClose(*Conn, CloseEvent) {

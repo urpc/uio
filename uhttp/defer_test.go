@@ -47,7 +47,18 @@ func deferServer(t *testing.T, body string) string {
 }
 
 func TestDeferredResponseKeepAlive(t *testing.T) {
-	addr := deferServer(t, "later")
+	srv, addr := startServerOf(t, HandlerFunc(func(w ResponseWriter, r *Request) {
+		resume := w.Defer()
+		if resume == nil {
+			w.WriteHeader(StatusInternalError)
+			return
+		}
+		time.AfterFunc(20*time.Millisecond, func() {
+			w.Header().Set("Content-Length", "5")
+			_, _ = w.WriteString("later")
+			resume()
+		})
+	}), Options{})
 	c, br := dial(t, addr)
 	defer c.Close()
 	for i := 0; i < 3; i++ {
@@ -60,6 +71,13 @@ func TestDeferredResponseKeepAlive(t *testing.T) {
 		if resp.Header.Get("Content-Length") != "5" {
 			t.Fatalf("content length = %q", resp.Header.Get("Content-Length"))
 		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for srv.Stats().TotalResponses < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := srv.Stats().TotalResponses; got != 3 {
+		t.Fatalf("deferred TotalResponses = %d, want 3", got)
 	}
 }
 

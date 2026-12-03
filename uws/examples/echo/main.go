@@ -27,12 +27,7 @@ type echoHandler struct{}
 func (echoHandler) OnOpen(*uws.Conn) {}
 
 func (echoHandler) OnMessage(conn *uws.Conn, message uws.Message) {
-	switch message.Type {
-	case uws.TextMessage:
-		_ = conn.SendText(message.Text())
-	case uws.BinaryMessage:
-		_ = conn.SendBinary(message.Bytes())
-	}
+	_ = conn.Send(message.Type(), message.Bytes())
 }
 
 func (echoHandler) OnClose(*uws.Conn, uws.CloseEvent) {}

@@ -46,7 +46,7 @@ type Options struct {
 	// body larger than 256 KiB, and any chunked body, streams to it as it
 	// arrives, through a bounded window whose filling pauses the connection's
 	// input, and its writes wait while more than 1 MiB of its response — or a
-	// smaller MaxOutboundBuffered set on Events() — is queued; responses stay
+	// smaller MaxOutboundBuffered — is queued; responses stay
 	// in request order per connection. When nil, handlers run inline on the
 	// turn (the sync fast path, which buffers a bounded body whole before
 	// dispatch). Use uio.NewExecutor for uio's own elastic, affinity-aware
@@ -77,8 +77,12 @@ type Options struct {
 	IdleTimeout   time.Duration // keep-alive idle; default 60s
 	WriteTimeout  time.Duration // response write stall deadline; default 30s
 
-	AllowHalfOpen  bool // allow responding after the peer half-closes
-	ReadBufferSize int  // socket read buffer; 0 = uio default
+	// Transport tuning forwarded to the underlying uio.Events (zero uses uio defaults).
+	Pollers             int  // event loop count; 0 = uio adaptive default
+	ReusePort           bool // set SO_REUSEPORT on listeners (one socket per loop)
+	AllowHalfOpen       bool // allow responding after the peer half-closes
+	ReadBufferSize      int  // socket read buffer; 0 = uio default
+	MaxOutboundBuffered int  // per-connection outbound queue cap; 0 = unlimited
 
 	// ConnectDial enables CONNECT tunneling (RFC 9110 §9.3.6): it dials the
 	// requested authority, and uhttp answers 200 then relays the two legs

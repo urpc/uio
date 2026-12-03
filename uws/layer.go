@@ -368,6 +368,6 @@ type layerSink struct{ w *wsLayerHandler }
 
 func (s layerSink) OnOpen(*Conn) { s.w.ctx.Open() }
 
-func (s layerSink) OnMessage(_ *Conn, m Message) { _, _ = s.w.ctx.Upper().Write(m.Payload) }
+func (s layerSink) OnMessage(_ *Conn, m Message) { _, _ = s.w.ctx.Upper().Write(m.Bytes()) }
 
 func (s layerSink) OnClose(*Conn, CloseEvent) {}

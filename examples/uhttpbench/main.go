@@ -57,13 +57,12 @@ func main() {
 	if *async {
 		exec = uio.NewExecutor(0)
 	}
-	srv := uhttp.NewServer(uhttp.Options{Handler: h, Executor: exec})
-	if *pollers > 0 {
-		srv.Events().Pollers = *pollers
-	}
-	if *buf > 0 {
-		srv.Events().ReadBufferSize = *buf
-	}
+	srv := uhttp.NewServer(uhttp.Options{
+		Handler:        h,
+		Executor:       exec,
+		Pollers:        *pollers,
+		ReadBufferSize: *buf,
+	})
 
 	if *pprofAddr != "" {
 		go func() { log.Println(http.ListenAndServe(*pprofAddr, nil)) }()

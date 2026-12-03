@@ -90,11 +90,18 @@ func NewServer(opts Options) *Server {
 		InboundLimit: opts.InboundLimit,
 	}
 	s.relay = newUDPRelay(opts)
+	readBuf := opts.ReadBufferSize
+	if readBuf <= 0 {
+		readBuf = 64 << 10
+	}
 	s.ev = &uio.Events{
-		Handler:        s,
-		Hooks:          s, // OnStart binds the bridge; OnStop stops the UDP relay
-		AllowHalfOpen:  true,
-		ReadBufferSize: 64 << 10,
+		Handler:             s,
+		Hooks:               s, // OnStart binds the bridge; OnStop stops the UDP relay
+		Pollers:             opts.Pollers,
+		ReusePort:           opts.ReusePort,
+		AllowHalfOpen:       true,
+		ReadBufferSize:      readBuf,
+		MaxOutboundBuffered: opts.MaxOutboundBuffered,
 	}
 	if opts.InboundLimit > 0 {
 		s.ev.MaxInboundBuffered = opts.InboundLimit

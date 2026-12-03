@@ -1079,7 +1079,7 @@ func checkTextDelivery(t testing.TB, payload []byte, what string) {
 	valid := utf8.Valid(payload)
 	for _, path := range textPaths {
 		got, refused := deliverText(t, append([]byte(nil), payload...), path)
-		if valid && (refused || len(got) != 1 || got[0].Type != TextMessage || !bytes.Equal(got[0].Payload, payload)) {
+		if valid && (refused || len(got) != 1 || got[0].Type() != TextMessage || !bytes.Equal(got[0].Bytes(), payload)) {
 			t.Fatalf("%s, %s path: valid text of %d bytes refused %v, %d messages", what, path, len(payload), refused, len(got))
 		}
 		if !valid && (!refused || len(got) != 0) {
@@ -1172,7 +1172,7 @@ func (*peerCloseBehindHandler) OnOpen(*Conn) {
 }
 
 func (h *peerCloseBehindHandler) OnMessage(c *Conn, m Message) {
-	if string(m.Payload) == "first" {
+	if string(m.Bytes()) == "first" {
 		_ = c.Close(1000, "bye")
 	}
 }
@@ -1342,8 +1342,8 @@ func (e *clientEvents) OnOpen(c *Conn) {
 
 func (e *clientEvents) OnMessage(_ *Conn, m Message) {
 	e.mu.Lock()
-	e.msgs = append(e.msgs, string(m.Payload))
-	e.types = append(e.types, m.Type)
+	e.msgs = append(e.msgs, string(m.Bytes()))
+	e.types = append(e.types, m.Type())
 	e.mu.Unlock()
 }
 
@@ -1435,7 +1435,7 @@ func (robustEchoHandler) OnOpen(*Conn) {
 }
 
 func (robustEchoHandler) OnMessage(c *Conn, m Message) {
-	if m.Type == TextMessage {
+	if m.Type() == TextMessage {
 		_ = c.SendText(m.Text())
 	} else {
 		_ = c.SendBinary(m.Bytes())
@@ -1801,7 +1801,7 @@ func (messageLog) OnOpen(*Conn) {
 }
 
 func (h messageLog) OnMessage(_ *Conn, message Message) {
-	*h.messages = append(*h.messages, Message{Type: message.Type, Payload: append([]byte(nil), message.Payload...)})
+	*h.messages = append(*h.messages, message.Clone())
 }
 
 func (messageLog) OnClose(*Conn, CloseEvent) {

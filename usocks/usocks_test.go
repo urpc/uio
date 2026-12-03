@@ -339,3 +339,20 @@ func TestParseMethodNeg(t *testing.T) {
 		t.Fatalf("incomplete ok=%v err=%v, want need-more", ok, err)
 	}
 }
+
+func TestServerOptionsForwardedToEvents(t *testing.T) {
+	def := NewServer(Options{})
+	if def.Events().ReadBufferSize != 64<<10 {
+		t.Fatalf("default ReadBufferSize = %d, want 65536", def.Events().ReadBufferSize)
+	}
+	srv := NewServer(Options{
+		Pollers:             2,
+		ReusePort:           true,
+		ReadBufferSize:      32 << 10,
+		MaxOutboundBuffered: 512 << 10,
+	})
+	ev := srv.Events()
+	if ev.Pollers != 2 || !ev.ReusePort || ev.ReadBufferSize != 32<<10 || ev.MaxOutboundBuffered != 512<<10 {
+		t.Fatalf("forwarded events = %+v", ev)
+	}
+}
