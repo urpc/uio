@@ -17,6 +17,7 @@
 package uhttp
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 )
@@ -63,7 +64,8 @@ func TestParseHeadFraming(t *testing.T) {
 		{"obs-fold", "GET / HTTP/1.1\r\nX-Foo: bar\r\n baz\r\n\r\n", ErrSmuggling, 0, false},
 		{"space-before-colon", "GET / HTTP/1.1\r\nX-Foo : bar\r\n\r\n", ErrSmuggling, 0, false},
 		{"control-in-value", "GET / HTTP/1.1\r\nX-Foo: a\x01b\r\n\r\n", ErrBadRequest, 0, false},
-		{"bad-version", "GET / HTTP/2.0\r\n\r\n", ErrBadRequest, 0, false},
+		{"unsupported-version", "GET / HTTP/2.0\r\n\r\n", ErrHTTPVersionNotSupported, 0, false},
+		{"malformed-version", "GET / JUNK/1.1\r\n\r\n", ErrBadRequest, 0, false},
 		{"negative-cl", "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n", ErrBadRequest, 0, false},
 	}
 	for _, tc := range cases {
@@ -257,7 +259,8 @@ func TestParseHeadMalformed(t *testing.T) {
 		{"no-method-space", "GET\r\n\r\n", ErrBadRequest},
 		{"no-target", "GET  HTTP/1.1\r\n\r\n", ErrBadRequest},
 		{"no-version", "GET /\r\n\r\n", ErrBadRequest},
-		{"bad-version", "GET / HTTP/9.9\r\n\r\n", ErrBadRequest},
+		{"unsupported-version", "GET / HTTP/9.9\r\n\r\n", ErrHTTPVersionNotSupported},
+		{"malformed-version", "GET / HTTP/x.y\r\n\r\n", ErrBadRequest},
 		{"control-in-target", "GET /a\x01b HTTP/1.1\r\n\r\n", ErrBadRequest},
 		{"space-in-target", "GET /a b HTTP/1.1\r\n\r\n", ErrBadRequest},
 		{"invalid-method", "GE T / HTTP/1.1\r\n\r\n", ErrBadRequest},
@@ -288,6 +291,9 @@ func TestParseContentLengthEdges(t *testing.T) {
 		{"7, 7", 7, nil},
 		{"7,8", 0, ErrSmuggling},
 		{"", 0, ErrBadRequest},
+		{"5,", 0, ErrBadRequest},
+		{"5, ", 0, ErrBadRequest},
+		{",5", 0, ErrBadRequest},
 		{"5,,6", 0, ErrBadRequest},
 		{"-5", 0, ErrBadRequest},
 		{"abc", 0, ErrBadRequest},
@@ -343,5 +349,99 @@ func FuzzParseHead(f *testing.F) {
 		var req Request
 		// Must never panic; errors are fine.
 		_ = parseHead(head, &req, defaultLimits())
+	})
+}
+
+func FuzzParseHeadStreaming(f *testing.F) {
+	seeds := []string{
+		"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET /path?a=1&b=2 HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\n\r\n",
+		"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 12\r\nExpect: 100-continue\r\n\r\nhello world!",
+		"POST /stream HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+		"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+		"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+		"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5,\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: x\r\nX-Space : val\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: x\r\nX-Fold: a\r\n b\r\n\r\n",
+		"GET / HTTP/1.1\nHost: x\n\n",
+	}
+	for _, s := range seeds {
+		f.Add([]byte(s), uint8(1), uint16(512))
+		f.Add([]byte(s), uint8(7), uint16(64))
+	}
+	f.Fuzz(func(t *testing.T, buf []byte, stepRaw uint8, maxHdrRaw uint16) {
+		step := int(stepRaw)%32 + 1
+		maxHdr := int(maxHdrRaw)%4096 + 16
+		lim := limits{maxHeaderBytes: maxHdr, maxHeaderCount: 32, maxURILen: 256}
+
+		var refReq Request
+		refConsumed, refComplete, refErr := tryParseHead(buf, &refReq, lim)
+		if refComplete {
+			if refErr != nil {
+				t.Fatalf("complete=true with non-nil err=%v", refErr)
+			}
+			if refConsumed <= 0 || refConsumed > len(buf) || refConsumed > lim.maxHeaderBytes {
+				t.Fatalf("invalid refConsumed=%d (len=%d maxHdr=%d)", refConsumed, len(buf), lim.maxHeaderBytes)
+			}
+		}
+
+		// Feed incrementally in step-sized increments up to len(buf).
+		var incReq Request
+		var incConsumed int
+		var incComplete bool
+		var incErr error
+		for n := 0; n <= len(buf); {
+			incReq = Request{}
+			incConsumed, incComplete, incErr = tryParseHead(buf[:n], &incReq, lim)
+			if incErr != nil || incComplete {
+				break
+			}
+			if n == len(buf) {
+				break
+			}
+			n += step
+			if n > len(buf) {
+				n = len(buf)
+			}
+		}
+
+		if refComplete {
+			if incErr != nil || !incComplete {
+				t.Fatalf("full pass completed (consumed=%d) but streaming got complete=%v err=%v", refConsumed, incComplete, incErr)
+			}
+			if incConsumed != refConsumed {
+				t.Fatalf("consumed mismatch: streaming=%d full=%d", incConsumed, refConsumed)
+			}
+			if incReq.Method != refReq.Method ||
+				incReq.ProtoMajor != refReq.ProtoMajor ||
+				incReq.ProtoMinor != refReq.ProtoMinor ||
+				!bytes.Equal(incReq.URI.Raw, refReq.URI.Raw) ||
+				!bytes.Equal(incReq.URI.Path, refReq.URI.Path) ||
+				!bytes.Equal(incReq.URI.RawQuery, refReq.URI.RawQuery) ||
+				incReq.ContentLength != refReq.ContentLength ||
+				incReq.Chunked != refReq.Chunked ||
+				incReq.Close != refReq.Close ||
+				incReq.ExpectContinue != refReq.ExpectContinue ||
+				incReq.Upgrade != refReq.Upgrade ||
+				incReq.UpgradeProtocol != refReq.UpgradeProtocol ||
+				incReq.Header.Len() != refReq.Header.Len() {
+				t.Fatalf("parsed request mismatch between streaming and full pass")
+			}
+		} else if refErr != nil {
+			if incComplete {
+				t.Fatalf("full pass errored (%v) but streaming completed (consumed=%d)", refErr, incConsumed)
+			}
+			if incErr == nil {
+				t.Fatalf("full pass errored (%v) but streaming returned nil error", refErr)
+			}
+		} else {
+			if incComplete || incErr != nil {
+				t.Fatalf("full pass incomplete/nil-err but streaming got complete=%v err=%v", incComplete, incErr)
+			}
+		}
 	})
 }

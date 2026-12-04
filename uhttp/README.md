@@ -238,11 +238,40 @@ slowly paces the handler instead of the response piling up in memory. The wait
 ends with an error when the connection closes — which is also how `WriteTimeout`
 cuts a client that stopped reading.
 
-For a large upload, `Request.ReceiveFile` / `Request.SpliceTo` copy the body
-into a file or another writer as it streams in. They claim the body once — a
-second call, or a read after one, finds it spent — and keep-alive continues
-afterwards as for any request. The bytes pass through memory; there is no
-`splice(2)` on this path.
+For a large upload, `Request.ReceiveFile` / `Request.SpliceTo` stream the body
+into a file or another writer as it arrives — memory stays bounded by the 256 KiB
+stream window regardless of file size (raise `Options.MaxBodyBytes` above the
+8 MiB default when accepting larger uploads). They claim the body once — a second
+call, or a read after one, finds it spent — and keep-alive continues afterwards
+as for any request. The bytes pass through memory; there is no `splice(2)` on
+this path:
+
+```go
+mux.HandleFunc("POST /upload", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+	f, err := os.CreateTemp("", "upload-*")
+	if err != nil {
+		w.WriteHeader(uhttp.StatusInternalError)
+		return
+	}
+	defer f.Close()
+
+	n, err := r.ReceiveFile(f) // streams through the 256 KiB window; supports Content-Length and chunked
+	if err != nil {
+		_ = os.Remove(f.Name())
+		switch {
+		case errors.Is(err, uhttp.ErrBodyTooLarge):
+			w.WriteHeader(uhttp.StatusContentTooLarge)
+		case errors.Is(err, uhttp.ErrBodyTimeout):
+			w.WriteHeader(uhttp.StatusRequestTimeout)
+		default:
+			w.WriteHeader(uhttp.StatusBadRequest)
+		}
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	_, _ = fmt.Fprintf(w, "saved %d bytes\n", n)
+})
+```
 
 ## Zero-copy responses
 
@@ -261,14 +290,8 @@ _, _ = w.SendFile(f, 0, fi.Size()) // sendfile(2) on a plain socket
 write. On a plain native socket `SendFile` queues the region as a duplicate of
 the file descriptor, not memory. On a TLS/layered connection or on the portable
 stdio backend (Windows included), `SendFile` streams the file lazily in bounded
-pieces while waiting for queue room so large files never balloon memory. A short
-body formatted per request — a number, a small message — goes into
-`AvailableBuffer`, which allocates nothing:
-
-```go
-_, _ = w.Write(strconv.AppendInt(w.AvailableBuffer(), sum, 10))
-```
- These zero-copy paths need `Content-Length` or close-delimited framing:
+pieces while waiting for queue room so large files never balloon memory.
+These zero-copy paths need `Content-Length` or close-delimited framing:
 they refuse a chunked response with `ErrUnsupported`, because a zero-copy send
 cannot be chunk-framed — set `Content-Length` for a file. A write past the
 declared `Content-Length` is refused, so excess bytes never desync an

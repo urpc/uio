@@ -44,11 +44,6 @@ type ResponseWriter interface {
 	// WriteTimeout cuts a client that stopped reading.
 	Write([]byte) (int, error)
 	WriteString(string) (int, error)
-	// AvailableBuffer returns an empty buffer with room for a short body — a
-	// number, a small message — to append to and pass to Write without
-	// allocating, as bufio.Writer's does. It is valid until the next call on
-	// the ResponseWriter.
-	AvailableBuffer() []byte
 	Flush() error
 	Status() int
 	// SendFile writes a file region, with sendfile(2) on a plain native
@@ -92,13 +87,7 @@ type responseWriter struct {
 	baseBuf     []byte      // fallback reusable buffer when ownedBuf is transferred or absent
 	ownedBuf    *uio.Buffer // pooled outbound buffer backing w.buf on off-turn async writes
 	vec         [4][]byte   // chunk write vector (header, body, CRLF), reused
-	avail       [64]byte    // AvailableBuffer's room
 }
-
-// AvailableBuffer hands out room inside the writer: a stack array formatted
-// into instead would escape through the interface call that passes it to
-// Write, an allocation per response.
-func (w *responseWriter) AvailableBuffer() []byte { return w.avail[:0] }
 
 // asyncCoalesceCap bounds the response bytes coalesced into w.buf before
 // Flush/finish: 4.5 KiB on plain native sockets (where larger bodies use
@@ -526,24 +515,10 @@ func (w *responseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
 }
 
 func (w *responseWriter) Hijack() (uio.Conn, error) {
-	if w.wroteHeader {
+	if w.wroteHeader || w.hijacked {
 		return nil, ErrUnsupported
 	}
-	w.hijacked = true
-	// The handoff owns the connection now: mark retained, leave Shutdown's
-	// registry, and release uhttp's sticky write deadline here (not only at
-	// finalize) so a driver that replaces userdata immediately (e.g. uws)
-	// neither leaks a registry slot nor gets force-closed at WriteTimeout.
-	if w.hc != nil {
-		w.hc.retained.Store(true)
-		w.hc.srv.hasDrivers.Store(true)
-		w.hc.srv.registry.remove(w.hc)
-		w.hc.releasePoolKey()
-		w.hc.releaseDeadlines()
-	} else {
-		_ = w.conn.SetWriteDeadline(time.Time{})
-	}
-	return w.conn, nil
+	return w.finishHijack(), nil
 }
 
 func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
@@ -560,17 +535,19 @@ func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 	if _, err := w.conn.Write(buf); err != nil {
 		return nil, err
 	}
+	return w.finishHijack(), nil
+}
+
+// finishHijack marks the response hijacked and detaches the connection from
+// HTTP ownership before returning the raw uio.Conn to the new driver.
+func (w *responseWriter) finishHijack() uio.Conn {
 	w.hijacked = true
 	if w.hc != nil {
-		w.hc.retained.Store(true)
-		w.hc.srv.hasDrivers.Store(true)
-		w.hc.srv.registry.remove(w.hc)
-		w.hc.releasePoolKey()
-		w.hc.releaseDeadlines()
+		w.hc.detachForHandoff()
 	} else {
 		_ = w.conn.SetWriteDeadline(time.Time{})
 	}
-	return w.conn, nil
+	return w.conn
 }
 
 // ensureHeader serializes and sends the head once, choosing body framing.
@@ -979,10 +956,7 @@ func (w *responseWriter) appendChunkTail(b []byte) []byte {
 				continue
 			}
 			if val, ok := w.header.Lookup(b2s(key)); ok {
-				b = append(b, key...)
-				b = append(b, ':', ' ')
-				b = append(b, val...)
-				b = append(b, crlf...)
+				b = appendSanitizedHeader(b, key, val)
 			}
 		}
 	}

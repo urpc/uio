@@ -286,6 +286,13 @@ func parseRequestLine(line []byte, req *Request, lim limits) error {
 	case "HTTP/1.0":
 		req.ProtoMajor, req.ProtoMinor = 1, 0
 	default:
+		// Well-formed "HTTP/" DIGIT "." DIGIT with an unsupported version →
+		// 505 (RFC 9112 §2.6); syntactically invalid version → 400.
+		if string(version[:5]) == "HTTP/" && version[6] == '.' &&
+			version[5] >= '0' && version[5] <= '9' &&
+			version[7] >= '0' && version[7] <= '9' {
+			return ErrHTTPVersionNotSupported
+		}
 		return ErrBadRequest
 	}
 	if len(target) > lim.maxURILen {
@@ -478,6 +485,9 @@ func parseContentLength(b []byte) (int64, error) {
 
 func parseContentLengthSlow(b []byte) (int64, error) {
 	b = trimOWS(b)
+	if len(b) == 0 || b[len(b)-1] == ',' {
+		return 0, ErrBadRequest
+	}
 	var want int64 = -1
 	for len(b) > 0 {
 		// One comma-separated member.

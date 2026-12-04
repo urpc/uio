@@ -91,8 +91,9 @@ var (
 	ErrHeaderTimeout     = errors.New("uhttp: header timeout")
 	ErrBodyTimeout       = errors.New("uhttp: body timeout")
 	ErrIdleTimeout       = errors.New("uhttp: idle timeout")
-	ErrUnsupported       = errors.New("uhttp: unsupported")
-	ErrContentLength     = errors.New("uhttp: wrote more than the declared Content-Length")
+	ErrUnsupported             = errors.New("uhttp: unsupported")
+	ErrHTTPVersionNotSupported = errors.New("uhttp: HTTP version not supported")
+	ErrContentLength           = errors.New("uhttp: wrote more than the declared Content-Length")
 )
 
 // statusText maps the common codes to their reason phrases without allocation.

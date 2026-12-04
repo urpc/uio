@@ -705,6 +705,33 @@ func TestUnsupportedTE501(t *testing.T) {
 	}
 }
 
+// A syntactically valid HTTP/x.y request with an unsupported version is
+// answered 505 HTTP Version Not Supported, while a malformed version token is
+// answered 400 Bad Request (RFC 9112 §2.6).
+func TestHTTPVersionNotSupported505(t *testing.T) {
+	addr := startServer(t, echoHandler(), Options{})
+	cases := []struct {
+		name string
+		line string
+		want int
+	}{
+		{"http-2.0", "GET / HTTP/2.0\r\nHost: x\r\n\r\n", 505},
+		{"http-3.0", "GET / HTTP/3.0\r\nHost: x\r\n\r\n", 505},
+		{"malformed", "GET / HTTP/x.y\r\nHost: x\r\n\r\n", 400},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, br := dial(t, addr)
+			fmt.Fprint(c, tc.line)
+			resp := readResp(t, br, "GET")
+			_, _ = io.ReadAll(resp.Body)
+			if resp.StatusCode != tc.want {
+				t.Fatalf("%s: status = %d, want %d", tc.name, resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
 // More header fields than MaxHeaderCount is answered 431.
 func TestTooManyHeaders431(t *testing.T) {
 	addr := startServer(t, echoHandler(), Options{MaxHeaderCount: 2})

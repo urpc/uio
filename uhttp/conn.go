@@ -64,9 +64,11 @@ type httpConn struct {
 	maxBody   int64
 	remote    netip.AddrPort
 	key       uint32 // executor shard key, stable for the connection's life
-	closed    bool
-	lingering bool        // error reply sent; draining inbound before close (avoid RST)
-	idle      atomic.Bool // keep-alive waiting (no request in flight)
+	closed        bool
+	lingering     bool        // error reply sent; draining inbound before close (avoid RST)
+	lingerDrained int         // inbound bytes discarded while lingering
+	lingerLimit   int         // byte cap for lingering drain (0 = time-bounded only)
+	idle          atomic.Bool // keep-alive waiting (no request in flight)
 	async     *asyncState // non-nil while an async handler runs
 	asyncBuf  asyncState  // embedded reusable asyncState for keep-alive requests
 	// workerActive is 1 while an async worker is executing asyncBuf.run() and
@@ -145,6 +147,7 @@ var connPool = sync.Pool{New: func() any {
 	p.box = &p.conn
 	p.conn.selfBox = &p.box
 	p.conn.asyncBuf.hc = &p.conn
+	p.conn.req.async = &p.conn.asyncBuf
 	return &p.conn
 }}
 
@@ -341,11 +344,7 @@ func (hc *httpConn) onReadLoop() error {
 				if err == nil && hc.headSince == 0 && hc.lenHead() > 0 {
 					// A head's first bytes start its clock. A turn that
 					// brought none leaves the connection to the idle clock.
-					if d := hc.srv.opts.headerTimeout(); d >= time.Second {
-						hc.headSince = coarseNowNano()
-					} else {
-						hc.headSince = time.Now().UnixNano()
-					}
+					hc.headSince = nowNanoFor(hc.srv.opts.headerTimeout())
 				}
 				hc.scheduleWake() // errored (lingering) or need more head bytes
 				return nil
@@ -357,11 +356,7 @@ func (hc *httpConn) onReadLoop() error {
 		case stateBody:
 			if !hc.bodyReady() {
 				if hc.bodySince == 0 {
-					if d := hc.srv.opts.bodyTimeout(); d >= time.Second {
-						hc.bodySince = coarseNowNano()
-					} else {
-						hc.bodySince = time.Now().UnixNano()
-					}
+					hc.bodySince = nowNanoFor(hc.srv.opts.bodyTimeout())
 				}
 				hc.scheduleWake() // need more body bytes
 				return nil
@@ -472,6 +467,8 @@ func (hc *httpConn) handleParseError(err error) {
 		status = StatusExpectationFailed
 	case ErrUnsupported:
 		status = StatusNotImplemented
+	case ErrHTTPVersionNotSupported:
+		status = StatusHTTPVersionNotSup
 	}
 	hc.replyError(status)
 }
@@ -732,10 +729,8 @@ func (hc *httpConn) awaitNext() {
 		// idle clock/wake update until the pipeline drains.
 		return
 	}
-	if d := hc.srv.opts.idleTimeout(); d >= time.Second {
-		hc.lastActive.Store(coarseNowNano())
-	} else if d > 0 {
-		hc.lastActive.Store(time.Now().UnixNano())
+	if d := hc.srv.opts.idleTimeout(); d > 0 {
+		hc.lastActive.Store(nowNanoFor(d))
 	}
 	hc.scheduleWake()
 	hc.idle.Store(true)
@@ -770,23 +765,35 @@ func (hc *httpConn) replyErrorBody(status int, body string) {
 	// Linger: half-close so the reply is delivered (FIN after the response),
 	// then drain inbound until the peer closes. Closing with unread inbound
 	// would RST and the peer would discard the reply it already received.
+	// Protocol/limit rejections also cap the drained byte budget so a flooding
+	// peer cannot keep the server draining for the full lingerTimeout.
+	hc.beginLinger(maxErrorLingerBytes)
+}
+
+const (
+	lingerTimeout       = 2 * time.Second
+	maxErrorLingerBytes = 256 << 10 // cap lingering drain after protocol/limit errors
+)
+
+func (hc *httpConn) beginLinger(maxBytes int) {
 	_ = hc.conn.CloseWrite()
 	hc.lingering = true
+	hc.lingerDrained = 0
+	hc.lingerLimit = maxBytes
 	hc.drainInbound()
-	if hc.conn.State()&uio.StateReadEnded != 0 {
+	if hc.conn.State()&uio.StateReadEnded != 0 || (hc.lingerLimit > 0 && hc.lingerDrained >= hc.lingerLimit) {
 		hc.finishClose()
 	} else {
 		hc.armLingerWake()
 	}
 }
 
-const lingerTimeout = 2 * time.Second
-
-// linger drains inbound after an error reply until the peer closes or the
-// linger deadline fires, so the final close does not RST away the reply.
+// linger drains inbound after an error reply until the peer closes, the
+// drained byte budget (if any) is exhausted, or the linger deadline fires,
+// so the final close does not RST away the reply for well-behaved clients.
 func (hc *httpConn) linger() error {
 	hc.drainInbound()
-	if hc.conn.State()&uio.StateReadEnded != 0 {
+	if hc.conn.State()&uio.StateReadEnded != 0 || (hc.lingerLimit > 0 && hc.lingerDrained >= hc.lingerLimit) {
 		hc.finishClose()
 	}
 	return nil
@@ -794,6 +801,7 @@ func (hc *httpConn) linger() error {
 
 func (hc *httpConn) drainInbound() {
 	if n := hc.conn.InboundBuffered(); n > 0 {
+		hc.lingerDrained += n
 		_, _ = hc.conn.Discard(n)
 	}
 }
@@ -889,7 +897,7 @@ func (hc *httpConn) recycle() {
 	*hc = httpConn{
 		head:    head,
 		respBuf: errResp,
-		req:     Request{Header: header, Trailer: trailer},
+		req:     Request{Header: header, Trailer: trailer, async: &hc.asyncBuf},
 		asyncBuf: asyncState{
 			hc:        hc,
 			respBuf:   resp,
@@ -910,16 +918,25 @@ func (hc *httpConn) releasePoolKey() {
 	}
 }
 
-// handOver ends HTTP on a connection a handler hijacked or a CONNECT tunnels:
-// the new driver ends the connection from now on, not Shutdown, and may still
-// hold the request when it closes, so the state is retained.
-func (hc *httpConn) handOver() {
-	hc.srv.hasDrivers.Store(true)
-	hc.closed = true
+// detachForHandoff detaches hc from HTTP ownership before handing the raw
+// uio.Conn to another protocol driver (Hijack, SwitchProtocols, or CONNECT):
+// mark retained so recycle leaves hc to GC, flag hasDrivers for Shutdown,
+// remove from Shutdown's HTTP registry, release the executor pool key, and
+// clear any sticky HTTP write deadline. Safe to call off-turn from a handler
+// goroutine (does not touch turn-only fields such as hc.closed).
+func (hc *httpConn) detachForHandoff() {
 	hc.retained.Store(true)
+	hc.srv.hasDrivers.Store(true)
 	hc.srv.registry.remove(hc)
 	hc.releasePoolKey()
 	hc.releaseDeadlines()
+}
+
+// handOver ends HTTP on a connection from its own turn (CONNECT tunneling):
+// marks the HTTP state closed and detaches ownership for the tunnel driver.
+func (hc *httpConn) handOver() {
+	hc.closed = true
+	hc.detachForHandoff()
 }
 
 // onClose runs on the connection's final turn and reports whether hc is free to
@@ -944,6 +961,9 @@ func (hc *httpConn) onClose() bool {
 	// so gate.done stays open and both hc and gate can be safely recycled.
 	busy := hc.workerActive.Load() != 0
 	if busy {
+		if prev := hc.asyncBuf.reqCtx.Swap(closedReqCtx); prev != nil && prev != closedReqCtx {
+			prev.cancel()
+		}
 		if a := hc.async; a != nil && a.body != nil {
 			a.body.fail(net.ErrClosed)
 		}

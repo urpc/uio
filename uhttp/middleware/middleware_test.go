@@ -447,6 +447,41 @@ func TestTimeoutCooperativeDeadlineAndZeroPassthrough(t *testing.T) {
 	}
 }
 
+func TestTimeoutCancelsEarlyOnClientDisconnect(t *testing.T) {
+	entered := make(chan string, 1)
+	doneErr := make(chan error, 1)
+	h := middleware.Chain(
+		uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
+			entered <- middleware.GetRequestID(r.Context())
+			<-r.Context().Done()
+			doneErr <- r.Context().Err()
+		}),
+		middleware.RequestID(),
+		middleware.Timeout(5*time.Second),
+	)
+	baseURL, _ := startServer(t, h)
+	c, _ := dialRaw(t, baseURL)
+	_, _ = io.WriteString(c, "GET /slow HTTP/1.1\r\nHost: x\r\nX-Request-Id: rid-cancel\r\n\r\n")
+
+	if gotID := <-entered; gotID != "rid-cancel" {
+		t.Fatalf("RequestID = %q, want rid-cancel", gotID)
+	}
+	start := time.Now()
+	_ = c.Close()
+
+	select {
+	case err := <-doneErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ctx.Err() = %v, want context.Canceled (not DeadlineExceeded)", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("disconnect cancel took %v (should not wait for 5s Timeout)", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Timeout-wrapped handler did not cancel on client disconnect")
+	}
+}
+
 // ---------- Logger ----------
 
 func TestLoggerCapturesFieldsSkipSendFileSharedAndHijack(t *testing.T) {
@@ -483,8 +518,7 @@ func TestLoggerCapturesFieldsSkipSendFileSharedAndHijack(t *testing.T) {
 		if uw, ok := w.(interface{ Unwrap() uhttp.ResponseWriter }); !ok || uw.Unwrap() == nil {
 			t.Error("expected Unwrap() on logger ResponseWriter")
 		}
-		buf := append(w.AvailableBuffer(), "hi"...)
-		_, _ = w.Write(buf)
+		_, _ = w.Write([]byte("hi"))
 		_ = w.Flush()
 	})
 	mux.HandleFunc("POST /explicit", func(w uhttp.ResponseWriter, r *uhttp.Request) {
@@ -546,7 +580,7 @@ func TestLoggerCapturesFieldsSkipSendFileSharedAndHijack(t *testing.T) {
 	_, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 
-	// Implicit 200 with query + AvailableBuffer + Flush.
+	// Implicit 200 with query + Write + Flush.
 	req, _ := http.NewRequest("GET", url+"/implicit?a=1&b=2", nil)
 	req.Header.Set("X-Request-Id", "req-log-1")
 	resp, err = client.Do(req)
@@ -975,7 +1009,6 @@ func (b *benchWriter) Header() *uhttp.Header                        { return &b.
 func (b *benchWriter) WriteHeader(s int)                            { b.status = s }
 func (b *benchWriter) Write(p []byte) (int, error)                  { return len(p), nil }
 func (b *benchWriter) WriteString(s string) (int, error)            { return len(s), nil }
-func (b *benchWriter) AvailableBuffer() []byte                      { return nil }
 func (b *benchWriter) Flush() error                                 { return nil }
 func (b *benchWriter) Status() int                                  { return b.status }
 func (b *benchWriter) SendFile(*os.File, int64, int64) (int64, error) { return 0, nil }

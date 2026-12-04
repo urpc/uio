@@ -18,6 +18,7 @@ package uhttp
 
 import (
 	"bytes"
+	"context"
 	"sync/atomic"
 	"time"
 
@@ -63,6 +64,33 @@ type asyncState struct {
 	// counts from it. Zero while a 100 Continue is still owed: the client
 	// waits for it before sending. Atomic: the handler sends that 100.
 	progressAt atomic.Int64
+
+	// reqCtx holds the lazily allocated per-request context.Context while a
+	// handler runs, nil when untouched, or closedReqCtx once the connection
+	// closes during the request.
+	reqCtx atomic.Pointer[reqContext]
+}
+
+func (a *asyncState) requestContext() context.Context {
+	if rc := a.reqCtx.Load(); rc != nil {
+		return rc
+	}
+	fresh := &reqContext{}
+	if a.reqCtx.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	if rc := a.reqCtx.Load(); rc != nil {
+		return rc
+	}
+	return closedReqCtx
+}
+
+func (a *asyncState) cancelReqCtx() {
+	if rc := a.reqCtx.Load(); rc != nil && rc != closedReqCtx {
+		if prev := a.reqCtx.Swap(nil); prev != nil && prev != closedReqCtx {
+			prev.cancel()
+		}
+	}
 }
 
 func (a *asyncState) RunTask()         { a.run() }
@@ -79,8 +107,9 @@ func (a *asyncState) run() {
 	defer func() {
 		if !released {
 			// Abnormal exit (e.g. a custom Executor recovered a handler panic):
-			// release pooled buffers and read holds, publish completion, and
-			// close the connection so it never stalls Shutdown.
+			// cancel the request context, release pooled buffers and read holds,
+			// publish completion, and close the connection so it never stalls Shutdown.
+			a.cancelReqCtx()
 			a.rw.releaseOwned()
 			if b := a.bodyBuf; b != nil {
 				a.bodyBuf = nil
@@ -129,6 +158,7 @@ func (a *asyncState) run() {
 	} else {
 		handler.ServeHTTP(&a.rw, req)
 	}
+	a.cancelReqCtx()
 	a.broken = a.rw.finish() != nil
 	a.rw.releaseOwned()
 	if b := a.bodyBuf; b != nil {
@@ -155,12 +185,8 @@ func (a *asyncState) run() {
 		(req.hasBody() && !a.consumed.Load()) || hc.srv.shuttingDown.Load()
 	if !needWake && a.phase.Load() == asyncRunning {
 		var due int64
-		if d := hc.srv.opts.idleTimeout(); d >= time.Second {
-			now := coarseNowNano()
-			hc.lastActive.Store(now)
-			due = now + int64(d)
-		} else if d > 0 {
-			now := time.Now().UnixNano()
+		if d := hc.srv.opts.idleTimeout(); d > 0 {
+			now := nowNanoFor(d)
 			hc.lastActive.Store(now)
 			due = now + int64(d)
 		}
@@ -504,14 +530,7 @@ func (hc *httpConn) finalizeAsync() error {
 	// linger-drain inbound until the peer closes, like replyError.
 	if hc.req.hasBody() && !a.consumed.Load() {
 		hc.dropWriteDeadline()
-		_ = hc.conn.CloseWrite()
-		hc.lingering = true
-		hc.drainInbound()
-		if hc.conn.State()&uio.StateReadEnded != 0 {
-			hc.finishClose()
-		} else {
-			hc.armLingerWake()
-		}
+		hc.beginLinger(0)
 		return nil
 	}
 	if a.broken || hc.req.Close || hc.srv.shuttingDown.Load() {

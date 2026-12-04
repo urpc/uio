@@ -409,3 +409,45 @@ func TestAdapterFileServerAndReadFrom(t *testing.T) {
 		t.Fatalf("ReadFrom exceeding Content-Length = %v, want ErrContentLength", err)
 	}
 }
+
+func TestAdaptHandlerPropagatesContextCancel(t *testing.T) {
+	entered := make(chan struct{})
+	doneErr := make(chan error, 1)
+	type ctxKey struct{}
+	valCh := make(chan string, 1)
+
+	netHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if v, _ := r.Context().Value(ctxKey{}).(string); v != "" {
+			valCh <- v
+		}
+		close(entered)
+		<-r.Context().Done()
+		doneErr <- r.Context().Err()
+	})
+
+	wrapped := HandlerFunc(func(w ResponseWriter, r *Request) {
+		prev := r.Context()
+		r.SetContext(context.WithValue(prev, ctxKey{}, "propagated"))
+		defer r.SetContext(prev)
+		AdaptHandler(netHandler).ServeHTTP(w, r)
+	})
+
+	srv, addr := startServerOf(t, wrapped, Options{})
+	c, _ := dial(t, addr)
+	_, _ = io.WriteString(c, "GET /adapt-wait HTTP/1.1\r\nHost: x\r\n\r\n")
+	<-entered
+	_ = c.Close()
+
+	select {
+	case err := <-doneErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("adapted ctx.Err() = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("adapted net/http.Handler did not observe disconnect cancellation")
+	}
+	if got := <-valCh; got != "propagated" {
+		t.Fatalf("adapted ctx value = %q, want propagated", got)
+	}
+	waitConns(t, srv, 0)
+}

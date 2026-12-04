@@ -20,7 +20,6 @@ type muxRecorder struct {
 	header Header
 	status int
 	body   bytes.Buffer
-	avail  [64]byte
 }
 
 func (r *muxRecorder) reset() {
@@ -33,7 +32,6 @@ func (r *muxRecorder) Header() *Header           { return &r.header }
 func (r *muxRecorder) WriteHeader(code int)      { if r.status == 0 { r.status = code } }
 func (r *muxRecorder) Status() int               { return r.status }
 func (r *muxRecorder) Flush() error              { return nil }
-func (r *muxRecorder) AvailableBuffer() []byte   { return r.avail[:0] }
 func (r *muxRecorder) Hijack() (uio.Conn, error) { return nil, ErrUnsupported }
 func (r *muxRecorder) SwitchProtocols(string) (uio.Conn, error) {
 	return nil, ErrUnsupported
@@ -1005,4 +1003,85 @@ func BenchmarkServeMuxAPI50(b *testing.B) {
 			}
 		})
 	}
+}
+
+func FuzzServeMux(f *testing.F) {
+	mux := NewServeMux()
+	okHandler := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.WriteHeader(StatusOK)
+	})
+	mux.Handle("GET /{$}", okHandler)
+	mux.Handle("GET /health", okHandler)
+	mux.Handle("POST /items", okHandler)
+	mux.Handle("GET /users/{id}", okHandler)
+	mux.Handle("PUT /users/{id}", okHandler)
+	mux.Handle("GET /users/{id}/files/{path...}", okHandler)
+	mux.Handle("GET /files/", okHandler)
+	mux.Handle("GET /exact/{$}", okHandler)
+	mux.Handle("/any/{seg}", okHandler)
+
+	seeds := []struct {
+		method string
+		target string
+	}{
+		{MethodGet, "/"},
+		{MethodGet, "/health"},
+		{MethodPost, "/health"},
+		{MethodGet, "/files"},
+		{MethodGet, "/files/"},
+		{MethodGet, "/files/a/b"},
+		{MethodGet, "/users/42/files/a/b/c"},
+		{MethodGet, "//evil.com"},
+		{MethodGet, "//evil.com/"},
+		{MethodGet, "///evil.com/foo?x=1"},
+		{MethodGet, "/files/../secret"},
+		{MethodGet, "/users/./../files"},
+		{MethodGet, "/./"},
+		{MethodGet, "/.."},
+		{MethodGet, ""},
+		{MethodGet, "relative/path"},
+		{MethodPost, "//evil.com?next=1"},
+		{MethodOptions, "*"},
+		{MethodConnect, "example.com:443"},
+		{"CUSTOM", "/any/hello"},
+	}
+	for _, s := range seeds {
+		f.Add(s.method, s.target)
+	}
+
+	f.Fuzz(func(t *testing.T, method, target string) {
+		var rec muxRecorder
+		req := newTestRequest(method, target)
+		mux.ServeHTTP(&rec, req)
+
+		if rec.status == 0 {
+			t.Fatalf("ServeHTTP wrote status 0 for %q %q", method, target)
+		}
+		if rec.status == StatusMovedPermanently || rec.status == StatusTemporaryRedirect {
+			loc := rec.header.Get("Location")
+			if loc == "" {
+				t.Fatalf("redirect %d without Location for %q %q", rec.status, method, target)
+			}
+			// Guard against protocol-relative open redirects ("//evil.com").
+			pathPart := loc
+			if q := strings.IndexByte(pathPart, '?'); q >= 0 {
+				pathPart = pathPart[:q]
+			}
+			if !strings.HasPrefix(pathPart, "/") || strings.HasPrefix(pathPart, "//") {
+				t.Fatalf("unsafe redirect Location %q for %q %q", loc, method, target)
+			}
+			// Following the redirect once must not produce a second redirect.
+			var rec2 muxRecorder
+			req2 := newTestRequest(method, loc)
+			mux.ServeHTTP(&rec2, req2)
+			if rec2.status == StatusMovedPermanently || rec2.status == StatusTemporaryRedirect {
+				t.Fatalf("redirect chain/loop: %q %q -> %q -> %q", method, target, loc, rec2.header.Get("Location"))
+			}
+		}
+		if rec.status == StatusMethodNotAllowed {
+			if rec.header.Get("Allow") == "" {
+				t.Fatalf("405 without Allow header for %q %q", method, target)
+			}
+		}
+	})
 }

@@ -140,7 +140,6 @@ var _ uhttp.ResponseWriter = (*logResponseWriter)(nil)
 func (w *logResponseWriter) Unwrap() uhttp.ResponseWriter { return w.rw }
 func (w *logResponseWriter) Header() *uhttp.Header        { return w.rw.Header() }
 func (w *logResponseWriter) WriteHeader(status int)       { w.rw.WriteHeader(status) }
-func (w *logResponseWriter) AvailableBuffer() []byte      { return w.rw.AvailableBuffer() }
 func (w *logResponseWriter) Flush() error                 { return w.rw.Flush() }
 func (w *logResponseWriter) Status() int                  { return w.rw.Status() }
 

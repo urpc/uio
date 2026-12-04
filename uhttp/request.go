@@ -21,6 +21,9 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // Request is a parsed HTTP request. Header fields and URI alias the
@@ -45,7 +48,8 @@ type Request struct {
 
 	head []byte // raw head block (zero-copy), valid for the handler call
 
-	ctx context.Context
+	ctx   context.Context
+	async *asyncState // owning asyncState while dispatched on a Server; nil for synthetic Requests
 
 	params      [8]pathParam // inline zero-alloc path parameters populated by ServeMux
 	extraParams []pathParam  // overflow when a route binds more than 8 parameters
@@ -162,19 +166,142 @@ func (r *Request) SetPathValue(name, value string) {
 	r.addPathParam(name, val)
 }
 
-// Context returns the request's context, defaulting to context.Background().
+// Context returns the request's context. For requests served by a Server, it
+// is canceled when the client connection closes or when ServeHTTP returns
+// (matching net/http). Both the context object and its Done channel are
+// allocated lazily on demand so handlers that never inspect Context pay zero
+// overhead. If a custom context was installed via SetContext, it is returned
+// instead; synthetic Requests not served by a Server default to
+// context.Background().
 func (r *Request) Context() context.Context {
-	if r.ctx == nil {
+	if r.ctx != nil {
+		return r.ctx
+	}
+	if r.async == nil {
 		return context.Background()
 	}
-	return r.ctx
+	return r.async.requestContext()
+}
+
+var (
+	closedCtxChan = func() chan struct{} {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}()
+	errReqCanceled error = context.Canceled
+	// closedReqCtx is an immutable already-canceled sentinel stored into
+	// asyncState.reqCtx on connection close so lazy r.Context() creation
+	// linearizes against onClose via a single atomic CAS.
+	closedReqCtx = func() *reqContext {
+		c := &reqContext{done: closedCtxChan}
+		c.err.Store(&errReqCanceled)
+		return c
+	}()
+)
+
+// reqContext is a per-request context.Context canceled when either the client
+// connection closes or ServeHTTP returns.
+type reqContext struct {
+	mu   sync.Mutex
+	done chan struct{}
+	err  atomic.Pointer[error]
+}
+
+func (*reqContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (*reqContext) Value(any) any               { return nil }
+
+func (c *reqContext) Err() error {
+	if p := c.err.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (c *reqContext) Done() <-chan struct{} {
+	if c == closedReqCtx {
+		return closedCtxChan
+	}
+	c.mu.Lock()
+	if c.done == nil {
+		if c.err.Load() != nil {
+			c.done = closedCtxChan
+		} else {
+			c.done = make(chan struct{})
+		}
+	}
+	d := c.done
+	c.mu.Unlock()
+	return d
+}
+
+func (c *reqContext) cancel() {
+	if c == closedReqCtx || c.err.Load() != nil {
+		return
+	}
+	c.mu.Lock()
+	if c.err.Load() == nil {
+		c.err.Store(&errReqCanceled)
+		if c.done != nil {
+			close(c.done)
+		} else {
+			c.done = closedCtxChan
+		}
+	}
+	c.mu.Unlock()
 }
 
 // SetContext replaces the request's context in place without copying r.
-// Passing nil resets the context to context.Background(). Middleware using
-// SetContext should restore the previous context before returning.
+// Passing nil resets the context to the request's default context. Middleware
+// using SetContext should restore the previous context before returning.
 func (r *Request) SetContext(ctx context.Context) {
 	r.ctx = ctx
+}
+
+// WithContext returns a shallow copy of r with its context changed to ctx,
+// matching net/http.Request.WithContext. The provided ctx must be non-nil
+// (WithContext panics if ctx is nil).
+//
+// Like r, the returned copy aliases the connection's request buffers and is
+// valid only for the duration of the handler call. For zero-allocation
+// middleware, prefer SetContext. Because Trailer is populated as a chunked
+// request body drains, a copy taken before Body reaches io.EOF leaves Trailer
+// empty on the copy (read trailers from the original Request after draining
+// Body, or use SetContext).
+func (r *Request) WithContext(ctx context.Context) *Request {
+	if ctx == nil {
+		panic("uhttp: nil context")
+	}
+	r2 := &Request{
+		Method:          r.Method,
+		URI:             r.URI,
+		ProtoMajor:      r.ProtoMajor,
+		ProtoMinor:      r.ProtoMinor,
+		Header:          r.Header,
+		Body:            r.Body,
+		RemoteAddr:      r.RemoteAddr,
+		ContentLength:   r.ContentLength,
+		Chunked:         r.Chunked,
+		ExpectContinue:  r.ExpectContinue,
+		Close:           r.Close,
+		Upgrade:         r.Upgrade,
+		UpgradeProtocol: r.UpgradeProtocol,
+		head:            r.head,
+		ctx:             ctx,
+		async:           r.async,
+		params:          r.params,
+		nparams:         r.nparams,
+		bodyClaim:       r.bodyClaim,
+	}
+	if len(r.extraParams) > 0 {
+		r2.extraParams = append([]pathParam(nil), r.extraParams...)
+	}
+	// Copy Trailer only when no chunked trailer write can be in flight on the
+	// connection turn (avoiding a data race with chunkStream.feed).
+	if !r.Chunked || r.async == nil || r.async.consumed.Load() {
+		r2.Trailer = r.Trailer
+	}
+	return r2
 }
 
 // RawHead returns the raw request head block (request line + headers, ending in

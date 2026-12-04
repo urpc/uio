@@ -177,7 +177,6 @@ type compressResponseWriter struct {
 	state    compressState
 	status   int
 	buf      []byte
-	avail    [64]byte
 	hijacked bool
 }
 
@@ -210,13 +209,6 @@ func (w *compressResponseWriter) Status() int {
 		return w.status
 	}
 	return w.rw.Status()
-}
-
-func (w *compressResponseWriter) AvailableBuffer() []byte {
-	if w.state == compressPassthrough {
-		return w.rw.AvailableBuffer()
-	}
-	return w.avail[:0]
 }
 
 func (w *compressResponseWriter) WriteHeader(status int) {

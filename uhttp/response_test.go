@@ -135,11 +135,14 @@ func TestResponseWriteShared(t *testing.T) {
 }
 
 func TestResponseHijack(t *testing.T) {
+	secondErr := make(chan error, 1)
 	h := HandlerFunc(func(w ResponseWriter, r *Request) {
 		conn, err := w.Hijack()
 		if err != nil {
 			return
 		}
+		_, err2 := w.Hijack()
+		secondErr <- err2
 		conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nhijack!"))
 		conn.Close()
 	})
@@ -150,6 +153,9 @@ func TestResponseHijack(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != "hijack!" {
 		t.Fatalf("hijack body = %q", body)
+	}
+	if err := <-secondErr; !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("second Hijack err = %v, want ErrUnsupported", err)
 	}
 }
 
@@ -358,6 +364,31 @@ func TestResponseTrailerEmptyMember(t *testing.T) {
 	io.ReadAll(resp.Body)
 	if resp.Trailer.Get("X-Checksum") != "v" {
 		t.Fatalf("trailer = %v", resp.Trailer)
+	}
+}
+
+// Chunked response trailers sanitize CRLF/control bytes and drop non-token keys,
+// matching main response header injection protection.
+func TestResponseTrailerSanitizesCRLF(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.Header().Set("Trailer", "X-Checksum, Bad Key")
+		_, _ = w.WriteString("body")
+		w.Header().Set("X-Checksum", "abc\r\nX-Injected: evil")
+		w.Header().Set("Bad Key", "ignored")
+	})
+	addr := startServer(t, h, Options{})
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	resp := readResp(t, br, "GET")
+	_, _ = io.ReadAll(resp.Body)
+	if got := resp.Trailer.Get("X-Checksum"); got != "abcX-Injected: evil" {
+		t.Fatalf("X-Checksum trailer = %q, want sanitized value", got)
+	}
+	if got := resp.Trailer.Get("X-Injected"); got != "" {
+		t.Fatalf("injected trailer present: %q", got)
+	}
+	if got := resp.Trailer.Get("Bad Key"); got != "" {
+		t.Fatalf("non-token trailer present: %q", got)
 	}
 }
 

@@ -125,3 +125,12 @@ func coarseNowNano() int64 {
 	}
 	return time.Now().UnixNano()
 }
+
+// nowNanoFor returns the cached coarse timestamp when timeout d is at least
+// one second, or a fresh wall-clock timestamp for sub-second timeouts.
+func nowNanoFor(d time.Duration) int64 {
+	if d >= time.Second {
+		return coarseNowNano()
+	}
+	return time.Now().UnixNano()
+}

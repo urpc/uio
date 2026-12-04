@@ -191,8 +191,7 @@ func TestCompressWithMinSizeLevelExclusionsAndStatusEdges(t *testing.T) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write(large)
 		_ = w.Flush()
-		buf := append(w.AvailableBuffer(), "-tail"...)
-		_, _ = w.Write(buf)
+		_, _ = w.Write([]byte("-tail"))
 	})
 	mux.HandleFunc("GET /vary-dedup", func(w uhttp.ResponseWriter, r *uhttp.Request) {
 		w.Header().Set("Vary", "Origin, Accept-Encoding")
@@ -256,7 +255,7 @@ func TestCompressWithMinSizeLevelExclusionsAndStatusEdges(t *testing.T) {
 		t.Fatalf("/early-flush ce=%q len=%d", resp.Header.Get("Content-Encoding"), len(b))
 	}
 
-	// Late flush (>= MinSize) compresses cleanly including AvailableBuffer tail.
+	// Late flush (>= MinSize) compresses cleanly including trailing Write.
 	resp, b = getGzip("/late-flush")
 	if resp.Header.Get("Content-Encoding") != "gzip" {
 		t.Fatalf("/late-flush ce=%q, want gzip", resp.Header.Get("Content-Encoding"))
@@ -493,9 +492,8 @@ func TestCompressPassthroughStatusFlushAndRepeatedWrites(t *testing.T) {
 			t.Errorf("WriteShared(nil) = %d, %v", n, err)
 		}
 		_, _ = w.WriteString("a")
-		// Now in passthrough: exercise AvailableBuffer, WriteString, Flush, SendFile.
-		buf := append(w.AvailableBuffer(), 'b')
-		_, _ = w.Write(buf)
+		// Now in passthrough: exercise Write, WriteString, Flush, SendFile.
+		_, _ = w.Write([]byte("b"))
 		_, _ = w.WriteString("c")
 		_ = w.Flush()
 		f, _ := os.Open(fPath)

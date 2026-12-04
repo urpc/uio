@@ -46,7 +46,7 @@ func AdaptHandler(h http.Handler) Handler {
 }
 
 func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
-	hr := &http.Request{
+	hr := (&http.Request{
 		Method:        r.Method,
 		URL:           adapterURL(r),
 		Proto:         "HTTP/1.1",
@@ -58,7 +58,7 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 		Host:          adapterHost(r),
 		RequestURI:    string(r.URI.Raw),
 		RemoteAddr:    r.RemoteAddr.String(),
-	}
+	}).WithContext(r.Context())
 	r.Header.Range(func(key, value []byte) bool {
 		hr.Header.Add(string(key), string(value))
 		return true

@@ -95,21 +95,6 @@ func TestClosedConnectionStateDoesNotLeakIntoTheNext(t *testing.T) {
 	}
 }
 
-func TestAvailableBufferFormatsTheBody(t *testing.T) {
-	addr := startServer(t, HandlerFunc(func(w ResponseWriter, r *Request) {
-		_, _ = w.Write(strconv.AppendInt(w.AvailableBuffer(), 1234567890, 10))
-	}), Options{})
-	c, br := dial(t, addr)
-	for range 3 {
-		fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-		resp := readResp(t, br, "GET")
-		body, _ := io.ReadAll(resp.Body)
-		if string(body) != "1234567890" {
-			t.Fatalf("body %q", body)
-		}
-	}
-}
-
 // The hijacked connection's state stays with its new driver: closing the
 // server's other connections around it must not hand it to anyone else.
 func TestHijackedConnectionKeepsItsState(t *testing.T) {
