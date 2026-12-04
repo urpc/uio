@@ -63,7 +63,7 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 	c.gate.wmu.Lock()
 	defer c.gate.wmu.Unlock()
 
-	if err := c.gate.waitRoom(0, false); err != nil {
+	if err := c.gate.waitRoom(0, false, 0); err != nil {
 		return 0, err
 	}
 
@@ -75,9 +75,10 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 		step := min(want-total, int64(writeWindow))
 		fallback := false
 		for attempt := range 2 {
-			if err := c.gate.waitRoom(0, false); err != nil {
+			if err := c.gate.waitRoom(0, false, 0); err != nil {
 				return total, err
 			}
+			beforeSeq := c.gate.seq.Load()
 			sent, err := uio.SendFile(c.raw, file, -1, step)
 			total += sent
 			if limit != nil {
@@ -85,7 +86,7 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 			}
 			if err == nil {
 				if sent == 0 {
-					return total, c.gate.waitRoom(0, false)
+					return total, c.gate.waitRoom(0, false, 0)
 				}
 				break
 			}
@@ -96,7 +97,7 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 			// MaxOutboundBuffered, wait once for progress and retry SendFile before
 			// falling back to userspace chunks.
 			if attempt == 0 && sent == 0 && c.raw.OutboundBuffered() > 0 {
-				if werr := c.gate.waitRoom(0, true); werr != nil {
+				if werr := c.gate.waitRoom(0, true, beforeSeq); werr != nil {
 					return total, werr
 				}
 				continue
@@ -110,7 +111,7 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 	}
 	if total >= want {
 		// Wait until the range is mostly on the wire, matching socket semantics.
-		return total, c.gate.waitRoom(0, false)
+		return total, c.gate.waitRoom(0, false, 0)
 	}
 
 	// Fallback for transports where SendFile buffers in userspace and refused
@@ -144,7 +145,7 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 			return total, rerr
 		}
 	}
-	return total, c.gate.waitRoom(0, false)
+	return total, c.gate.waitRoom(0, false, 0)
 }
 
 func fileOf(r io.Reader) (*os.File, *io.LimitedReader) {

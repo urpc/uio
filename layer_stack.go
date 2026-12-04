@@ -1125,9 +1125,17 @@ func (c *stack) reserve(n int) error {
 	}
 	reserved := c.reserved.Add(int64(n))
 	if int64(c.queued())+reserved > int64(c.limit) {
-		c.reserved.Add(-int64(n))
 		if reserved > int64(n) {
+			// Publish reserveRefused before returning our reservation so any
+			// in-flight holder releasing afterward observes it (Dekker pairing
+			// against stack.release).
 			c.reserveRefused.Store(true)
+		}
+		// Any refuser (including one that initially saw reserved == n) whose
+		// rollback brings reserved back to 0 must notify if another concurrent
+		// writer set reserveRefused while this transient reservation was held.
+		if c.reserved.Add(-int64(n)) == 0 && c.writeWatched.Load() && c.reserveRefused.Load() && c.reserveRefused.Swap(false) {
+			c.notifyWrite(0)
 		}
 		if fc, ok := c.socket.(*fdConn); ok {
 			return fc.errOutboundOverflow()

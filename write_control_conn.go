@@ -45,7 +45,11 @@ func (l *layerNode) ensureWriteControl() *writecontrol.Control {
 		return c
 	}
 	inexact := l.stack.firstHeld >= 0 && l.stack.firstHeld <= l.index
-	c := writecontrol.New(inexact)
+	limit := 0
+	if l.isTop() {
+		limit = l.stack.limit
+	}
+	c := writecontrol.NewWithLimit(inexact, limit)
 	if !l.writeControl.CompareAndSwap(nil, c) {
 		c = l.writeControl.Load()
 	}

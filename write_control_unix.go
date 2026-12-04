@@ -24,7 +24,7 @@ func (conn *fdConn) ensureWriteControl() *writecontrol.Control {
 	if c := w.writeControl.Load(); c != nil {
 		return c
 	}
-	c := writecontrol.New(false)
+	c := writecontrol.NewWithLimit(false, conn.payloadLimit())
 	if w.writeControl.CompareAndSwap(nil, c) {
 		return c
 	}

@@ -27,7 +27,8 @@ control report `uio.ErrUnsupported`.
   that expects `net.Conn` (`net/http`, `bufio`, `gRPC`, `drpc`, `database/sql`
   drivers, or blocking protocol handshakes).
 - **Use `Writer`** when reads stay zero-goroutine in `OnRead` callbacks while
-  worker goroutines write large replies with automatic backpressure instead of
+  worker goroutines write large replies or multiplexed RPC frames
+  (`Write` / `WriteOwnedContext`) with automatic backpressure instead of
   handling `uio.ErrOutboundOverflow` manually.
 - **Use `Conn.Detach`** when a connection needs a blocking handshake followed
   by a high-throughput non-blocking relay (e.g. `ubridge.Bridge` with Linux
@@ -140,11 +141,11 @@ combining `utls`, `blockio`, and `ubridge`.
 | Property | Behavior |
 |---|---|
 | Inbound window | Fixed `256 KiB` in pooled `64 KiB` blocks; pauses delivery when full, resumes at `≤128 KiB`, retains `0` blocks when idle |
-| Outbound window | Fixed `512 KiB`; `Write` blocks on backpressure (automatically adapts to smaller `Events.MaxOutboundBuffered` and `umux` 0-window) |
+| Outbound window | `Write` uses a `512 KiB` soft window (adapting to smaller `Events.MaxOutboundBuffered` and `umux` 0-window); `Writer.WriteOwnedContext` submits one `*uio.Buffer` atomically without copying, honors per-caller `ctx` independently, always consumes buffer ownership, and fails fast with `uio.ErrOutboundOverflow` if `buf.Len()` exceeds the transport's static limit (`Events.MaxOutboundBuffered` / `umux` `WindowSize`). Do not mix concurrent multi-chunk `Write` with `WriteOwnedContext` on one `Writer` when frame continuity matters |
 | `Set*Deadline` | Follows `net.Conn`: expiry unblocks pending/future `Read` or `Write` with `os.ErrDeadlineExceeded` **without closing the connection** |
 | `CloseWrite` | Shuts down the local write half; set `uio.Events.AllowHalfOpen = true` if peers continue writing after `io.EOF` |
 | `ReadFrom` | Regular `*os.File` / `*io.LimitedReader` fast-paths through `uio.SendFile` (`sendfile(2)` on plain native streams) and falls back to chunked `Write` on TLS / `umux` / `stdio` / small limits |
-| `ErrOnTurn` | Calling blocking methods (`Read`, `Write`, `ReadFrom`, `Detach`, `Writer.Write`) on the connection's own turn fails immediately with `blockio.ErrOnTurn` |
+| `ErrOnTurn` | Calling blocking methods (`Read`, `Write`, `ReadFrom`, `Detach`, `Writer.Write`, `Writer.WriteOwnedContext`) on the connection's own turn fails immediately with `blockio.ErrOnTurn` |
 
 ---
 

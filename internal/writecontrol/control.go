@@ -9,8 +9,9 @@ import "sync/atomic"
 // protocol window, so they must return promptly and must not block, write to,
 // or close the connection synchronously.
 type Control struct {
-	watchers atomic.Pointer[[]func(int)]
-	inexact  bool
+	watchers      atomic.Pointer[[]func(int)]
+	inexact       bool
+	outboundLimit int // configured static MaxOutboundBuffered (0 when unlimited or dynamic)
 }
 
 // New constructs a write controller. inexact marks a boundary whose path
@@ -20,10 +21,26 @@ func New(inexact bool) *Control {
 	return &Control{inexact: inexact}
 }
 
+// NewWithLimit constructs a write controller that also records the transport's
+// static MaxOutboundBuffered limit (0 when unlimited or dynamic).
+func NewWithLimit(inexact bool, outboundLimit int) *Control {
+	return &Control{inexact: inexact, outboundLimit: max(outboundLimit, 0)}
+}
+
 // Inexact reports whether wire byte counts below this boundary may expand or
 // retransmit held payload before reaching the socket.
 func (c *Control) Inexact() bool {
 	return c != nil && c.inexact
+}
+
+// OutboundLimit returns the transport's configured static outbound cap
+// (such as Events.MaxOutboundBuffered or umux's configured WindowSize),
+// or 0 when no static cap is configured.
+func (c *Control) OutboundLimit() int {
+	if c == nil {
+		return 0
+	}
+	return c.outboundLimit
 }
 
 // Watch registers fn to receive future outbound progress notifications.

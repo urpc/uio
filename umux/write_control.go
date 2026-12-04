@@ -16,7 +16,11 @@ func (st *Stream) streamWriteControl() *writecontrol.Control {
 	if ctrl := st.writeControl.Load(); ctrl != nil {
 		return ctrl
 	}
-	ctrl := writecontrol.New(true)
+	limit := 0
+	if st.sess != nil {
+		limit = st.sess.cfg.WindowSize
+	}
+	ctrl := writecontrol.NewWithLimit(true, limit)
 	if st.writeControl.CompareAndSwap(nil, ctrl) {
 		return ctrl
 	}
