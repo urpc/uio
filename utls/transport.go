@@ -110,7 +110,36 @@ func (t *transport) Write(p []byte) (int, error) {
 			return len(p), nil
 		}
 	}
-	n, err := c.ctx.Lower().Write(p)
+	var n int
+	var err error
+	// !c.inOwnTurn() must stay first: on-turn calls (e.g. TLS alerts or
+	// KeyUpdate replies from c.tls.Read) run without c.writeMu and must never
+	// touch c.directDst or c.directClaimed.
+	if !c.inOwnTurn() && c.directDst != nil && !c.directClaimed {
+		var written int
+		var direct, claimed bool
+		n, written, direct, claimed, err = c.directDst.WriteDirectNoReport(p)
+		if direct {
+			if claimed {
+				c.directClaimed = true
+				c.directWritten = written
+				c.directOverflow = err != nil && errors.Is(err, io.ErrShortWrite)
+			}
+			if err != nil {
+				if errors.Is(err, uio.ErrOutboundOverflow) {
+					c.outPending = append(c.outPending, p[n:]...)
+					c.outHeld.Store(int64(len(c.outPending)))
+					c.outMu.Unlock()
+					return len(p), nil
+				}
+				c.outMu.Unlock()
+				return 0, err
+			}
+			c.outMu.Unlock()
+			return len(p), nil
+		}
+	}
+	n, err = c.ctx.Lower().Write(p)
 	if err != nil {
 		if errors.Is(err, uio.ErrOutboundOverflow) {
 			c.outPending = append(c.outPending, p[n:]...)

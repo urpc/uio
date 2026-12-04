@@ -23,12 +23,11 @@ import (
 )
 
 // chunkStream decodes a chunked request body on the connection's turn into an
-// async handler's window, as the bytes arrive. It is the streaming counterpart
-// of chunkScan (which only tells when a whole buffered body is complete): the
-// handler reads decoded bytes through streamBody while the turn walks the
-// framing, so a body of any length holds only the window. Malformed framing,
-// an oversize body or an oversize trailer section ends the stream with an
-// error the handler's Read reports once the bytes already decoded are read.
+// async handler's window, as the bytes arrive: the handler reads decoded bytes
+// through streamBody while the turn walks the framing, so a body of any length
+// holds only the window. Malformed framing, an oversize body or an oversize
+// trailer section ends the stream with an error the handler's Read reports once
+// the bytes already decoded are read.
 type chunkStream struct {
 	state    chunkState
 	left     int64 // bytes left in the current chunk
@@ -123,7 +122,11 @@ func (d *chunkStream) feed(conn uio.Conn, body *streamBody) (progressed, full bo
 		case chunkTrailer:
 			raw, ok, err := d.line(conn, d.maxTrail)
 			if err != nil {
-				d.err = err
+				if err == ErrChunked {
+					d.err = ErrHeaderTooLarge
+				} else {
+					d.err = err
+				}
 				return
 			}
 			if !ok {

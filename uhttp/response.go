@@ -24,8 +24,10 @@ import (
 	"strconv"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/writecontrol"
 )
 
 // ResponseWriter is the handler's response sink. The first Write (or an
@@ -35,12 +37,11 @@ import (
 type ResponseWriter interface {
 	Header() *Header
 	WriteHeader(status int)
-	// Write sends body bytes. A handler on the Executor waits in it while more
-	// than 1 MiB of its response — or the MaxOutboundBuffered of Events(), when
-	// that is smaller — is queued on the connection, so a slow client paces the
-	// handler; the wait ends with an error once the connection closes, as it
-	// does when WriteTimeout cuts a client that stopped reading. A handler on
-	// the turn, and a deferred response's completer, never wait.
+	// Write sends body bytes. Writes wait while more than 1 MiB of the
+	// response — or the MaxOutboundBuffered of Events(), when that is smaller —
+	// is queued on the connection, so a slow client paces the handler; the wait
+	// ends with an error once the connection closes, as it does when
+	// WriteTimeout cuts a client that stopped reading.
 	Write([]byte) (int, error)
 	WriteString(string) (int, error)
 	// AvailableBuffer returns an empty buffer with room for a short body — a
@@ -53,18 +54,12 @@ type ResponseWriter interface {
 	// SendFile writes a file region, with sendfile(2) on a plain native
 	// socket and lazy pooled chunk streaming on layered or stdio connections;
 	// regular files are admitted whole while the queue is under
-	// MaxOutboundBuffered, and a handler on the Executor waits for room as in
-	// Write. Unsized/synthetic files longer than the queue room stream in
-	// pieces from a handler on the Executor and fail with
-	// uio.ErrOutboundOverflow from the turn or a deferred completer.
+	// MaxOutboundBuffered, and waits for room as in Write. Unsized/synthetic
+	// files longer than the queue room stream in pieces.
 	SendFile(file *os.File, offset, count int64) (int64, error)
-	// WriteShared writes a shared read-only buffer zero-copy. A handler on the
-	// Executor waits in it as in Write.
+	// WriteShared writes a shared read-only buffer zero-copy, waiting for room
+	// as in Write.
 	WriteShared(sb *uio.SharedBuffer) (int, error)
-	// Defer parks this request's response and returns the resume func; see
-	// the responseWriter implementation. nil when the request cannot be
-	// parked.
-	Defer() func()
 	// Hijack takes over the raw connection (Upgrade / CONNECT handoff); the
 	// server stops driving it afterwards.
 	Hijack() (uio.Conn, error)
@@ -75,26 +70,29 @@ type ResponseWriter interface {
 }
 
 type responseWriter struct {
-	conn          uio.Conn
-	req           *Request
-	hc            *httpConn  // owning connection; Defer parks through it
-	gate          *writeGate // an async handler's writes wait here for room; nil on the turn
-	asyncDispatch bool       // true on the Executor path, where Defer is refused
-	deferred      bool       // Defer was called; dispatch parks instead of finishing
-	header        Header
-	status        int
-	wroteHeader   bool
-	chunked       bool
-	hasCL         bool
-	contentLen    int64
-	wrote         int64
-	noBody        bool
-	hijacked      bool
-	interimSent   bool      // a 1xx interim response was sent; final still pending
-	headPending   bool      // head serialized but not yet sent (coalesce with body)
-	buf           []byte    // pooled head serialization buffer
-	vec           [4][]byte // chunk write vector (header, body, CRLF), reused
-	avail         [64]byte  // AvailableBuffer's room
+	conn        uio.Conn
+	direct      writecontrol.DirectSender // non-nil on native sockets and single-layer DirectLayerWriter stacks
+	layered     bool                      // true on layered connections (16 KiB TLS record coalescing)
+	useOwned    bool                      // true on plain stdio connections without DirectSender
+	req         *Request
+	hc          *httpConn  // owning connection
+	gate        *writeGate // outbound backpressure gate
+	header      Header
+	status      int
+	wroteHeader bool
+	chunked     bool
+	hasCL       bool
+	contentLen  int64
+	wrote       int64
+	noBody      bool
+	hijacked    bool
+	interimSent bool        // a 1xx interim response was sent; final still pending
+	headPending bool        // head serialized but not yet sent (coalesce with body)
+	buf         []byte      // active head/chunk serialization buffer
+	baseBuf     []byte      // fallback reusable buffer when ownedBuf is transferred or absent
+	ownedBuf    *uio.Buffer // pooled outbound buffer backing w.buf on off-turn async writes
+	vec         [4][]byte   // chunk write vector (header, body, CRLF), reused
+	avail       [64]byte    // AvailableBuffer's room
 }
 
 // AvailableBuffer hands out room inside the writer: a stack array formatted
@@ -102,22 +100,110 @@ type responseWriter struct {
 // Write, an allocation per response.
 func (w *responseWriter) AvailableBuffer() []byte { return w.avail[:0] }
 
-// flushHead sends the serialized head if it is still pending.
+// asyncCoalesceCap bounds the response bytes coalesced into w.buf before
+// Flush/finish: 4.5 KiB on plain native sockets (where larger bodies use
+// zero-copy WritevDirect) and 16 KiB on layered/stdio sockets (matching one
+// TLS record so headers+body coalesce before encryption).
+const (
+	asyncCoalesceCap        = 4<<10 + 512
+	asyncLayeredCoalesceCap = 16 << 10
+)
+
+func (w *responseWriter) coalesceCap() int {
+	if w.layered || w.direct == nil {
+		return min(asyncLayeredCoalesceCap, w.gate.window)
+	}
+	return min(asyncCoalesceCap, w.gate.window)
+}
+
+func (w *responseWriter) releaseOwned() {
+	if ob := w.ownedBuf; ob != nil {
+		w.ownedBuf = nil
+		w.buf = w.baseBuf[:0]
+		uio.ReleaseBuffer(ob)
+	}
+}
+
+func (w *responseWriter) ensureOwnedCap(need int) {
+	if w.ownedBuf == nil || need <= cap(w.buf) {
+		return
+	}
+	nb := uio.AcquireBuffer(need)
+	dst := nb.AvailableBuffer()[:len(w.buf)]
+	copy(dst, w.buf)
+	uio.ReleaseBuffer(w.ownedBuf)
+	w.ownedBuf = nb
+	w.buf = dst
+}
+
+// writeBuf sends w.buf, using DirectSender on plain native sockets (zero pool
+// churn, zero write-turn hop) or transferring ownedBuf zero-copy via WriteOwned.
+func (w *responseWriter) writeBuf() (int, error) {
+	if w.direct != nil {
+		if n, ok, err := w.direct.WriteDirect(w.buf); ok {
+			return n, err
+		}
+		return w.conn.Write(w.buf)
+	}
+	if ob := w.ownedBuf; ob != nil {
+		w.ownedBuf = nil
+		b := w.buf
+		w.buf = w.baseBuf[:0]
+		if len(b) > 0 && unsafe.SliceData(b) == unsafe.SliceData(ob.AvailableBuffer()) {
+			ob.CommitWrite(len(b))
+			n, err := w.conn.WriteOwned(ob)
+			if errors.Is(err, uio.ErrOutboundOverflow) {
+				uio.ReleaseBuffer(ob)
+			}
+			return n, err
+		}
+		uio.ReleaseBuffer(ob)
+		return w.conn.Write(b)
+	}
+	return w.conn.Write(w.buf)
+}
+
+func (w *responseWriter) writeSlice(p []byte) (int, error) {
+	if w.direct != nil {
+		if n, ok, err := w.direct.WriteDirect(p); ok {
+			return n, err
+		}
+	}
+	return w.conn.Write(p)
+}
+
+func (w *responseWriter) writeVec(vec [][]byte) (int, error) {
+	if w.direct != nil {
+		if n, ok, err := w.direct.WritevDirect(vec); ok {
+			return n, err
+		}
+	}
+	return w.conn.Writev(vec)
+}
+
+// flushHead sends the serialized head (and any coalesced body bytes) if still
+// pending, respecting the async write gate when present.
 func (w *responseWriter) flushHead() error {
 	if !w.headPending {
 		return nil
 	}
+	if w.gate != nil {
+		if err := w.gate.wait(w.conn, len(w.buf)); err != nil {
+			w.releaseOwned()
+			return err
+		}
+	}
 	w.headPending = false
-	_, err := w.conn.Write(w.buf)
+	_, err := w.writeBuf()
 	return err
 }
 
 func (w *responseWriter) reset(conn uio.Conn, req *Request, buf []byte) {
+	w.releaseOwned()
 	w.conn = conn
 	w.req = req
 	w.header.reset()
 	w.status = 0
-	w.deferred = false
 	w.wroteHeader = false
 	w.chunked = false
 	w.hasCL = false
@@ -128,6 +214,7 @@ func (w *responseWriter) reset(conn uio.Conn, req *Request, buf []byte) {
 	w.interimSent = false
 	w.headPending = false
 	w.gate = nil
+	w.baseBuf = buf[:0]
 	w.buf = buf[:0]
 }
 
@@ -175,12 +262,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	if w.noBody {
-		if !w.deferred {
-			if err := w.flushHead(); err != nil {
-				return 0, err
-			}
-		}
-		return len(p), nil // suppress body, report accepted
+		return len(p), nil // suppress body, report accepted; head flushes on Flush/finish
 	}
 	if w.chunked {
 		return w.writeChunk(p)
@@ -188,58 +270,32 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	if w.hasCL && w.wrote+int64(len(p)) > w.contentLen {
 		return 0, ErrContentLength // excess bytes would desync intermediaries
 	}
-	if w.gate != nil {
-		return w.writeGated(p)
+	return w.writeGated(p)
+}
+
+// writeGated sends p in pieces of half the gate's window, each once the
+// connection's output has room for it, the first still sharing a write with a
+// pending head when both fit the window. Small responses stay coalesced in
+// w.buf until Flush, overflow, or finish.
+func (w *responseWriter) writeGated(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
 	}
-	if w.headPending {
-		// Coalesce head + body into one write. Short bodies append straight
-		// into the pooled head buffer (single Write, avoiding Writev loop);
-		// larger bodies stay zero-copy via Writev.
-		if len(p) <= 384 {
-			b := append(w.buf, p...)
-			w.buf = b
-			if w.deferred && w.hasCL && w.wrote+int64(len(p)) == w.contentLen &&
-				w.conn.State()&(uio.StateClosing|uio.StateClosed) == 0 {
-				// Complete fixed-length deferred response: keep headPending so
-				// finalizeDeferred flushes w.buf directly on the connection's
-				// turn once resume() wakes it, skipping the off-turn clone and
-				// write-pool hop. An explicit Flush() still sends immediately.
-				w.wrote += int64(len(p))
-				return len(p), nil
-			}
-			w.headPending = false
-			if _, err := w.conn.Write(b); err != nil {
-				return 0, err
-			}
+	if w.headPending && w.conn.State()&(uio.StateClosing|uio.StateClosed) == 0 {
+		limit := w.coalesceCap()
+		if need := len(w.buf) + len(p); need <= limit {
+			w.ensureOwnedCap(need)
+			w.buf = append(w.buf, p...)
 			w.wrote += int64(len(p))
 			return len(p), nil
 		}
-		w.headPending = false
-		w.vec[0], w.vec[1] = w.buf, p
-		if _, err := w.conn.Writev(w.vec[:2]); err != nil {
-			return 0, err
-		}
-		w.wrote += int64(len(p))
-		return len(p), nil
 	}
-	n, err := w.conn.Write(p)
-	w.wrote += int64(n)
-	return n, err
-}
-
-// writeGated is Write for an async handler: p goes in pieces of half the gate's
-// window, each once the connection's output has room for it, the first still
-// sharing a write with a pending head when both fit the window.
-func (w *responseWriter) writeGated(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
 		piece := p[:min(len(p), w.gate.piece())]
 		if w.headPending {
 			head := len(w.buf)
 			if head+len(piece) > w.gate.window {
-				if err := w.gate.wait(w.conn, head); err != nil {
-					return written, err
-				}
 				if err := w.flushHead(); err != nil {
 					return written, err
 				}
@@ -249,8 +305,22 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 				return written, err
 			}
 			w.headPending = false
+			if len(piece) <= 384 {
+				w.ensureOwnedCap(len(w.buf) + len(piece))
+				w.buf = append(w.buf, piece...)
+				n, err := w.writeBuf()
+				n = max(n-head, 0)
+				written += n
+				w.wrote += int64(n)
+				if err != nil {
+					return written, err
+				}
+				p = p[len(piece):]
+				continue
+			}
 			w.vec[0], w.vec[1] = w.buf, piece
-			n, err := w.conn.Writev(w.vec[:2])
+			n, err := w.writeVec(w.vec[:2])
+			w.releaseOwned()
 			n = max(n-head, 0)
 			written += n
 			w.wrote += int64(n)
@@ -263,7 +333,7 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 		if err := w.gate.wait(w.conn, len(piece)); err != nil {
 			return written, err
 		}
-		n, err := w.conn.Write(piece)
+		n, err := w.writeSlice(piece)
 		written += n
 		w.wrote += int64(n)
 		if err != nil {
@@ -459,15 +529,20 @@ func (w *responseWriter) Hijack() (uio.Conn, error) {
 	if w.wroteHeader {
 		return nil, ErrUnsupported
 	}
-	if w.hc != nil {
-		w.hc.preservePendingHead()
-		w.hc.srv.hasDrivers.Store(true)
-	}
 	w.hijacked = true
-	// The handoff owns the connection now: release uhttp's sticky write deadline
-	// here (not only at finalize) so an async hijack, whose finalize is bypassed
-	// once the driver takes the userdata, cannot be force-closed at WriteTimeout.
-	_ = w.conn.SetWriteDeadline(time.Time{})
+	// The handoff owns the connection now: mark retained, leave Shutdown's
+	// registry, and release uhttp's sticky write deadline here (not only at
+	// finalize) so a driver that replaces userdata immediately (e.g. uws)
+	// neither leaks a registry slot nor gets force-closed at WriteTimeout.
+	if w.hc != nil {
+		w.hc.retained.Store(true)
+		w.hc.srv.hasDrivers.Store(true)
+		w.hc.srv.registry.remove(w.hc)
+		w.hc.releasePoolKey()
+		w.hc.releaseDeadlines()
+	} else {
+		_ = w.conn.SetWriteDeadline(time.Time{})
+	}
 	return w.conn, nil
 }
 
@@ -478,10 +553,6 @@ func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 	if !validToken(s2b(protocol)) {
 		return nil, ErrUnsupported // a protocol token, not a header-injection vector
 	}
-	if w.hc != nil {
-		w.hc.preservePendingHead()
-		w.hc.srv.hasDrivers.Store(true)
-	}
 	buf := w.buf[:0]
 	buf = append(buf, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: "...)
 	buf = append(buf, protocol...)
@@ -490,7 +561,15 @@ func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 		return nil, err
 	}
 	w.hijacked = true
-	_ = w.conn.SetWriteDeadline(time.Time{}) // the handoff owns the connection's timers
+	if w.hc != nil {
+		w.hc.retained.Store(true)
+		w.hc.srv.hasDrivers.Store(true)
+		w.hc.srv.registry.remove(w.hc)
+		w.hc.releasePoolKey()
+		w.hc.releaseDeadlines()
+	} else {
+		_ = w.conn.SetWriteDeadline(time.Time{})
+	}
 	return w.conn, nil
 }
 
@@ -502,6 +581,16 @@ func (w *responseWriter) ensureHeader() error {
 	w.wroteHeader = true
 	if w.status == 0 {
 		w.status = StatusOK
+	}
+	if w.useOwned && w.ownedBuf == nil {
+		// On plain stdio connections without DirectSender, serialize into a
+		// pooled uio.Buffer so off-turn writes hand it to WriteOwned without
+		// CloneBuffer's extra copy. Layered connections (e.g. utls) serialize
+		// into the reusable per-conn baseBuf instead since layerNode.WriteOwned
+		// transforms and releases pooled buffers anyway.
+		ob := uio.AcquireBuffer(512)
+		w.ownedBuf = ob
+		w.buf = ob.AvailableBuffer()[:0]
 	}
 	// Single-pass fast path for the common HTTP/1.1 200 OK keep-alive response
 	// with a body: builds the wire head while validating framing in one walk
@@ -779,6 +868,24 @@ func (w *responseWriter) writeChunk(p []byte) (int, error) {
 	if w.gate == nil {
 		return w.writeChunkFrame(p)
 	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	// Coalesce small chunked writes into w.buf while headPending so the
+	// headers, chunk(s), and final "0\r\n\r\n" flush in a single write.
+	if w.headPending && w.conn.State()&(uio.StateClosing|uio.StateClosed) == 0 {
+		limit := w.coalesceCap()
+		if need := len(w.buf) + len(p) + chunkFraming + 5; need <= limit {
+			w.ensureOwnedCap(need)
+			b := strconv.AppendInt(w.buf, int64(len(p)), 16)
+			b = append(b, crlf...)
+			b = append(b, p...)
+			b = append(b, crlf...)
+			w.buf = b
+			w.wrote += int64(len(p))
+			return len(p), nil
+		}
+	}
 	written := 0
 	maxPiece := max(min(w.gate.piece(), w.gate.window-chunkFraming), 1)
 	for len(p) > 0 {
@@ -786,9 +893,6 @@ func (w *responseWriter) writeChunk(p []byte) (int, error) {
 		if w.headPending {
 			head := len(w.buf)
 			if head+len(piece)+chunkFraming > w.gate.window {
-				if err := w.gate.wait(w.conn, head); err != nil {
-					return written, err
-				}
 				if err := w.flushHead(); err != nil {
 					return written, err
 				}
@@ -815,26 +919,74 @@ func (w *responseWriter) writeChunk(p []byte) (int, error) {
 // chunkFraming bounds a chunk's framing: a hex size line and two CRLFs.
 const chunkFraming = 16 + 2 + 2
 
-// writeChunkFrame writes p as one HTTP chunk (size CRLF data CRLF).
+// writeChunkFrame writes p as one HTTP chunk (size CRLF data CRLF), coalescing
+// a pending response head into the same write when present.
 func (w *responseWriter) writeChunkFrame(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if err := w.flushHead(); err != nil {
-		return 0, err
+	var hdr []byte
+	if w.headPending {
+		w.headPending = false
+		if len(p) <= 384 {
+			w.ensureOwnedCap(len(w.buf) + len(p) + chunkFraming)
+			b := strconv.AppendInt(w.buf, int64(len(p)), 16)
+			b = append(b, crlf...)
+			b = append(b, p...)
+			b = append(b, crlf...)
+			w.buf = b
+			if _, err := w.writeBuf(); err != nil {
+				return 0, err
+			}
+			w.wrote += int64(len(p))
+			return len(p), nil
+		}
+		hdr = strconv.AppendInt(w.buf, int64(len(p)), 16)
+		hdr = append(hdr, crlf...)
+	} else {
+		hdr = strconv.AppendInt(w.buf[:0], int64(len(p)), 16)
+		hdr = append(hdr, crlf...)
 	}
-	hdr := w.buf[:0]
-	hdr = strconv.AppendInt(hdr, int64(len(p)), 16)
-	hdr = append(hdr, crlf...)
 	w.buf = hdr
 	// Send header + body + CRLF as one stream write; the body is not copied
 	// into a frame buffer.
 	w.vec[0], w.vec[1], w.vec[2] = hdr, p, crlf
-	if _, err := w.conn.Writev(w.vec[:3]); err != nil {
+	_, err := w.writeVec(w.vec[:3])
+	w.releaseOwned()
+	if err != nil {
 		return 0, err
 	}
 	w.wrote += int64(len(p))
 	return len(p), nil
+}
+
+// appendChunkTail appends the terminating chunk, any declared trailers, and
+// the final CRLF onto b.
+func (w *responseWriter) appendChunkTail(b []byte) []byte {
+	b = append(b, '0')
+	b = append(b, crlf...)
+	if declared, ok := w.header.Lookup("Trailer"); ok {
+		for len(declared) > 0 {
+			key := declared
+			if k := bytes.IndexByte(declared, ','); k >= 0 {
+				key = declared[:k]
+				declared = declared[k+1:]
+			} else {
+				declared = nil
+			}
+			key = trimOWS(key)
+			if len(key) == 0 {
+				continue
+			}
+			if val, ok := w.header.Lookup(b2s(key)); ok {
+				b = append(b, key...)
+				b = append(b, ':', ' ')
+				b = append(b, val...)
+				b = append(b, crlf...)
+			}
+		}
+	}
+	return append(b, crlf...)
 }
 
 // finish completes the response body framing after the handler returns.
@@ -847,39 +999,34 @@ func (w *responseWriter) finish() error {
 	if err := w.ensureHeader(); err != nil {
 		return err
 	}
-	if err := w.flushHead(); err != nil {
-		return err
+	if w.headPending {
+		// Response head (and any coalesced small body) is still in w.buf:
+		// append the chunked terminator if needed and send in one write.
+		var shortErr error
+		if w.chunked && !w.noBody {
+			if w.ownedBuf != nil {
+				w.ensureOwnedCap(len(w.buf) + 5)
+			}
+			w.buf = w.appendChunkTail(w.buf)
+		} else if w.hasCL && !w.noBody && w.wrote != w.contentLen {
+			shortErr = io.ErrShortWrite
+		}
+		if err := w.flushHead(); err != nil {
+			return err
+		}
+		return shortErr
 	}
 	if w.chunked && !w.noBody {
 		// Terminating chunk + trailers + final CRLF, built in the reused head
-		// buffer (no alloc). Trailers are the keys the handler declared in the
-		// Trailer header and set (via Header) after the body began.
-		tail := w.buf[:0]
-		tail = append(tail, '0')
-		tail = append(tail, crlf...)
-		if declared, ok := w.header.Lookup("Trailer"); ok {
-			for len(declared) > 0 {
-				key := declared
-				if k := bytes.IndexByte(declared, ','); k >= 0 {
-					key = declared[:k]
-					declared = declared[k+1:]
-				} else {
-					declared = nil
-				}
-				key = trimOWS(key)
-				if len(key) == 0 {
-					continue
-				}
-				if val, ok := w.header.Lookup(b2s(key)); ok {
-					tail = append(tail, key...)
-					tail = append(tail, ':', ' ')
-					tail = append(tail, val...)
-					tail = append(tail, crlf...)
-				}
+		// buffer (no alloc). Wait on the write gate so tight MaxOutboundBuffered
+		// bounds do not reject the terminator with ErrOutboundOverflow.
+		tail := w.appendChunkTail(w.buf[:0])
+		if w.gate != nil {
+			if err := w.gate.wait(w.conn, len(tail)); err != nil {
+				return err
 			}
 		}
-		tail = append(tail, crlf...)
-		_, err := w.conn.Write(tail)
+		_, err := w.writeSlice(tail)
 		w.buf = tail
 		return err
 	}
@@ -937,31 +1084,4 @@ func cachedDateOK() string {
 		return s.okDate
 	}
 	return loadCachedDate().okDate
-}
-
-// Defer parks this request's response: the handler returns at once, the
-// connection's turn ends, and no execution context is held for the pending
-// request — the state to finish it later is all that remains. The handler (or
-// whatever completes on its behalf — a timer, a database callback) later
-// writes the response through w from any goroutine — the writes queue on the
-// connection, they do not need the turn — and then calls the returned resume
-// func exactly once; keep-alive continues after the response flushes, and the
-// write deadline bounds the flush as for any response.
-//
-// Defer returns nil when the request cannot be parked: after the first write,
-// on a hijacked connection, on a chunked request, or on an async-dispatched
-// handler (Options.Executor); a handler must check and fall back to writing
-// inline. Only one Defer per request.
-func (w *responseWriter) Defer() func() {
-	if w.wroteHeader || w.hijacked || w.deferred || w.asyncDispatch || w.hc == nil ||
-		w.req == nil || w.req.Chunked {
-		return nil
-	}
-	w.deferred = true
-	// The resume func may run after the connection closed.
-	w.hc.retained = true
-	if w.hc.resumeFn == nil {
-		w.hc.resumeFn = w.hc.deferResume
-	}
-	return w.hc.resumeFn
 }

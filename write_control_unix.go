@@ -3,9 +3,12 @@
 package uio
 
 import (
+	"errors"
+	"io"
 	"net"
 
 	"github.com/urpc/uio/internal/bytebuf"
+	"github.com/urpc/uio/internal/socket"
 	"github.com/urpc/uio/internal/writecontrol"
 )
 
@@ -169,4 +172,234 @@ func (conn *fdConn) notifyWriteSpace() {
 			ctrl.Notify(0)
 		}
 	}
+}
+
+type unixDirectSender struct {
+	*fdConn
+}
+
+var (
+	_ writecontrol.DirectSender = unixDirectSender{}
+	_ writecontrol.DirectSocket = unixDirectSender{}
+)
+
+func (conn *fdConn) connDirectSender() writecontrol.DirectSender {
+	if conn == nil {
+		return nil
+	}
+	return unixDirectSender{conn}
+}
+
+func directSocketOf(c Conn) writecontrol.DirectSocket {
+	if conn, ok := c.(*fdConn); ok && conn != nil {
+		return unixDirectSender{conn}
+	}
+	return nil
+}
+
+func (conn *fdConn) directSendClosed() bool {
+	return conn.outputClosed() || conn.events().closing.Load() || conn.loop.stopping.Load()
+}
+
+// acquireDirectSend runs the shared eligibility, shutdown, budget, loop-IO,
+// and write-claim checks for off-turn direct sends. When ok is true, the caller
+// holds both loop.acquireIO() and the write claim and must release both.
+func (conn *fdConn) acquireDirectSend(total int) (ok bool, direct bool, err error) {
+	if conn.isDatagram() || conn.directOwner() || conn.loop == nil {
+		return false, false, nil
+	}
+	if conn.directSendClosed() {
+		return false, true, net.ErrClosed
+	}
+	if limit := conn.payloadLimit(); limit > 0 && total > limit {
+		return false, true, conn.errOutboundOverflow()
+	}
+	if threshold := conn.events().WriteBufferedThreshold; threshold > 0 && total < threshold {
+		return false, false, nil
+	}
+	if !conn.outboundEmpty() ||
+		conn.writeState.Load()&(writeOwnerFlag|writeBlockedFlag|writeFailedFlag|writeOpenedFlag) != writeOpenedFlag {
+		return false, false, nil
+	}
+	if !conn.loop.acquireIO() {
+		return false, false, nil
+	}
+	if !conn.claimDirectSend() {
+		conn.loop.releaseIO()
+		return false, false, nil
+	}
+	if conn.directSendClosed() || conn.writeFailed() {
+		conn.releaseWriteAndKick()
+		conn.loop.releaseIO()
+		return false, true, net.ErrClosed
+	}
+	return true, true, nil
+}
+
+// WriteDirect sends data straight to the socket from outside the connection's
+// turn when the outbound queue is empty and the write claim is free, reporting
+// OnBytesWritten inline under the write claim (never overlapping another report
+// or OnClose). Callers must guarantee they hold no lock taken by OnBytesWritten.
+func (s unixDirectSender) WriteDirect(data []byte) (int, bool, error) {
+	n, written, direct, claimed, err := s.WriteDirectNoReport(data)
+	if claimed {
+		s.FinishDirectReport(written, err != nil && errors.Is(err, io.ErrShortWrite))
+	}
+	return n, direct, err
+}
+
+// WriteDirectNoReport sends data straight to the socket from outside the
+// connection's turn while deferring OnBytesWritten. When claimed is true, the
+// write claim and loop I/O hold remain held and the caller MUST invoke
+// FinishDirectReport(written, errors.Is(err, io.ErrShortWrite)) after releasing
+// any locks that OnBytesWritten might acquire.
+func (s unixDirectSender) WriteDirectNoReport(data []byte) (int, int, bool, bool, error) {
+	if len(data) == 0 {
+		return 0, 0, true, false, nil
+	}
+	conn := s.fdConn
+	ok, direct, err := conn.acquireDirectSend(len(data))
+	if !ok {
+		return 0, 0, direct, false, err
+	}
+
+	written, err := socket.Send(int(conn.fd), data)
+	if written < 0 {
+		written = 0
+	}
+	if err != nil {
+		if isWouldBlock(err) {
+			written, err = 0, nil
+		} else {
+			conn.failDirectWrite(err)
+			conn.releaseWriteAndKick()
+			conn.loop.releaseIO()
+			return written, 0, true, false, err
+		}
+	}
+	if written == len(data) {
+		if conn.callbacks().onBytesWritten != nil || conn.hasWriteControl() {
+			return written, written, true, true, nil
+		}
+		conn.releaseWriteAndKick()
+		conn.loop.releaseIO()
+		return written, 0, true, false, nil
+	}
+	remaining := data[written:]
+	if !conn.reservePending(int64(len(remaining))) {
+		if written == 0 {
+			conn.releaseWriteAndKick()
+			conn.loop.releaseIO()
+			return 0, 0, true, false, conn.errOutboundOverflow()
+		}
+		if conn.callbacks().onBytesWritten != nil || conn.hasWriteControl() {
+			return written, written, true, true, io.ErrShortWrite
+		}
+		conn.failDirectWrite(ErrOutboundOverflow)
+		conn.releaseWriteAndKick()
+		conn.loop.releaseIO()
+		return written, 0, true, false, io.ErrShortWrite
+	}
+	conn.queueDirectSuffix(bytebuf.CloneBuffer(remaining))
+	if written == 0 {
+		if hook := testHookDirectSendRefused; hook != nil {
+			hook(conn)
+		}
+		// Off-turn EAGAIN can race with a concurrent poller writable edge:
+		// markWriteBlocked consumes writeEdgeFlag instead of masking it so
+		// releaseWriteAndKick starts a write turn instead of stalling.
+		_ = conn.markWriteBlocked()
+	}
+	if written > 0 && (conn.callbacks().onBytesWritten != nil || conn.hasWriteControl()) {
+		return len(data), written, true, true, nil
+	}
+	conn.releaseWriteAndKick()
+	conn.loop.releaseIO()
+	return len(data), 0, true, false, nil
+}
+
+// FinishDirectReport completes a claimed WriteDirectNoReport by reporting
+// written bytes under the write claim, closing on partial overflow if flagged,
+// and releasing the write claim and loop I/O hold (even if OnBytesWritten
+// panics and is recovered).
+func (s unixDirectSender) FinishDirectReport(written int, overflow bool) {
+	conn := s.fdConn
+	defer func() {
+		if overflow {
+			conn.failDirectWrite(ErrOutboundOverflow)
+		}
+		conn.releaseWriteAndKick()
+		conn.loop.releaseIO()
+	}()
+	if written > 0 {
+		conn.events().onSocketBytesWrite(conn, written)
+	}
+}
+
+// WritevDirect mirrors WriteDirect for scatter/gather vectors.
+func (s unixDirectSender) WritevDirect(vec [][]byte) (int, bool, error) {
+	total := 0
+	for _, segment := range vec {
+		if len(segment) > int(^uint(0)>>1)-total {
+			return 0, true, s.fdConn.errOutboundOverflow()
+		}
+		total += len(segment)
+	}
+	if total == 0 {
+		return 0, true, nil
+	}
+	conn := s.fdConn
+	ok, direct, err := conn.acquireDirectSend(total)
+	if !ok {
+		return 0, direct, err
+	}
+
+	written, err := socket.Writev(int(conn.fd), vec)
+	if written < 0 {
+		written = 0
+	}
+	if err != nil {
+		if isWouldBlock(err) {
+			written, err = 0, nil
+		} else {
+			conn.failDirectWrite(err)
+			conn.releaseWriteAndKick()
+			conn.loop.releaseIO()
+			return written, true, err
+		}
+	}
+	if written == total {
+		if conn.callbacks().onBytesWritten != nil || conn.hasWriteControl() {
+			s.FinishDirectReport(written, false)
+			return written, true, nil
+		}
+		conn.releaseWriteAndKick()
+		conn.loop.releaseIO()
+		return written, true, nil
+	}
+	remaining := total - written
+	if !conn.reservePending(int64(remaining)) {
+		if written == 0 {
+			conn.releaseWriteAndKick()
+			conn.loop.releaseIO()
+			return 0, true, conn.errOutboundOverflow()
+		}
+		s.FinishDirectReport(written, true)
+		return written, true, io.ErrShortWrite
+	}
+	owned := bytebuf.CloneBuffersFrom(vec, written, remaining)
+	conn.queueDirectSuffix(owned)
+	if written == 0 {
+		if hook := testHookDirectSendRefused; hook != nil {
+			hook(conn)
+		}
+		_ = conn.markWriteBlocked()
+	}
+	if written > 0 && (conn.callbacks().onBytesWritten != nil || conn.hasWriteControl()) {
+		s.FinishDirectReport(written, false)
+		return total, true, nil
+	}
+	conn.releaseWriteAndKick()
+	conn.loop.releaseIO()
+	return total, true, nil
 }

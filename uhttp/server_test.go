@@ -19,6 +19,7 @@ package uhttp
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -86,7 +87,20 @@ func readResp(t *testing.T, br *bufio.Reader, method string) *http.Response {
 
 func echoHandler() Handler {
 	return HandlerFunc(func(w ResponseWriter, r *Request) {
-		body, _ := io.ReadAll(r.Body)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			switch {
+			case errors.Is(err, ErrBodyTooLarge):
+				w.WriteHeader(StatusContentTooLarge)
+			case errors.Is(err, ErrHeaderTooLarge):
+				w.WriteHeader(StatusHeaderTooLarge)
+			case errors.Is(err, ErrBodyTimeout):
+				w.WriteHeader(StatusRequestTimeout)
+			default:
+				w.WriteHeader(StatusBadRequest)
+			}
+			return
+		}
 		w.Header().Set("X-Method", r.Method)
 		w.Header().Set("X-Path", string(r.URI.Path))
 		if len(body) > 0 {

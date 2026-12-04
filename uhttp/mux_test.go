@@ -34,7 +34,6 @@ func (r *muxRecorder) WriteHeader(code int)      { if r.status == 0 { r.status =
 func (r *muxRecorder) Status() int               { return r.status }
 func (r *muxRecorder) Flush() error              { return nil }
 func (r *muxRecorder) AvailableBuffer() []byte   { return r.avail[:0] }
-func (r *muxRecorder) Defer() func()             { return nil }
 func (r *muxRecorder) Hijack() (uio.Conn, error) { return nil, ErrUnsupported }
 func (r *muxRecorder) SwitchProtocols(string) (uio.Conn, error) {
 	return nil, ErrUnsupported

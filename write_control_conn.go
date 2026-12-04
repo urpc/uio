@@ -15,6 +15,13 @@ func (writeControlGetter) GetWriteControl(source any) *writecontrol.Control {
 	return nil
 }
 
+func (writeControlGetter) GetDirectSender(source any) writecontrol.DirectSender {
+	if boundary, ok := source.(interface{ connDirectSender() writecontrol.DirectSender }); ok {
+		return boundary.connDirectSender()
+	}
+	return nil
+}
+
 func (conn *fdConn) connWriteControl() *writecontrol.Control {
 	if conn == nil {
 		return nil

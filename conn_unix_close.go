@@ -257,8 +257,9 @@ func (conn *fdConn) closeGracefully(cause error) error {
 	}
 	conn.setDeferredCloseLocked(cause)
 	pending := conn.pending.Load()
+	ownerBusy := conn.writeState.Load()&writeOwnerFlag != 0
 	conn.submitMu.Unlock()
-	if pending == 0 {
+	if pending == 0 && !ownerBusy {
 		conn.escalateDrain()
 		return nil
 	}

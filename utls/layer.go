@@ -199,5 +199,7 @@ func ClientLayer(opts LayerOptions) uio.Layer {
 
 // Attach starts TLS on one connection.
 func (m *tlsLayer) Attach(ctx uio.LayerContext) uio.LayerHandler {
-	return &conn{tlsLayer: m, ctx: ctx}
+	c := &conn{tlsLayer: m, ctx: ctx}
+	c.turnCheck, _ = ctx.(interface{ DeferTurnFlush() bool })
+	return c
 }

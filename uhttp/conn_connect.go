@@ -33,25 +33,12 @@ import (
 func (hc *httpConn) handleConnect() error {
 	dial := hc.srv.opts.ConnectDial
 	if dial == nil {
-		hc.rw.reset(hc.conn, &hc.req, hc.respBuf)
-		hc.rw.hc = hc
-		hc.rw.WriteHeader(StatusNotImplemented)
-		_, _ = hc.rw.WriteString("CONNECT not supported\n")
-		_ = hc.rw.finish()
-		hc.closed = true
-		_ = hc.conn.Close()
+		hc.replyErrorBody(StatusNotImplemented, "CONNECT not supported\n")
 		return nil
 	}
 	target := string(hc.req.URI.Host)
 	if !validConnectAuthority(target) {
-		hc.rw.reset(hc.conn, &hc.req, hc.respBuf)
-		hc.rw.hc = hc
-		hc.rw.asyncDispatch = false
-		hc.rw.WriteHeader(StatusBadRequest)
-		_, _ = hc.rw.WriteString("invalid CONNECT authority\n")
-		_ = hc.rw.finish()
-		hc.closed = true
-		_ = hc.conn.Close()
+		hc.replyErrorBody(StatusBadRequest, "invalid CONNECT authority\n")
 		return nil
 	}
 	conn := hc.conn

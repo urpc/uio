@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/writecontrol"
 )
 
 // conn is TLS on one connection. Everything but the writes runs on the
@@ -69,9 +70,17 @@ type conn struct {
 	readEnded       bool        // turn-owned: the peer's close_notify or a read failure
 	lowerEnded      bool        // turn-owned: the stream below ended; read below reports io.EOF
 
-	// writeMu serializes OnWrite and OnWritev so multi-record vectored writes
-	// cannot interleave with concurrent writers.
-	writeMu sync.Mutex
+	// writeMu serializes OnWrite, OnWritev, and OnWriteDirect so multi-record
+	// writes cannot interleave with concurrent writers. The direct* fields
+	// below are touched only by opt-in off-turn OnWriteDirect under writeMu
+	// (and transport.Write when !c.inOwnTurn()) so OnBytesWritten runs after
+	// writeMu and layerNode.leave have both released.
+	writeMu        sync.Mutex
+	turnCheck      interface{ DeferTurnFlush() bool }
+	directDst      writecontrol.DirectSocket
+	directClaimed  bool
+	directWritten  int
+	directOverflow bool
 
 	// outMu and outPending stage encrypted TLS records when a windowed lower
 	// layer (such as ukcp) transiently returns uio.ErrOutboundOverflow, keeping
@@ -82,10 +91,11 @@ type conn struct {
 }
 
 var (
-	_ uio.LayerHandler   = (*conn)(nil)
-	_ uio.CloseWriter    = (*conn)(nil)
-	_ uio.LayerCloser    = (*conn)(nil)
-	_ uio.OutboundHolder = (*conn)(nil)
+	_ uio.LayerHandler             = (*conn)(nil)
+	_ uio.CloseWriter              = (*conn)(nil)
+	_ uio.LayerCloser              = (*conn)(nil)
+	_ uio.OutboundHolder           = (*conn)(nil)
+	_ writecontrol.DirectLayerWriter = (*conn)(nil)
 	_ interface {
 		OnWritev(uio.LayerContext, [][]byte) (int, error)
 	} = (*conn)(nil)
@@ -361,19 +371,16 @@ func (c *conn) OnWrite(_ uio.LayerContext, p []byte) (int, error) {
 		return 0, err
 	}
 	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	if c.outHeld.Load() > 0 {
 		if err := c.flushOutPending(); err != nil {
-			c.writeMu.Unlock()
 			return 0, err
 		}
 		if c.outHeld.Load() > 0 {
-			c.writeMu.Unlock()
 			return 0, uio.ErrOutboundOverflow
 		}
 	}
-	n, err := engine.Write(p)
-	c.writeMu.Unlock()
-	return n, err
+	return engine.Write(p)
 }
 
 // OnWritev encrypts a vectored write without copying large trailing payloads:
@@ -393,13 +400,12 @@ func (c *conn) OnWritev(_ uio.LayerContext, vec [][]byte) (int, error) {
 		return 0, nil
 	}
 	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
 	if c.outHeld.Load() > 0 {
 		if err := c.flushOutPending(); err != nil {
-			c.writeMu.Unlock()
 			return 0, err
 		}
 		if c.outHeld.Load() > 0 {
-			c.writeMu.Unlock()
 			return 0, uio.ErrOutboundOverflow
 		}
 	}
@@ -407,18 +413,16 @@ func (c *conn) OnWritev(_ uio.LayerContext, vec [][]byte) (int, error) {
 		buf   *uio.Buffer
 		dst   []byte
 		total int
+		werr  error
 	)
 	for _, seg := range vec {
 		for len(seg) > 0 {
 			if len(dst) == 0 && len(seg) >= readBufferSize {
-				n, werr := engine.Write(seg)
+				var n int
+				n, werr = engine.Write(seg)
 				total += n
 				if werr != nil {
-					if buf != nil {
-						uio.ReleaseBuffer(buf)
-					}
-					c.writeMu.Unlock()
-					return total, werr
+					goto done
 				}
 				break
 			}
@@ -433,30 +437,94 @@ func (c *conn) OnWritev(_ uio.LayerContext, vec [][]byte) (int, error) {
 			}
 			dst = append(dst, seg[:room]...)
 			seg = seg[room:]
-			n, werr := engine.Write(dst)
+			var n int
+			n, werr = engine.Write(dst)
 			total += n
 			dst = dst[:0]
 			if werr != nil {
-				uio.ReleaseBuffer(buf)
-				c.writeMu.Unlock()
-				return total, werr
+				goto done
 			}
 		}
 	}
 	if len(dst) > 0 {
-		n, werr := engine.Write(dst)
+		var n int
+		n, werr = engine.Write(dst)
 		total += n
-		if werr != nil {
-			uio.ReleaseBuffer(buf)
-			c.writeMu.Unlock()
-			return total, werr
-		}
 	}
+done:
 	if buf != nil {
 		uio.ReleaseBuffer(buf)
 	}
-	c.writeMu.Unlock()
-	return total, nil
+	return total, werr
+}
+
+// OnWriteDirect implements writecontrol.DirectLayerWriter for opt-in off-turn
+// single-record writes (<= 16 KiB): encrypts under writeMu and sends straight
+// to dst without running OnBytesWritten yet, returning the pending report so
+// layerNode calls leave() before FinishDirectReport.
+func (c *conn) OnWriteDirect(p []byte, dst writecontrol.DirectSocket) (n int, written int, direct bool, claimed bool, overflow bool, err error) {
+	if dst == nil || c.turnCheck == nil || c.inOwnTurn() || len(p) > readBufferSize {
+		return 0, 0, false, false, false, nil
+	}
+	engine, err := c.engine()
+	if err != nil {
+		return 0, 0, true, false, false, err
+	}
+	c.writeMu.Lock()
+	if c.outHeld.Load() > 0 {
+		c.writeMu.Unlock()
+		return 0, 0, false, false, false, nil
+	}
+	c.directDst = dst
+	c.directClaimed = false
+	c.directWritten = 0
+	c.directOverflow = false
+	panicked := true
+	defer func() {
+		c.directDst = nil
+		cl, wr, ov := c.directClaimed, c.directWritten, c.directOverflow
+		c.directClaimed, c.directWritten, c.directOverflow = false, 0, false
+		c.writeMu.Unlock()
+		if panicked {
+			if cl {
+				dst.FinishDirectReport(wr, ov)
+			}
+			return
+		}
+		claimed, written, overflow = cl, wr, ov
+	}()
+	n, err = engine.Write(p)
+	panicked = false
+	return n, 0, true, false, false, err
+}
+
+// OnWritevDirect coalesces a small vectored write (<= 16 KiB) into a single
+// TLS record and delegates to OnWriteDirect. Larger vectors fall back to
+// regular OnWritev so writeOwnerFlag is never held across multi-record writes.
+func (c *conn) OnWritevDirect(vec [][]byte, dst writecontrol.DirectSocket) (int, int, bool, bool, bool, error) {
+	if dst == nil || c.turnCheck == nil || c.inOwnTurn() {
+		return 0, 0, false, false, false, nil
+	}
+	if len(vec) == 1 {
+		return c.OnWriteDirect(vec[0], dst)
+	}
+	total := 0
+	for _, seg := range vec {
+		total += len(seg)
+		if total > readBufferSize {
+			return 0, 0, false, false, false, nil
+		}
+	}
+	if total == 0 {
+		return 0, 0, true, false, false, nil
+	}
+	buf := uio.AcquireBuffer(total)
+	defer uio.ReleaseBuffer(buf)
+	joined := buf.AvailableBuffer()[:0]
+	for _, seg := range vec {
+		joined = append(joined, seg...)
+	}
+	return c.OnWriteDirect(joined, dst)
 }
 
 // OnClosing sends the peer close_notify, once what was accepted has left, as
@@ -525,6 +593,10 @@ func (c *conn) transportShutdown() {
 
 func (c *conn) isGone() bool {
 	return c.ended.Load() || c.transportClosed.Load()
+}
+
+func (c *conn) inOwnTurn() bool {
+	return c.turnCheck != nil && c.turnCheck.DeferTurnFlush()
 }
 
 func (c *conn) stagingBound() int {

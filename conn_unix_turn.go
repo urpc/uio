@@ -350,8 +350,9 @@ func (conn *fdConn) runIOTask() {
 			conn.kickWriter()
 		}
 		if conn.close.isDraining() {
-			if conn.pending.Load() == 0 {
-				// The turn drained a graceful close's queue itself.
+			if conn.pending.Load() == 0 && conn.writeState.Load()&writeOwnerFlag == 0 {
+				// The turn drained a graceful close's queue itself and no
+				// off-turn direct sender holds the write claim mid-send.
 				conn.escalateDrain()
 			} else {
 				conn.ensureDrainTimer()

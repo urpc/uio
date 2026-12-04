@@ -24,9 +24,9 @@ import (
 	"github.com/urpc/uio"
 )
 
-// Handler is the native zero-allocation request handler. By default it runs on
-// the connection's turn and must return promptly, as a slow handler blocks the
-// turn; Options.Executor runs handlers off the turn instead.
+// Handler is the native zero-allocation request handler. Each request runs
+// asynchronously on the server's Executor (defaulting to uio's elastic sharded
+// worker pool), so handlers may block safely without stalling the event loop.
 type Handler interface {
 	ServeHTTP(w ResponseWriter, r *Request)
 }
@@ -41,23 +41,20 @@ func (f HandlerFunc) ServeHTTP(w ResponseWriter, r *Request) { f(w, r) }
 type Options struct {
 	Handler Handler // request handler; adapt a net/http.Handler with AdaptHandler
 
-	// Executor schedules handlers off the connection turn. When set, each
-	// request's handler runs as a task on it (async), so a handler may block. A
-	// body larger than 256 KiB, and any chunked body, streams to it as it
-	// arrives, through a bounded window whose filling pauses the connection's
+	// Executor schedules handlers off the connection turn. When nil, a shared
+	// uio.NewExecutor(0) is used so handlers may always block safely. A body
+	// larger than 256 KiB, and any chunked body, streams to the handler as it
+	// arrives through a bounded window whose filling pauses the connection's
 	// input, and its writes wait while more than 1 MiB of its response — or a
-	// smaller MaxOutboundBuffered — is queued; responses stay
-	// in request order per connection. When nil, handlers run inline on the
-	// turn (the sync fast path, which buffers a bounded body whole before
-	// dispatch). Use uio.NewExecutor for uio's own elastic, affinity-aware
-	// scheduling.
+	// smaller MaxOutboundBuffered — is queued; responses stay in request order
+	// per connection. Set a custom uio.Executor (e.g. a dedicated pool) to
+	// override the default scheduler.
 	Executor uio.Executor
 
-	// Limits (zero uses the default). A body handled inline is buffered whole
-	// before dispatch, so MaxBodyBytes bounds its memory too. A body streamed
-	// to an async handler needs only the window: a full window pauses the
-	// connection's input, and a layered stack stops pulling while the handler
-	// is paused, so the bound holds over TLS as well.
+	// Limits (zero uses the default). A body within the 256 KiB stream window
+	// arrives whole before dispatch; a larger or chunked body streams through
+	// the window, whose filling pauses the connection's input (and stops a
+	// layered stack from pulling), so memory stays bounded over TLS as well.
 	MaxHeaderBytes int   // head section size cap, and a chunked body's trailer section's; default 64 KiB
 	MaxHeaderCount int   // header field count cap; default 100
 	MaxBodyBytes   int64 // request body cap; default 8 MiB

@@ -25,6 +25,45 @@ type TurnReserver interface {
 	CommitTurnWrite(n int)
 }
 
+// DirectSender lets an opt-in sibling package (such as uhttp) send straight to
+// a native socket from outside the connection's turn when the outbound queue is
+// empty and the write claim is free, avoiding the write-turn scheduler hop.
+// When direct is false, nothing was sent or queued and the caller falls back to
+// Conn.Write / Writev.
+//
+// Callers of DirectSender MUST hold no lock that Observer.OnBytesWritten or a
+// writecontrol.Watch callback might acquire: OnBytesWritten runs inline under
+// the write claim before returning (after any layer accounting has released).
+type DirectSender interface {
+	WriteDirect(p []byte) (n int, direct bool, err error)
+	WritevDirect(vec [][]byte) (n int, direct bool, err error)
+}
+
+// DirectSocket is the socket-level half of DirectSender handed by a single-layer
+// stack to a bottom DirectLayerWriter so the layer can release its internal
+// write lock and the stack can release its accounting before FinishDirectReport
+// runs OnBytesWritten.
+type DirectSocket interface {
+	WriteDirectNoReport(p []byte) (n int, written int, direct bool, claimed bool, err error)
+	FinishDirectReport(written int, overflow bool)
+}
+
+// DirectLayerWriter is an optional capability implemented by a bottom
+// LayerHandler (such as utls) to accelerate opt-in DirectSender writes without
+// running OnBytesWritten inline on regular Conn.Write / Conn.Writev calls.
+// Implementations MUST release all internal locks before returning.
+type DirectLayerWriter interface {
+	OnWriteDirect(p []byte, dst DirectSocket) (n int, written int, direct bool, claimed bool, overflow bool, err error)
+	OnWritevDirect(vec [][]byte, dst DirectSocket) (n int, written int, direct bool, claimed bool, overflow bool, err error)
+}
+
+// DirectGetter is optionally implemented by an Access getter to expose
+// DirectSender through the existing zero-sized Access boundary without adding
+// exported methods to Conn implementations.
+type DirectGetter interface {
+	GetDirectSender(source any) DirectSender
+}
+
 // Access exposes only a package-private capability. Embedding this zero-sized
 // value first in a connection preserves its layout and lets sibling packages
 // subscribe to outbound progress without adding public methods. The original
@@ -37,10 +76,27 @@ func (Access[T]) writeControlBoundary(source any) *Control {
 	return getter.GetWriteControl(source)
 }
 
+func (Access[T]) directSenderBoundary(source any) DirectSender {
+	var getter T
+	if dg, ok := any(getter).(DirectGetter); ok {
+		return dg.GetDirectSender(source)
+	}
+	return nil
+}
+
 // ControlOf resolves source's shared write control, or nil if unsupported.
 func ControlOf(source any) *Control {
 	if access, ok := source.(interface{ writeControlBoundary(any) *Control }); ok {
 		return access.writeControlBoundary(source)
+	}
+	return nil
+}
+
+// DirectSenderOf resolves source's opt-in off-turn DirectSender capability, or
+// nil when unsupported (e.g. stdio backend or multi-layer stacks).
+func DirectSenderOf(source any) DirectSender {
+	if access, ok := source.(interface{ directSenderBoundary(any) DirectSender }); ok {
+		return access.directSenderBoundary(source)
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"github.com/urpc/uio/internal/bytebuf"
 	"github.com/urpc/uio/internal/socket"
+	"github.com/urpc/uio/internal/writecontrol"
 	"golang.org/x/sys/unix"
 	"io"
 	"net"
@@ -1394,4 +1395,317 @@ func TestBorrowTurnWriteBoundsConcurrentOutsideWriteAndDropScratch(t *testing.T)
 		t.Fatalf("conn.pending after uncommitted dropScratch = %d, want 0", got)
 	}
 	conn.ioOwner.Store(0)
+}
+
+func TestDirectSenderWriteAndCloseOrder(t *testing.T) {
+	var (
+		closed        atomic.Bool
+		afterClose    atomic.Bool
+		inBytesReport atomic.Int32
+		overlapped    atomic.Bool
+		totalReported atomic.Int64
+		onTurnDirect  atomic.Bool
+	)
+	connCh := make(chan Conn, 1)
+	closeCh := make(chan struct{})
+	started := make(chan struct{})
+	var (
+		ln        Listener
+		listenErr error
+	)
+	ev := &Events{
+		MaxOutboundBuffered: 1 << 20,
+		Hooks: FuncHandler{
+			Start: func(e *Events) {
+				ln, listenErr = e.Listen("tcp://127.0.0.1:0")
+				close(started)
+			},
+		},
+		Handler: FuncHandler{
+			Open: func(c Conn) {
+				if ds := writecontrol.DirectSenderOf(c); ds != nil {
+					// On-turn calls must decline direct send (direct=false).
+					_, direct, _ := ds.WriteDirect([]byte("x"))
+					onTurnDirect.Store(direct)
+				}
+				connCh <- c
+			},
+			Close: func(Conn, error) {
+				closed.Store(true)
+				close(closeCh)
+			},
+		},
+		Observer: FuncHandler{
+			BytesWritten: func(_ Conn, n int) {
+				if inBytesReport.Add(1) > 1 {
+					overlapped.Store(true)
+				}
+				if closed.Load() {
+					afterClose.Store(true)
+				}
+				totalReported.Add(int64(n))
+				inBytesReport.Add(-1)
+			},
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- ev.Serve() }()
+	t.Cleanup(func() {
+		_ = ev.Close(nil)
+		<-done
+	})
+	<-started
+	if listenErr != nil {
+		t.Fatal(listenErr)
+	}
+	defer ln.Close()
+
+	peer, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+
+	c := <-connCh
+	if onTurnDirect.Load() {
+		t.Fatal("WriteDirect must return direct=false when called on connection turn")
+	}
+	// DirectSender must be sealed behind writecontrol.Access, not structurally
+	// assertable on *fdConn with primitive signatures.
+	if _, leaked := any(c).(interface {
+		WriteDirect([]byte) (int, bool, error)
+	}); leaked {
+		t.Fatal("WriteDirect leaked as an exported method on Conn")
+	}
+	ds := writecontrol.DirectSenderOf(c)
+	if ds == nil {
+		t.Fatalf("writecontrol.DirectSenderOf(%T) = nil", c)
+	}
+	sock := directSocketOf(c)
+	if sock == nil {
+		t.Fatalf("directSocketOf(%T) = nil", c)
+	}
+
+	// Off-turn WriteDirect, WritevDirect, and staged WriteDirectNoReport/FinishDirectReport.
+	if n, direct, err := ds.WriteDirect([]byte("hello-")); !direct || err != nil || n != 6 {
+		t.Fatalf("WriteDirect = (%d, %v, %v), want (6, true, nil)", n, direct, err)
+	}
+	if n, direct, err := ds.WritevDirect([][]byte{[]byte("vec-"), []byte("world!")}); !direct || err != nil || n != 10 {
+		t.Fatalf("WritevDirect = (%d, %v, %v), want (10, true, nil)", n, direct, err)
+	}
+	n, written, direct, claimed, err := sock.WriteDirectNoReport([]byte("staged"))
+	if !direct || err != nil || n != 6 || !claimed || written != 6 {
+		t.Fatalf("WriteDirectNoReport = (%d, %d, %v, %v, %v), want (6, 6, true, true, nil)", n, written, direct, claimed, err)
+	}
+	sock.FinishDirectReport(written, false)
+
+	// Overflow refusal exceeds MaxOutboundBuffered.
+	oversize := make([]byte, (1<<20)+1)
+	if _, direct, err := ds.WriteDirect(oversize); !direct || !errors.Is(err, ErrOutboundOverflow) {
+		t.Fatalf("oversize WriteDirect = (direct=%v, err=%v), want (true, ErrOutboundOverflow)", direct, err)
+	}
+
+	buf := make([]byte, 22)
+	if _, err := io.ReadFull(peer, buf); err != nil {
+		t.Fatal(err)
+	}
+	if string(buf) != "hello-vec-world!staged" {
+		t.Fatalf("peer read = %q, want %q", string(buf), "hello-vec-world!staged")
+	}
+
+	// Concurrent WriteDirect racing Close must never overlap or follow OnClose.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			if _, direct, err := ds.WriteDirect([]byte("ping")); err != nil {
+				return
+			} else if !direct {
+				_, _ = c.Write([]byte("ping"))
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_ = c.Close()
+	}()
+	_, _ = io.Copy(io.Discard, peer)
+	wg.Wait()
+	<-closeCh
+
+	if overlapped.Load() {
+		t.Fatal("OnBytesWritten overlapped itself")
+	}
+	if afterClose.Load() {
+		t.Fatal("OnBytesWritten ran after OnClose")
+	}
+	if totalReported.Load() < 22 {
+		t.Fatalf("totalReported = %d, want >= 22", totalReported.Load())
+	}
+}
+
+// Off-turn WriteDirect and WritevDirect hitting EAGAIN while a poller writable
+// edge arrives concurrently must consume writeEdgeFlag via markWriteBlocked
+// rather than masking it with writeBlockedFlag and stalling forever.
+func TestDirectSenderEAGAINPreservesWritableEdge(t *testing.T) {
+	for _, vectored := range []bool{false, true} {
+		name := "WriteDirect"
+		if vectored {
+			name = "WritevDirect"
+		}
+		t.Run(name, func(t *testing.T) {
+			payload := bytes.Repeat([]byte{'D'}, 128)
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_SNDBUF, 8<<10); err != nil {
+				t.Fatal(err)
+			}
+			if err = unix.SetNonblock(fds[0], true); err != nil {
+				t.Fatal(err)
+			}
+			fillSocketUntilRefused(t, fds[0])
+
+			var hooked atomic.Bool
+			testHookDirectSendRefused = func(conn *fdConn) {
+				if !hooked.CompareAndSwap(false, true) {
+					return
+				}
+				drainPeerFully(fds[1])
+				// Let the ET writable edge run concurrently while writeOwnerFlag is held.
+				time.Sleep(150 * time.Millisecond)
+			}
+			t.Cleanup(func() { testHookDirectSendRefused = nil })
+
+			opened := make(chan Conn, 1)
+			events := &Events{Pollers: 1}
+			funcs(events).Open = func(conn Conn) { opened <- conn }
+			testConn, registered := startTestConnectionOn(t, events, fds)
+			if err = <-registered; err != nil {
+				t.Fatal(err)
+			}
+			c := <-opened
+			ds := writecontrol.DirectSenderOf(c)
+			if ds == nil {
+				t.Fatal("DirectSenderOf returned nil")
+			}
+
+			var (
+				n      int
+				direct bool
+			)
+			if vectored {
+				n, direct, err = ds.WritevDirect([][]byte{payload[:64], payload[64:]})
+			} else {
+				n, direct, err = ds.WriteDirect(payload)
+			}
+			if err != nil || !direct || n != len(payload) {
+				t.Fatalf("%s = (%d, %v, %v), want (%d, true, nil)", name, n, direct, err, len(payload))
+			}
+			if !hooked.Load() {
+				t.Fatal("off-turn direct send was never refused with EAGAIN")
+			}
+
+			deadline := time.Now().Add(3 * time.Second)
+			got := 0
+			buf := make([]byte, 4096)
+			for got < len(payload) && time.Now().Before(deadline) {
+				rn, _ := unix.Read(testConn.peer, buf)
+				if rn > 0 {
+					got += rn
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if got < len(payload) {
+				t.Fatalf("stalled after off-turn EAGAIN: peer got %d/%d bytes, pending=%d writeBlocked=%v",
+					got, len(payload), testConn.conn.pending.Load(), testConn.conn.writeBlocked())
+			}
+		})
+	}
+}
+
+// A recovered panic inside Observer.OnBytesWritten during DirectSender must
+// still release writeOwnerFlag and loop.ioTurns so future writes and Close do
+// not deadlock.
+func TestDirectSenderObserverPanicReleasesClaimAndIO(t *testing.T) {
+	connCh := make(chan Conn, 1)
+	started := make(chan struct{})
+	var (
+		ln        Listener
+		listenErr error
+		shouldPan atomic.Bool
+	)
+	ev := &Events{
+		Hooks: FuncHandler{
+			Start: func(e *Events) {
+				ln, listenErr = e.Listen("tcp://127.0.0.1:0")
+				close(started)
+			},
+		},
+		Handler: FuncHandler{
+			Open: func(c Conn) { connCh <- c },
+		},
+		Observer: FuncHandler{
+			BytesWritten: func(_ Conn, _ int) {
+				if shouldPan.Swap(false) {
+					panic("boom-observer")
+				}
+			},
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- ev.Serve() }()
+	t.Cleanup(func() {
+		_ = ev.Close(nil)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("Events.Close deadlocked after recovered Observer panic")
+		}
+	})
+	<-started
+	if listenErr != nil {
+		t.Fatal(listenErr)
+	}
+	defer ln.Close()
+
+	peer, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
+
+	c := <-connCh
+	ds := writecontrol.DirectSenderOf(c)
+
+	for _, vectored := range []bool{false, true} {
+		shouldPan.Store(true)
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			if vectored {
+				_, _, _ = ds.WritevDirect([][]byte{[]byte("ab"), []byte("cd")})
+			} else {
+				_, _, _ = ds.WriteDirect([]byte("efgh"))
+			}
+		}()
+		if recovered != "boom-observer" {
+			t.Fatalf("vectored=%v: recovered = %v, want boom-observer", vectored, recovered)
+		}
+	}
+	// Subsequent write must still succeed (claim was released).
+	if n, direct, err := ds.WriteDirect([]byte("ok")); !direct || err != nil || n != 2 {
+		t.Fatalf("post-panic WriteDirect = (%d, %v, %v), want (2, true, nil)", n, direct, err)
+	}
+	got := make([]byte, 10)
+	if _, err := io.ReadFull(peer, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "efghabcdok" {
+		t.Fatalf("peer read = %q, want efghabcdok", string(got))
+	}
 }

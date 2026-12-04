@@ -8,10 +8,11 @@
 </p>
 
 **uhttp** is a production HTTP/1.1 server for Go, built as a `uio.Handler` on the
-[uio](https://github.com/urpc/uio) event engine. The request parser, the message
-framing and your handler all run in the connection's own turn on a shared worker
-pool, so a connection costs no goroutine of its own on the fast path, and the
-headers reach you straight from the read buffer without a copy.
+[uio](https://github.com/urpc/uio) event engine. Socket I/O, head parsing and
+message framing run on uio's non-blocking connection turns, while each request
+handler runs asynchronously on an elastic sharded `Executor` pool — so handlers
+may block freely without stalling the event loops, and the headers reach you
+straight from the connection's pooled head buffer without a copy.
 
 ## Highlights
 
@@ -28,10 +29,11 @@ headers reach you straight from the read buffer without a copy.
   both legs allow it.
 - **Two handler forms.** A native zero-allocation `Handler` for the fast path;
   `AdaptHandler` converts a `net/http.Handler` to reuse the existing ecosystem.
-- **Async dispatch.** An optional `Executor` runs a handler off the turn so it
-  may block. A large request body streams to it as it arrives, its writes wait
-  while the client lags, and `100 Continue` is sent lazily on the first body
-  read.
+- **Async by default.** Every handler runs off the connection turn on an
+  elastic, affinity-aware `Executor` (defaulting to a shared `uio.NewExecutor(0)`),
+  so handlers may block safely. A large or chunked request body streams to it as
+  it arrives with backpressure, its writes wait while the client lags, and
+  `100 Continue` is sent lazily on the first body read.
 - **Protocol handoff.** `Hijack`, `SwitchProtocols` and `RawHead` hand a
   connection to another protocol — [uws](../uws) takes a WebSocket upgrade with
   `UpgradeConn` and drives it from uhttp's own loops. `CONNECT` relays a tunnel.
@@ -83,18 +85,20 @@ finished. The zero `Options` is a usable server with safe defaults; with no
 2. **Parse and frame.** The request line and headers are parsed zero-copy into
    `Request`, aliasing the head buffer. `Content-Length` / `Transfer-Encoding`
    are resolved and ambiguous framing is rejected before the handler runs.
-3. **Dispatch.** A complete request runs the handler — inline on the connection's
-   turn by default, or as a task on the `Executor` when one is set, which also
-   takes a large body as it arrives rather than whole. The handler reads
-   `Request.Body` and writes the response through `ResponseWriter`.
+3. **Dispatch.** A complete head (and any fixed-length body within 256 KiB)
+   dispatches the handler as a task on the `Executor` (defaulting to
+   `uio.NewExecutor(0)`). Larger fixed-length bodies and chunked bodies stream
+   from the head through a bounded window. The handler reads `Request.Body` and
+   writes the response through `ResponseWriter`.
 4. **Frame the reply.** The status line and headers are serialized once; the
    body is framed by `Content-Length`, chunked, or close-delimited as
-   appropriate, and the head leaves with the first body write. `HEAD` and
-   1xx/204/304 suppress the body.
-5. **Keep-alive or close.** Any unread body is drained, the buffers are reused,
+   appropriate, and small replies coalesce head, body, and chunk terminator into
+   a single zero-copy write. `HEAD` and 1xx/204/304 suppress the body.
+5. **Keep-alive or close.** Once the handler completes, the buffers are reused
    and the connection waits for the next request under the idle timeout — or
-   closes. An error reply half-closes and lingers so the peer reads it whole.
-   A closed connection's state, buffers included, serves the next connection.
+   closes (including when a streamed body was left unread). An error reply
+   half-closes and lingers so the peer reads it whole. A closed connection's
+   state, buffers included, serves the next connection.
 
 ## Configuration
 
@@ -104,13 +108,13 @@ read when the server starts.
 | Field | Default | What it does |
 | --- | --- | --- |
 | `Handler` | nil | The request handler. nil answers 404. Convert a `net/http.Handler` with `AdaptHandler`. |
-| `Executor` | nil | Runs each handler as a task off the turn (async): a large body streams to it with backpressure, and its writes wait while the client lags. nil runs handlers inline. Use `uio.NewExecutor`. |
+| `Executor` | shared `uio.NewExecutor(0)` | Runs each handler as a task off the turn: large/chunked bodies stream with backpressure, and writes wait while the client lags. Override with a custom `uio.Executor` if desired. |
 | `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers), and the cap on a chunked body's trailer section; larger is answered 431. |
 | `MaxHeaderCount` | 100 | Header field count cap; more is answered 431. |
-| `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared or chunked body is answered 413. A body buffered whole before dispatch (inline) takes up to this much memory; one streamed to an async handler does not. |
+| `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared body is answered 413, and an oversize chunked body fails `Body.Read` with `ErrBodyTooLarge`. Streamed bodies hold only the 256 KiB window in memory. |
 | `MaxConns` | 0 | Concurrent connection cap; 0 is unlimited. A connection past the cap is refused at accept. |
 | `HeaderTimeout` | 10 s | Time to receive a complete head (Slowloris defense): the first from the connection's start, a later one from its first byte. |
-| `BodyTimeout` | 60 s | Time to receive the request body. A body streamed to an async handler may instead stall this long at a time; see [Async handlers](#async-handlers). |
+| `BodyTimeout` | 60 s | Time to receive a small body, or maximum stall duration on a streamed body; see [Async handlers & streaming](#async-handlers--streaming). |
 | `IdleTimeout` | 60 s | Keep-alive idle time — from the end of a response to the next request's first byte — before the connection closes. |
 | `WriteTimeout` | 30 s | Response write deadline: a stall with no bytes sent for this long closes the connection. Progress pushes it back, so a slow but steady client receives a reply of any length; not the idle period. |
 | `Pollers` | uio default | Event loop count; `0` uses uio's adaptive default. |
@@ -183,16 +187,18 @@ allocates per request (header map, URL, string copies). It is the compatibility
 path; prefer a native `Handler` for hot routes. For an absolute-form target
 the request authority comes from the URI, not the `Host` field (RFC 9112 §3.3).
 
-## Async handlers
+## Async handlers & streaming
 
-By default a handler runs inline on the connection's turn — the zero-alloc fast
-path, which buffers a bounded body whole before dispatch. Set `Executor` to run
-each handler as a task off the turn instead, so it may block and a large body
-streams to it:
+Every handler runs asynchronously off the connection's turn on a `uio.Executor`
+so it may perform blocking I/O freely without stalling the event loop. When
+`Options.Executor` is nil, `uhttp` uses a shared `uio.NewExecutor(0)` (uio's
+sharded worker pool, where a stable per-connection `ShardKey` keeps one
+connection's handlers on one CPU). Pass a custom `Executor` to isolate or tune
+scheduling:
 
 ```go
 srv := uhttp.NewServer(uhttp.Options{
-	Executor: uio.NewExecutor(0), // uio's elastic, affinity-aware scheduler
+	Executor: uio.NewExecutor(0), // optional: override the default shared pool
 	Handler: uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
 		body, _ := io.ReadAll(r.Body) // streamed from the turn, backpressured
 		_, _ = w.Write(body)
@@ -200,10 +206,7 @@ srv := uhttp.NewServer(uhttp.Options{
 })
 ```
 
-`Executor` is any `uio.Executor`; `uio.NewExecutor` provides uio's own sharded
-worker pool (a stable per-connection ShardKey keeps one connection's handlers on
-one CPU). A nil Executor — the default — runs handlers inline. Responses stay in
-request order per connection, inline or async (HTTP/1.1 requires it).
+Responses always stay in request order per connection (HTTP/1.1 requires it).
 
 **Request bodies.** A body larger than 256 KiB, and any chunked body, is
 dispatched with the head and streams to the handler as it arrives, through a
@@ -228,14 +231,12 @@ handler, not the client, is behind. When it fires, `Body.Read` returns
 answer (a 408, say), and the connection closes after it returns, since the body
 was not read whole.
 
-**Responses.** An async handler's `Write`, `WriteString`, `WriteShared` and
-`SendFile` wait while more than 1 MiB of its response — or the
-`MaxOutboundBuffered` set on `Events()`, when that is smaller — is queued on the
-connection, so a client that reads slowly paces the handler instead of the
-response piling up in memory. The wait ends with an error when the connection
-closes — which is also how `WriteTimeout` cuts a client that stopped reading. A
-handler on the turn and a deferred response's completer never wait; their writes
-queue.
+**Responses.** `Write`, `WriteString`, `WriteShared` and `SendFile` wait while
+more than 1 MiB of a response — or the `MaxOutboundBuffered` set on `Events()`,
+when that is smaller — is queued on the connection, so a client that reads
+slowly paces the handler instead of the response piling up in memory. The wait
+ends with an error when the connection closes — which is also how `WriteTimeout`
+cuts a client that stopped reading.
 
 For a large upload, `Request.ReceiveFile` / `Request.SpliceTo` copy the body
 into a file or another writer as it streams in. They claim the body once — a
@@ -256,17 +257,13 @@ _, _ = w.SendFile(f, 0, fi.Size()) // sendfile(2) on a plain socket
 ```
 
 `SendFile` sends a file region, `WriteShared` writes a shared read-only
-`uio.SharedBuffer`, and small writes coalesce into the connection's outbound
-batch. On a plain native socket `SendFile` queues the region as a duplicate of
-the file descriptor, not memory. A TLS or other layered connection, and every
-connection on the portable stdio backend (Windows included), reads the region
-into memory instead, at most 4 MiB at a time: an async handler's `SendFile`
-waits for room as its writes do and sends a longer region in pieces as the
-connection drains, while on the turn — or from a deferred completer — a region
-longer than 4 MiB is refused with `uio.ErrOutboundOverflow` before anything is
-sent. Serve large files from an `Executor` there. A short body formatted per
-request — a number, a small message — goes into `AvailableBuffer`, which
-allocates nothing:
+`uio.SharedBuffer`, and small writes coalesce into a single zero-copy outbound
+write. On a plain native socket `SendFile` queues the region as a duplicate of
+the file descriptor, not memory. On a TLS/layered connection or on the portable
+stdio backend (Windows included), `SendFile` streams the file lazily in bounded
+pieces while waiting for queue room so large files never balloon memory. A short
+body formatted per request — a number, a small message — goes into
+`AvailableBuffer`, which allocates nothing:
 
 ```go
 _, _ = w.Write(strconv.AppendInt(w.AvailableBuffer(), sum, 10))
@@ -366,13 +363,15 @@ inject a field.
   another goroutine.
 - **The Request and ResponseWriter are reused.** They serve the connection's
   next request and, once it closes, another connection. Keep neither past the
-  handler call except through `Defer`, a hijack or the `Executor` path.
-- **A sync handler must return promptly.** It runs on the connection's turn; a
-  blocking one holds up that connection. Set an `Executor` for slow I/O.
+  handler call.
+- **Handlers may block freely.** Every handler runs off the connection turn on
+  the server's `Executor`, so database queries, upstream RPCs, and slow body
+  streaming never block the event loop.
 - **Accepted is not delivered.** A nil error from `Write` / `WriteString` means
   the bytes were queued in order, not that the peer has them.
-- **State without locks.** The turns of one connection never overlap, so state
-  kept with `Conn.SetUserdata` needs no locking from the handler.
+- **Connection userdata belongs to uhttp.** Do not call `Conn.SetUserdata` from
+  an HTTP handler; it belongs to `uhttp` until `Hijack` or `SwitchProtocols`
+  hands the connection over to another driver.
 - **Closing.** `Server.Close` stops at once; `Server.Shutdown(ctx)` stops
   accepting, closes idle connections, lets in-flight requests finish, and
   force-closes the rest when ctx is done. A server cannot be restarted.

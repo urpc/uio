@@ -187,35 +187,23 @@ func TestHTTP10CloseDelimited(t *testing.T) {
 }
 
 // Handler declares a Content-Length but writes less: the connection must close
-// (framing integrity), not keep-alive — inline, from the Executor and deferred
+// (framing integrity), not keep-alive — on the default and custom Executor
 // alike — so the client sees the body cut short instead of waiting for bytes
 // that never come.
 func TestContentLengthMismatchCloses(t *testing.T) {
-	short := func(w ResponseWriter) {
+	short := HandlerFunc(func(w ResponseWriter, r *Request) {
 		w.Header().Set("Content-Length", "100")
 		_, _ = w.WriteString("short")
-	}
+	})
 	for _, tc := range []struct {
 		name string
 		opts Options
-		h    Handler
 	}{
-		{"inline", Options{}, HandlerFunc(func(w ResponseWriter, r *Request) { short(w) })},
-		{"executor", Options{Executor: testExec}, HandlerFunc(func(w ResponseWriter, r *Request) { short(w) })},
-		{"deferred", Options{}, HandlerFunc(func(w ResponseWriter, r *Request) {
-			resume := w.Defer()
-			if resume == nil {
-				w.WriteHeader(StatusInternalError)
-				return
-			}
-			go func() {
-				short(w)
-				resume()
-			}()
-		})},
+		{"default", Options{}},
+		{"custom-executor", Options{Executor: testExec}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			addr := startServer(t, tc.h, tc.opts)
+			addr := startServer(t, short, tc.opts)
 			c, br := dial(t, addr)
 			_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 			fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")

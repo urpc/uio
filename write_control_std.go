@@ -40,3 +40,7 @@ func (conn *fdConn) notifyWriteSpace() {
 		ctrl.Notify(0)
 	}
 }
+
+func (conn *fdConn) connDirectSender() writecontrol.DirectSender { return nil }
+
+func directSocketOf(Conn) writecontrol.DirectSocket { return nil }

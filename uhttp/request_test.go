@@ -25,7 +25,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/urpc/uio"
 )
@@ -270,35 +269,6 @@ func TestSpliceToWriterErrorAndShortWrite(t *testing.T) {
 				t.Fatalf("resp2 body = %q, want next", body2)
 			}
 		})
-	}
-}
-
-// Repeated Defer calls on a keep-alive connection reuse the cached resume
-// closure and complete every request cleanly.
-func TestDeferResumeReuseAcrossRequests(t *testing.T) {
-	h := HandlerFunc(func(w ResponseWriter, r *Request) {
-		resume := w.Defer()
-		if resume == nil {
-			w.WriteHeader(500)
-			return
-		}
-		path := string(r.URI.Path)
-		time.AfterFunc(time.Millisecond, func() {
-			w.Header().Set("Content-Length", strconv.Itoa(len(path)))
-			_, _ = w.WriteString(path)
-			resume()
-		})
-	})
-	addr := startServer(t, h, Options{})
-	c, br := dial(t, addr)
-	for i := 0; i < 5; i++ {
-		want := fmt.Sprintf("/req-%d", i)
-		fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", want)
-		resp := readResp(t, br, "GET")
-		got, _ := io.ReadAll(resp.Body)
-		if string(got) != want {
-			t.Fatalf("req %d: got %q, want %q", i, got, want)
-		}
 	}
 }
 

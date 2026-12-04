@@ -33,7 +33,6 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/urpc/uio"
 	"github.com/urpc/uio/uhttp"
 )
 
@@ -41,7 +40,6 @@ func main() {
 	addr := flag.String("addr", ":8080", "uhttp listen address")
 	pprofAddr := flag.String("pprof", ":6060", "pprof listen address (empty disables)")
 	size := flag.Int("size", 128, "response body size in bytes")
-	async := flag.Bool("async", false, "use async handler dispatch")
 	pollers := flag.Int("pollers", 0, "uio pollers (0 = adaptive)")
 	buf := flag.Int("buf", 0, "socket read buffer size (0 = uio default 4096)")
 	flag.Parse()
@@ -53,13 +51,8 @@ func main() {
 		w.Write(payload)
 	})
 
-	var exec uio.Executor
-	if *async {
-		exec = uio.NewExecutor(0)
-	}
 	srv := uhttp.NewServer(uhttp.Options{
 		Handler:        h,
-		Executor:       exec,
 		Pollers:        *pollers,
 		ReadBufferSize: *buf,
 	})
@@ -72,7 +65,7 @@ func main() {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() { <-sig; _ = srv.Close() }()
 
-	fmt.Printf("uhttpbench listening on %s (size=%d async=%v pprof=%s)\n", *addr, *size, *async, *pprofAddr)
+	fmt.Printf("uhttpbench listening on %s (size=%d pprof=%s)\n", *addr, *size, *pprofAddr)
 	if err := srv.Serve("tcp://" + *addr); err != nil {
 		fmt.Println("server exited:", err)
 		os.Exit(1)

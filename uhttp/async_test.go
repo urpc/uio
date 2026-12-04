@@ -19,6 +19,7 @@ package uhttp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1033,42 +1034,27 @@ func TestAsyncSendFileWaitsForRoom(t *testing.T) {
 
 // Bytes a client pipelines behind a request whose response is still pending
 // wait for that response; the server reads at most a head's worth of them,
-// not MaxInboundBuffered per connection — from the Executor and deferred.
+// not MaxInboundBuffered per connection.
 func TestReadAheadBehindPendingResponseBounded(t *testing.T) {
-	for _, deferred := range []bool{false, true} {
-		release := make(chan struct{})
-		h := HandlerFunc(func(w ResponseWriter, r *Request) {
-			if deferred {
-				resume := w.Defer()
-				go func() {
-					<-release
-					_, _ = w.WriteString("ok")
-					resume()
-				}()
-				return
-			}
-			<-release
-			_, _ = w.WriteString("ok")
-		})
-		opts := Options{MaxBodyBytes: 64 << 20}
-		if !deferred {
-			opts.Executor = testExec
-		}
-		srv, addr := startServerOf(t, h, opts)
-		c, br := dial(t, addr)
-		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
-		go func() {
-			fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-			_ = writeBody(c, 48<<20) // junk pipelined behind the request
-		}()
-		if read := waitReadsSettle(t, srv); read > 1<<20 {
-			t.Fatalf("deferred=%v: server read %d MiB behind a pending response", deferred, read>>20)
-		}
-		close(release)
-		resp := readResp(t, br, "GET")
-		if body, _ := io.ReadAll(resp.Body); string(body) != "ok" {
-			t.Fatalf("deferred=%v: body %q", deferred, body)
-		}
+	release := make(chan struct{})
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		<-release
+		_, _ = w.WriteString("ok")
+	})
+	srv, addr := startServerOf(t, h, Options{MaxBodyBytes: 64 << 20})
+	c, br := dial(t, addr)
+	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+	go func() {
+		fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+		_ = writeBody(c, 48<<20) // junk pipelined behind the request
+	}()
+	if read := waitReadsSettle(t, srv); read > 1<<20 {
+		t.Fatalf("server read %d MiB behind a pending response", read>>20)
+	}
+	close(release)
+	resp := readResp(t, br, "GET")
+	if body, _ := io.ReadAll(resp.Body); string(body) != "ok" {
+		t.Fatalf("body %q", body)
 	}
 }
 
@@ -1385,124 +1371,6 @@ func TestAsyncWritesFitOutboundLimit(t *testing.T) {
 	}
 }
 
-// A handler on the turn never waits for room: its writes queue as before.
-func TestSyncWriteNotGated(t *testing.T) {
-	done := make(chan struct{})
-	h := HandlerFunc(func(w ResponseWriter, r *Request) {
-		w.Header().Set("Content-Length", fmt.Sprint(16<<20))
-		_, _ = io.Copy(w, &patternReader{left: 16 << 20})
-		close(done)
-	})
-	addr := startServer(t, h, Options{})
-	c, br := dial(t, addr)
-	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
-	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a handler on the turn waited for a client that is not reading")
-	}
-	resp := readResp(t, br, "GET")
-	if n, err := io.Copy(io.Discard, resp.Body); err != nil || n != 16<<20 {
-		t.Fatalf("client read %d: %v", n, err)
-	}
-}
-
-// A deferred response's completer never waits for room either: it may run on
-// any goroutine, another connection's turn included.
-func TestDeferredWriteNotGated(t *testing.T) {
-	done := make(chan struct{})
-	h := HandlerFunc(func(w ResponseWriter, r *Request) {
-		resume := w.Defer()
-		if resume == nil {
-			w.WriteHeader(StatusInternalError)
-			return
-		}
-		go func() {
-			w.Header().Set("Content-Length", fmt.Sprint(16<<20))
-			_, _ = io.Copy(w, &patternReader{left: 16 << 20})
-			close(done)
-			resume()
-		}()
-	})
-	addr := startServer(t, h, Options{})
-	c, br := dial(t, addr)
-	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
-	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a deferred response's completer waited for a client that is not reading")
-	}
-	resp := readResp(t, br, "GET")
-	if n, err := io.Copy(io.Discard, resp.Body); err != nil || n != 16<<20 {
-		t.Fatalf("client read %d: %v", n, err)
-	}
-}
-
-// A handler on the turn can send a regular file larger than MaxOutboundBuffered
-// whole on layered and stdio connections alike (admitted lazily while the queue
-// is under the limit); a second SendFile while the queue is already full is
-// still refused with ErrOutboundOverflow.
-func TestSyncSendFileLongRangeAdmittedAndOverflowEnforced(t *testing.T) {
-	const size = 8 << 20
-	data, _ := io.ReadAll(&patternReader{left: size})
-	file := t.TempDir() + "/file"
-	if err := os.WriteFile(file, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	resCh := make(chan [2]error, 1)
-	h := HandlerFunc(func(w ResponseWriter, r *Request) {
-		f, err := os.Open(file)
-		if err != nil {
-			w.WriteHeader(500)
-			return
-		}
-		defer f.Close()
-		w.Header().Set("Content-Length", fmt.Sprint(size))
-		n, err1 := w.SendFile(f, 0, size)
-		if err1 == nil && n != size {
-			err1 = fmt.Errorf("SendFile = %d, want %d", n, size)
-		}
-		// While the 8 MiB file is queued under the 64 KiB limit, a follow-up
-		// SendFile must be refused with ErrOutboundOverflow.
-		_, err2 := w.SendFile(f, 0, 1)
-		resCh <- [2]error{err1, err2}
-	})
-	srv := NewServer(Options{Handler: h})
-	srv.Events().MaxOutboundBuffered = 64 << 10
-	go func() { _ = srv.Serve() }()
-	t.Cleanup(func() { _ = srv.Close() })
-	var ln uio.Listener
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var err error
-		ln, err = srv.Listen("127.0.0.1:0", uio.WithLayers(uio.PassThroughLayer))
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("Listen: %v", err)
-		}
-		time.Sleep(time.Millisecond)
-	}
-	c, br := dial(t, ln.Addr().String())
-	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
-	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-	resp := readResp(t, br, "GET")
-	got, err := io.ReadAll(resp.Body)
-	if err != nil || !bytes.Equal(got, data) {
-		t.Fatalf("response: %d bytes, %v", len(got), err)
-	}
-	res := <-resCh
-	if res[0] != nil {
-		t.Fatalf("first SendFile on the turn: %v, want nil", res[0])
-	}
-	if !errors.Is(res[1], uio.ErrOutboundOverflow) {
-		t.Fatalf("second SendFile on full queue: %v, want ErrOutboundOverflow", res[1])
-	}
-}
-
 // A chunked request whose chunk header declares more than MaxBodyBytes fails
 // before any excess byte is delivered to the handler; cumulative chunks past
 // MaxBodyBytes never deliver more than MaxBodyBytes either.
@@ -1660,4 +1528,279 @@ func TestAsyncSendFileSyntheticFileToEOF(t *testing.T) {
 	if n := <-sentN; n != int64(len(got)) || n <= 512 {
 		t.Fatalf("SendFile sent %d bytes, client read %d (expected >512 and equal)", n, len(got))
 	}
+}
+
+// An async keep-alive connection that skips Wake() on idle completion still
+// enforces IdleTimeout (including after a slow handler outlives HeaderTimeout)
+// and closes promptly on Server.Shutdown.
+func TestAsyncLazyIdleTimeoutAndShutdown(t *testing.T) {
+	t.Run("idle-timeout", func(t *testing.T) {
+		addr := startServer(t, echoHandler(), Options{
+			Executor:      testExec,
+			HeaderTimeout: 100 * time.Millisecond,
+			IdleTimeout:   200 * time.Millisecond,
+		})
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp := readResp(t, br, "GET")
+		_, _ = io.Copy(io.Discard, resp.Body)
+
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Fatalf("after IdleTimeout: %v, want io.EOF", err)
+		}
+	})
+
+	t.Run("idle-timeout-after-slow-handler-clears-wake", func(t *testing.T) {
+		h := HandlerFunc(func(w ResponseWriter, r *Request) {
+			time.Sleep(150 * time.Millisecond) // outlives HeaderTimeout (50ms), clearing wakeArmed
+			_, _ = w.WriteString("ok")
+		})
+		addr := startServer(t, h, Options{
+			Executor:      testExec,
+			HeaderTimeout: 50 * time.Millisecond,
+			IdleTimeout:   150 * time.Millisecond,
+		})
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp := readResp(t, br, "GET")
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 || string(body) != "ok" {
+			t.Fatalf("status=%d body=%q", resp.StatusCode, body)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Fatalf("after slow handler + IdleTimeout: %v, want io.EOF", err)
+		}
+	})
+
+	t.Run("shutdown-closes-lazy-idle", func(t *testing.T) {
+		srv := NewServer(Options{
+			Handler:     echoHandler(),
+			Executor:    testExec,
+			IdleTimeout: 30 * time.Second,
+		})
+		addr := serveLocal(t, srv)
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp := readResp(t, br, "GET")
+		_, _ = io.Copy(io.Discard, resp.Body)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Fatalf("after Shutdown: %v, want io.EOF", err)
+		}
+	})
+}
+
+// Default-pool GET requests must support multi-MiB backpressure-gated responses
+// and WriteTimeout cutoffs without deadlocking EPOLLOUT or OnClose.
+func TestDefaultPoolBackpressureAndWriteTimeout(t *testing.T) {
+	t.Run("large-response-drains", func(t *testing.T) {
+		const total = 4 << 20
+		chunk := bytes.Repeat([]byte("Z"), 64<<10)
+		h := HandlerFunc(func(w ResponseWriter, r *Request) {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", total))
+			for sent := 0; sent < total; sent += len(chunk) {
+				if _, err := w.Write(chunk); err != nil {
+					return
+				}
+			}
+		})
+		addr := startServer(t, h, Options{MaxOutboundBuffered: 64 << 10})
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp := readResp(t, br, "GET")
+		n, err := io.Copy(io.Discard, resp.Body)
+		if err != nil {
+			t.Fatalf("read big response: %v", err)
+		}
+		if n != total {
+			t.Fatalf("read %d bytes, want %d", n, total)
+		}
+	})
+
+	t.Run("stalled-client-cuts-on-write-timeout", func(t *testing.T) {
+		werr := make(chan error, 1)
+		chunk := make([]byte, 32<<10)
+		h := HandlerFunc(func(w ResponseWriter, r *Request) {
+			for range 256 {
+				if _, err := w.Write(chunk); err != nil {
+					werr <- err
+					return
+				}
+			}
+			werr <- nil
+		})
+		addr := startServer(t, h, Options{
+			MaxOutboundBuffered: 64 << 10,
+			WriteTimeout:        150 * time.Millisecond,
+		})
+		c, _ := dial(t, addr)
+		fmt.Fprintf(c, "GET /stall HTTP/1.1\r\nHost: x\r\n\r\n")
+		select {
+		case err := <-werr:
+			if err == nil {
+				t.Fatal("expected Write error after WriteTimeout on stalled client")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("handler deadlocked waiting on writeGate during WriteTimeout")
+		}
+	})
+}
+
+// A response that fits inside gate.window but stalls in the kernel/outbound
+// queue must still arm WriteTimeout on fast keep-alive completion (HIGH-1).
+func TestWriteTimeoutFiresWhenStalledWithinGateWindow(t *testing.T) {
+	payload := bytes.Repeat([]byte("W"), 256<<10)
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		_, _ = w.Write(payload)
+	})
+	srv, addr := startServerOf(t, h, Options{
+		WriteTimeout:        150 * time.Millisecond,
+		IdleTimeout:         -1,
+		HeaderTimeout:       -1,
+		MaxOutboundBuffered: 4 << 20, // huge gate window so writeGate never parks
+	})
+	c, _ := dial(t, addr)
+	// Pipeline enough responses to fill the kernel send buffer while never reading.
+	for range 20 {
+		if _, err := fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			break
+		}
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for srv.Stats().ActiveConns > 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := srv.Stats().ActiveConns; got != 0 {
+		t.Fatalf("ActiveConns = %d, want 0 (WriteTimeout did not fire on stalled response within gate window)", got)
+	}
+}
+
+// Chunked response terminator in finish() must respect outbound backpressure
+// under tight MaxOutboundBuffered rather than failing with ErrOutboundOverflow (HIGH-2).
+func TestChunkedTerminatorRespectsOutboundBackpressure(t *testing.T) {
+	const total = 1 << 20
+	piece := bytes.Repeat([]byte("C"), 16<<10)
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		w.Header().Set("Trailer", "X-Checksum")
+		for sent := 0; sent < total; sent += len(piece) {
+			if _, err := w.Write(piece); err != nil {
+				return
+			}
+		}
+		w.Header().Set("X-Checksum", "ok-1234567890")
+	})
+	addr := startServer(t, h, Options{MaxOutboundBuffered: 32 << 10})
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "GET /chunk HTTP/1.1\r\nHost: x\r\n\r\n")
+	resp := readResp(t, br, "GET")
+	n, err := io.Copy(io.Discard, resp.Body)
+	if err != nil {
+		t.Fatalf("chunked read failed: %v", err)
+	}
+	if n != total {
+		t.Fatalf("chunked bytes = %d, want %d", n, total)
+	}
+	if got := resp.Trailer.Get("X-Checksum"); got != "ok-1234567890" {
+		t.Fatalf("Trailer X-Checksum = %q, want ok-1234567890", got)
+	}
+}
+
+// A custom Executor that recovers handler panics must still release connection
+// state and close the connection so Server.Shutdown does not hang (MEDIUM-1).
+type panicRecoverExecutor struct{}
+
+func (panicRecoverExecutor) Submit(task uio.IOTask) bool {
+	go func() {
+		defer func() { _ = recover() }()
+		task.RunTask()
+	}()
+	return true
+}
+
+func (e panicRecoverExecutor) SubmitBatch(tasks []uio.IOTask) int {
+	for _, task := range tasks {
+		e.Submit(task)
+	}
+	return len(tasks)
+}
+
+func TestCustomExecutorPanicRecoveryClosesConnection(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		panic("handler-boom")
+	})
+	srv, addr := startServerOf(t, h, Options{Executor: panicRecoverExecutor{}})
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "GET /panic HTTP/1.1\r\nHost: x\r\n\r\n")
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("after recovered panic: err = %v, want io.EOF", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown hung after recovered handler panic: %v", err)
+	}
+}
+
+// When HeaderTimeout is disabled (<0), IdleTimeout must still arm on new
+// silent connections (MEDIUM-3).
+func TestIdleTimeoutFiresWhenHeaderTimeoutDisabled(t *testing.T) {
+	addr := startServer(t, HandlerFunc(func(w ResponseWriter, r *Request) {
+		_, _ = w.WriteString("ok")
+	}), Options{
+		HeaderTimeout: -1,
+		IdleTimeout:   150 * time.Millisecond,
+	})
+	c, br := dial(t, addr)
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("silent connection read = %v, want io.EOF from IdleTimeout", err)
+	}
+}
+
+// Hijack must not leave a sticky WriteDeadline or leak activeWriteDeadlines
+// even when concurrent turns / queued bytes race with hand-over (HIGH-3).
+func TestHijackDoesNotLeakWriteDeadline(t *testing.T) {
+	hijacked := make(chan uio.Conn, 1)
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		c, err := w.Hijack()
+		if err != nil {
+			t.Errorf("Hijack: %v", err)
+			return
+		}
+		// Immediately write a large frame after Hijack while WriteTimeout is short.
+		_, _ = c.Write([]byte("HTTP/1.1 101 Switching Protocols\r\n\r\n"))
+		_, _ = c.Write(bytes.Repeat([]byte("H"), 128<<10))
+		hijacked <- c
+	})
+	srv, addr := startServerOf(t, h, Options{WriteTimeout: 100 * time.Millisecond})
+	c, br := dial(t, addr)
+	fmt.Fprintf(c, "GET /ws HTTP/1.1\r\nHost: x\r\n\r\n")
+	raw := <-hijacked
+	// Wait past WriteTimeout: the hijacked connection must NOT be killed by HTTP WriteTimeout.
+	time.Sleep(250 * time.Millisecond)
+	got := make([]byte, 36+(128<<10))
+	if _, err := io.ReadFull(br, got); err != nil {
+		t.Fatalf("hijacked connection killed by stale WriteTimeout: %v", err)
+	}
+	if _, err := raw.Write([]byte("alive")); err != nil {
+		t.Fatalf("post-timeout write on hijacked conn failed: %v", err)
+	}
+	tail := make([]byte, 5)
+	if _, err := io.ReadFull(br, tail); err != nil || string(tail) != "alive" {
+		t.Fatalf("tail = %q, %v; want alive", tail, err)
+	}
+	if leaked := srv.activeWriteDeadlines.Load(); leaked != 0 {
+		t.Fatalf("activeWriteDeadlines leaked = %d, want 0", leaked)
+	}
+	_ = raw.Close()
 }

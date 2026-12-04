@@ -45,17 +45,6 @@ const bodyBlockSize = 64 << 10
 // limit uio refuses a write rather than let it wait.
 const responseWindow = 1 << 20
 
-// handlerTask runs one async handler invocation on the configured Executor.
-// key is the connection's shard key, so one connection's handlers stay on one
-// shard (and CPU) of the executor's pool.
-type handlerTask struct {
-	run func()
-	key uint32
-}
-
-func (t *handlerTask) RunTask()         { t.run() }
-func (t *handlerTask) ShardKey() uint32 { return t.key }
-
 // streamPhase is where a streamed body stands.
 type streamPhase uint8
 
@@ -357,32 +346,34 @@ func (b *asyncBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// writeGate holds an async handler's writes while the connection's output is
-// over the window — responseWindow, or a smaller MaxOutboundBuffered. The
-// server's write observer signals it on every report of bytes written, and the
-// connection's close ends it — which also ends a write to a client that
-// stopped reading, as the write deadline closes the connection. A writer arms
-// that deadline itself before it waits: the flush that stalled may have
-// reported nothing. Only handlers on the Executor wait here: a handler on the
-// turn, and a deferred response completed from any goroutine, possibly another
-// connection's turn, must not block.
+// writeGate holds a handler's writes while the connection's output is over the
+// window — responseWindow, or a smaller MaxOutboundBuffered. The server's write
+// observer signals it on every report of bytes written, and the connection's
+// close ends it — which also ends a write to a client that stopped reading, as
+// the write deadline closes the connection. A writer arms that deadline itself
+// before it waits: the flush that stalled may have reported nothing.
 type writeGate struct {
+	hc      *httpConn
 	window  int           // the output a gated writer may leave queued
+	waiting atomic.Int32  // > 0 while a writer is parked in wait
 	kick    chan struct{} // a write report since the waiter last looked
-	done    chan struct{} // closed with the connection
+	done    chan struct{} // closed when the connection closes with an active worker
 	once    sync.Once
-	stalled func() // arms the connection's write deadline
+}
+
+func gateWindow(limit int) int {
+	window := responseWindow
+	if limit > 0 && limit < window {
+		window = limit
+	}
+	return window
 }
 
 // newWriteGate builds a connection's gate. limit is the connection's
 // MaxOutboundBuffered: when it is below responseWindow it is the window, so
 // every write the gate lets through fits it.
-func newWriteGate(limit int, stalled func()) *writeGate {
-	window := responseWindow
-	if limit > 0 && limit < window {
-		window = limit
-	}
-	return &writeGate{window: window, kick: make(chan struct{}, 1), done: make(chan struct{}), stalled: stalled}
+func newWriteGate(hc *httpConn, limit int) *writeGate {
+	return &writeGate{hc: hc, window: gateWindow(limit), kick: make(chan struct{}, 1), done: make(chan struct{})}
 }
 
 // piece is the most one gated write sends at a time: half the window, so the
@@ -391,6 +382,9 @@ func (g *writeGate) piece() int { return max(g.window/2, 1) }
 
 // signal reports bytes written. It never blocks: it runs in the observer.
 func (g *writeGate) signal() {
+	if g.waiting.Load() == 0 {
+		return
+	}
 	select {
 	case g.kick <- struct{}{}:
 	default:
@@ -404,6 +398,20 @@ func (g *writeGate) end() { g.once.Do(func() { close(g.done) }) }
 // the window waits for the queue to drain and then goes whole.
 func (g *writeGate) wait(conn uio.Conn, n int) error {
 	n = min(n, g.window)
+	if conn.OutboundBuffered()+n <= g.window {
+		select {
+		case <-g.done:
+			return net.ErrClosed
+		default:
+			return nil
+		}
+	}
+	g.waiting.Add(1)
+	g.hc.srv.activeWriteWaiters.Add(1)
+	defer func() {
+		g.waiting.Add(-1)
+		g.hc.srv.activeWriteWaiters.Add(-1)
+	}()
 	for {
 		select {
 		case <-g.done:
@@ -413,7 +421,7 @@ func (g *writeGate) wait(conn uio.Conn, n int) error {
 		if conn.OutboundBuffered()+n <= g.window {
 			return nil
 		}
-		g.stalled()
+		g.hc.armWriteDeadline()
 		select {
 		case <-g.kick:
 		case <-g.done:

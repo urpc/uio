@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/writecontrol"
 	"io"
 	"math/big"
 	"net"
@@ -1694,4 +1695,168 @@ func TestWritevEdgeCasesAndConcurrentCloseOverTLS(t *testing.T) {
 			off += blen
 		}
 	})
+}
+
+// TestOffTurnDirectWriteObserverReentry verifies that off-turn TLS writes using
+// the direct-send fast path release writeMu before Observer.OnBytesWritten runs,
+// so an observer that re-entrantly calls Write never deadlocks and TLS records
+// arrive intact and in order.
+func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
+	srvCfg, cliCfg := testConfigs(t)
+	srvConnCh := make(chan uio.Conn, 1)
+	started := make(chan struct{})
+	var (
+		ln        uio.Listener
+		listenErr error
+		appMu     sync.Mutex
+		armed     atomic.Bool
+		reentered atomic.Bool
+		reentryEr atomic.Pointer[error]
+		reported  atomic.Int64
+	)
+	srvEvents := &uio.Events{
+		MaxOutboundBuffered: 8 << 10,
+		Hooks: uio.FuncHandler{
+			Start: func(e *uio.Events) {
+				ln, listenErr = e.Listen("tcp://127.0.0.1:0", uio.WithLayers(ServerLayer(LayerOptions{TLSConfig: srvCfg})))
+				close(started)
+			},
+		},
+		Handler: uio.FuncHandler{
+			Open: func(c uio.Conn) {
+				signal(srvConnCh, c)
+			},
+		},
+		Observer: uio.FuncHandler{
+			BytesWritten: func(c uio.Conn, n int) {
+				reported.Add(int64(n))
+				if armed.Load() {
+					// Lock appMu to verify regular Conn.Write never invokes
+					// OnBytesWritten synchronously while the caller holds appMu
+					// (DESIGN §17 #16).
+					appMu.Lock()
+					appMu.Unlock()
+					if reentered.CompareAndSwap(false, true) {
+						// 4 KiB re-entrant write exceeds the 8 KiB bound if the
+						// outer 6 KiB direct write's stack.reserved was not
+						// released before FinishDirectReport.
+						if _, err := c.Write(bytes.Repeat([]byte("R"), 4096)); err != nil {
+							reentryEr.Store(&err)
+						}
+					}
+				}
+			},
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- srvEvents.Serve() }()
+	t.Cleanup(func() {
+		_ = srvEvents.Close(nil)
+		<-done
+	})
+	<-started
+	if listenErr != nil {
+		t.Fatal(listenErr)
+	}
+	defer ln.Close()
+
+	cli, err := tls.DialWithDialer(&net.Dialer{Timeout: testWait}, "tcp", ln.Addr().String(), cliCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SetDeadline(time.Now().Add(testWait))
+
+	var srvConn uio.Conn
+	select {
+	case srvConn = <-srvConnCh:
+	case <-time.After(testWait):
+		t.Fatal("timed out waiting for server conn")
+	}
+	armed.Store(true)
+
+	// 1. Regular Conn.Write holding an external mutex must NOT deadlock with
+	// Observer.OnBytesWritten acquiring that same mutex (DESIGN §17 #16).
+	part1 := bytes.Repeat([]byte("A"), 4096)
+	appMu.Lock()
+	if _, err := srvConn.Write(part1); err != nil {
+		appMu.Unlock()
+		t.Fatalf("Write part1: %v", err)
+	}
+	appMu.Unlock()
+	// Drain part1 on the client so the 8 KiB outbound budget is clear before
+	// testing the tight-budget direct write + 4 KiB re-entrant observer write.
+	got1 := make([]byte, len(part1))
+	if _, err := io.ReadFull(cli, got1); err != nil {
+		t.Fatalf("ReadFull part1: %v", err)
+	}
+	// Drain any re-entrant payload triggered by part1's write turn.
+	if reentered.Load() {
+		gotRe1 := make([]byte, 4096)
+		if _, err := io.ReadFull(cli, gotRe1); err != nil {
+			t.Fatalf("ReadFull reentry1: %v", err)
+		}
+	}
+
+	// 2. Opt-in DirectSender on TLS (native unix) runs FinishDirectReport after
+	// both utls.writeMu and layerNode.leave release: tight MaxOutboundBuffered
+	// (8 KiB) with a 6 KiB direct write + 4 KiB re-entrant write must not
+	// deadlock or fail with spurious ErrOutboundOverflow.
+	part2Head := []byte("HEAD:")
+	part2Body := bytes.Repeat([]byte("B"), 6144)
+	reentered2 := false
+	if ds := writecontrol.DirectSenderOf(srvConn); ds != nil {
+		reentered.Store(false)
+		if _, direct, err := ds.WritevDirect([][]byte{part2Head, part2Body}); err != nil {
+			t.Fatalf("WritevDirect part2: %v", err)
+		} else if !direct {
+			if _, err := srvConn.Writev([][]byte{part2Head, part2Body}); err != nil {
+				t.Fatalf("Writev fallback part2: %v", err)
+			}
+		}
+		reentered2 = reentered.Load()
+	} else {
+		if _, err := srvConn.Writev([][]byte{part2Head, part2Body}); err != nil {
+			t.Fatalf("Writev part2: %v", err)
+		}
+	}
+
+	// 3. Drain part2 (+ step-2 re-entrant 4 KiB if triggered) before writing
+	// part3 under the 8 KiB bound.
+	wantPart2 := len(part2Head) + len(part2Body)
+	if reentered2 {
+		wantPart2 += 4096
+	}
+	got2 := make([]byte, wantPart2)
+	if _, err := io.ReadFull(cli, got2); err != nil {
+		t.Fatalf("ReadFull part2: %v", err)
+	}
+	part3 := bytes.Repeat([]byte("C"), 2048)
+	if _, err := srvConn.Write(part3); err != nil {
+		t.Fatalf("Write part3: %v", err)
+	}
+	if err := srvConn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	got3, err := io.ReadAll(cli)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	got := append(got2, got3...)
+	if !reentered.Load() {
+		t.Fatal("Observer.OnBytesWritten did not fire after handshake")
+	}
+	if ep := reentryEr.Load(); ep != nil {
+		t.Fatalf("re-entrant Write failed: %v", *ep)
+	}
+	if !bytes.Equal(got1, part1) {
+		t.Fatal("part1 payload corrupted")
+	}
+	if reentered2 && !bytes.Contains(got, bytes.Repeat([]byte("R"), 4096)) {
+		t.Fatal("re-entrant observer payload missing")
+	}
+	if !bytes.Contains(got, part2Body) || !bytes.Contains(got, part3) {
+		t.Fatal("one or more off-turn TLS payloads corrupted")
+	}
 }

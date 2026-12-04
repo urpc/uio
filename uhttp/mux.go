@@ -170,7 +170,7 @@ func (m *ServeMux) ServeHTTP(w ResponseWriter, r *Request) {
 	if staticHit == nil && method != MethodConnect && !(method == MethodOptions && len(rawPath) == 1 && rawPath[0] == '*') {
 		if !isCanonicalPath(rawPath) {
 			// Pass an owned string(rawPath) so cleanMuxPath never returns a
-			// subslice aliasing the pooled inbound chunk past flushPendingDiscard.
+			// subslice aliasing the connection's reusable head buffer.
 			clean := cleanMuxPath(string(rawPath))
 			if tbl.hasDynamic && len(clean) > 0 && clean[len(clean)-1] != '/' &&
 				!tbl.hasExactMatch(s2b(clean), method, slot) &&

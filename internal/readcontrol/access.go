@@ -2,10 +2,26 @@
 // and the protocol packages without exposing owner handles in the public API.
 package readcontrol
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/urpc/uio/internal/bytebuf"
+)
 
 // ErrUnsupported is shared with uio.ErrUnsupported without an import cycle.
 var ErrUnsupported = errors.New("unsupported method")
+
+// InboundDetacher lets a turn consumer take ownership of a pooled inbound
+// buffer holding the next n bytes without copying them. Returning ok=true
+// transfers ownership of buf to the caller and consumes those n bytes from the
+// inbound stream.
+//
+// The returned buf is strictly an opaque pool-release handle (its Bytes() may
+// be empty when the producer wrote directly into AvailableBuffer); callers must
+// read payload bytes only from data and release buf once via ReleaseBuffer.
+type InboundDetacher interface {
+	DetachInbound(n int) (buf *bytebuf.Buffer, data []byte, ok bool)
+}
 
 // Getter locates the control belonging to the original dynamic input boundary.
 // Implement it on a private zero-sized type in the boundary's owning package.

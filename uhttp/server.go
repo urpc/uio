@@ -19,23 +19,37 @@ package uhttp
 import (
 	"context"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/shardpool"
 	"github.com/urpc/uio/internal/userdata"
 )
 
-// Server is an HTTP/1.1 server built as a uio.Handler. Connections stay plain
-// sockets; each runs an httpConn state machine on its own turns with no
-// goroutine per request. The zero Options is usable (no Handler answers 501).
+// defaultPool lazily builds a package-wide typed shardpool shared by servers
+// that do not configure a custom Options.Executor. Using *asyncState directly
+// avoids IOTask interface boxing and enables AddKey/RemoveKey shard scaling
+// under high concurrency (32k+ connections).
+var defaultPool = sync.OnceValue(func() *shardpool.Pool[*asyncState] {
+	return shardpool.New[*asyncState](runtime.GOMAXPROCS(0), 1024, (*asyncState).ShardKey, (*asyncState).run)
+})
+
+// Server is an HTTP/1.1 server built as a uio.Handler. Connection I/O and
+// framing run on uio's non-blocking turns while handlers run asynchronously on
+// an Executor (defaulting to uio's elastic sharded worker pool). The zero
+// Options is usable (no Handler answers 404).
 type Server struct {
 	opts                 Options
-	h                    Handler // resolved once: native handler, net/http adapter, or nil
+	h                    Handler                         // resolved once: native handler, net/http adapter, or nil
+	exec                 uio.Executor                    // custom Options.Executor, or nil to use pool
+	pool                 *shardpool.Pool[*asyncState]    // defaultPool when opts.Executor == nil
 	ev                   *uio.Events
 	hasDrivers           atomic.Bool  // true once any connection is hijacked/tunneled to a uio.Handler
 	activeWriteDeadlines atomic.Int64 // live httpConn write deadlines currently armed
+	activeWriteWaiters   atomic.Int64 // live async handlers waiting in writeGate.wait
 	_                    [64]byte     // keep read-mostly server fields off stats stripes
 	stats                counters
 	registry             connRegistry // the connections serving HTTP, for Shutdown
@@ -48,7 +62,10 @@ type Server struct {
 // NewServer builds a Server. Configure transport layers (TLS/KCP/WS) through
 // Events().Listen(addr, uio.WithLayers(...)) for "http over X".
 func NewServer(opts Options) *Server {
-	s := &Server{opts: opts, h: resolveHandler(opts)}
+	s := &Server{opts: opts, h: resolveHandler(opts), exec: opts.Executor}
+	if s.exec == nil {
+		s.pool = defaultPool()
+	}
 	s.ev = &uio.Events{
 		Handler: uio.FuncHandler{
 			Open:  s.onOpen,
@@ -239,11 +256,11 @@ func (s *Server) onTimer(c uio.Conn) error {
 func (s *Server) onClose(c uio.Conn, err error) {
 	switch v := c.Userdata().(type) {
 	case *httpConn:
-		v.onClose()
+		canRecycle := v.onClose()
 		s.registry.remove(v)
-		if !v.retained {
-			// OnClose is the connection's final callback: nothing of it
-			// reaches v again, so v serves the next connection.
+		if canRecycle {
+			// OnClose is the connection's final callback and no async worker
+			// is still running against v, so v serves the next connection.
 			c.SetUserdata(nil)
 			v.recycle()
 		}
@@ -276,8 +293,8 @@ func (s *Server) onBytesWritten(c uio.Conn, n int) {
 	// pooled idle connection carries no deadline and the request path never
 	// touches the timer at all.
 	s.stats.local().bytesWritten.Add(uint64(n))
-	if !s.hasDrivers.Load() && s.opts.Executor == nil &&
-		c.OutboundBuffered() == 0 && s.activeWriteDeadlines.Load() == 0 {
+	if !s.hasDrivers.Load() && c.OutboundBuffered() == 0 &&
+		s.activeWriteDeadlines.Load() == 0 && s.activeWriteWaiters.Load() == 0 {
 		return
 	}
 	switch v := c.Userdata().(type) {

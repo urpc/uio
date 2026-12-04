@@ -28,6 +28,7 @@ import (
 
 	"time"
 
+	"github.com/urpc/uio/internal/bytebuf"
 	"github.com/urpc/uio/internal/readcontrol"
 	"github.com/urpc/uio/internal/writecontrol"
 )
@@ -353,7 +354,17 @@ func (s socketLower) SetWakeInterval(interval time.Duration) error {
 func (l *layerNode) LocalAddr() net.Addr  { return l.lower.LocalAddr() }
 func (l *layerNode) RemoteAddr() net.Addr { return l.lower.RemoteAddr() }
 
-func (l *layerNode) Unwrap() Conn                       { return l.lower }
+func (l *layerNode) Unwrap() Conn { return l.lower }
+
+// ShardKey forwards the underlying socket's scheduler shard key so upper
+// protocol pools (such as uhttp) keep a layered connection on the same shard
+// affinity as its transport turns.
+func (l *layerNode) ShardKey() uint32 {
+	if sk, ok := l.stack.socket.(interface{ ShardKey() uint32 }); ok {
+		return sk.ShardKey()
+	}
+	return 0
+}
 func (l *layerNode) Userdata() any                      { return l.stack.socket.Userdata() }
 func (l *layerNode) SetUserdata(value any)              { l.stack.socket.SetUserdata(value) }
 func (l *layerNode) SetDeadline(t time.Time) error      { return l.lower.SetDeadline(t) }
@@ -432,6 +443,113 @@ func (l *layerNode) Discard(n int) (int, error) {
 	l.reclaim()
 	l.roomMade()
 	return n, nil
+}
+
+// DetachInbound transfers ownership of l.deliveryBuf to the caller without
+// copying when it holds exactly the next n delivered bytes. Oversized buffers
+// holding tiny tails are left to reclaim rather than pinned by an async caller.
+func (l *layerNode) DetachInbound(n int) (*bytebuf.Buffer, []byte, bool) {
+	if n <= 0 || l.deliveryBuf == nil || l.held() != n {
+		return nil, nil, false
+	}
+	if cap := l.deliveryBuf.Cap(); cap > 4096 && cap > 4*n {
+		return nil, nil, false
+	}
+	buf := l.deliveryBuf
+	data := l.delivered[l.at : l.at+n : l.at+n]
+	l.deliveryBuf = nil
+	l.delivered = nil
+	l.at = 0
+	l.roomMade()
+	return buf, data, true
+}
+
+// connDirectSender exposes opt-in off-turn DirectSender on a single-layer stack
+// whose layer implements writecontrol.DirectLayerWriter above a native socket.
+// Regular Conn.Write/Writev are unaffected and preserve DESIGN §17 #16.
+func (l *layerNode) connDirectSender() writecontrol.DirectSender {
+	if l == nil || l.index != 0 || !l.isTop() {
+		return nil
+	}
+	dl, ok := l.conn.(writecontrol.DirectLayerWriter)
+	if !ok {
+		return nil
+	}
+	ds := directSocketOf(l.stack.socket)
+	if ds == nil {
+		return nil
+	}
+	return layerDirectSender{l: l, dl: dl, ds: ds}
+}
+
+type layerDirectSender struct {
+	l  *layerNode
+	dl writecontrol.DirectLayerWriter
+	ds writecontrol.DirectSocket
+}
+
+func (d layerDirectSender) WriteDirect(p []byte) (int, bool, error) {
+	if len(p) == 0 {
+		return 0, true, nil
+	}
+	if d.l.files.Load() != nil {
+		return 0, false, nil
+	}
+	if err := d.l.enter(len(p)); err != nil {
+		return 0, true, err
+	}
+	n, written, direct, claimed, overflow, err := func() (int, int, bool, bool, bool, error) {
+		defer d.l.leave(len(p))
+		n, written, direct, claimed, overflow, err := d.dl.OnWriteDirect(p, d.ds)
+		if direct && err != nil && d.l.isTop() {
+			d.l.stack.noteRefused(err)
+		}
+		return n, written, direct, claimed, overflow, err
+	}()
+	if claimed {
+		d.ds.FinishDirectReport(written, overflow)
+	}
+	if !direct {
+		return 0, false, nil
+	}
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	return n, true, err
+}
+
+func (d layerDirectSender) WritevDirect(vec [][]byte) (int, bool, error) {
+	size := 0
+	for _, segment := range vec {
+		size += len(segment)
+	}
+	if size == 0 {
+		return 0, true, nil
+	}
+	if d.l.files.Load() != nil {
+		return 0, false, nil
+	}
+	if err := d.l.enter(size); err != nil {
+		return 0, true, err
+	}
+	n, written, direct, claimed, overflow, err := func() (int, int, bool, bool, bool, error) {
+		defer d.l.leave(size)
+		n, written, direct, claimed, overflow, err := d.dl.OnWritevDirect(vec, d.ds)
+		if direct && err != nil && d.l.isTop() {
+			d.l.stack.noteRefused(err)
+		}
+		return n, written, direct, claimed, overflow, err
+	}()
+	if claimed {
+		d.ds.FinishDirectReport(written, overflow)
+	}
+	if !direct {
+		return 0, false, nil
+	}
+	if err == nil && n < size {
+		err = io.ErrShortWrite
+	}
+	return n, true, err
 }
 
 // Read is non-blocking, as the socket's is, and reports io.EOF once the

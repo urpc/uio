@@ -3843,3 +3843,55 @@ func TestPacketLayerTurnEndAndUDPCachedBatch(t *testing.T) {
 		t.Fatal("non-fdConn socketLower reported MorePacketsInBatch")
 	}
 }
+
+func TestLayerNodeDetachInbound(t *testing.T) {
+	st := contractStack(&contractTransport{}, FuncHandler{}, PassThrough{})
+	node := st.layers[0]
+
+	// Empty delivery returns false.
+	if buf, data, ok := node.DetachInbound(4); ok || buf != nil || data != nil {
+		t.Fatalf("empty DetachInbound = (%v, %v, %v), want false", buf, data, ok)
+	}
+
+	// Non-pooled delivery (deliveryBuf == nil) returns false.
+	node.delivered = []byte("hello")
+	node.at = 0
+	if _, _, ok := node.DetachInbound(5); ok {
+		t.Fatal("DetachInbound succeeded without pooled deliveryBuf")
+	}
+	node.delivered = nil
+
+	// Partial detach (held > n) declines so pipelined trailing bytes stay intact.
+	b := AcquireBuffer(4096)
+	raw := b.AvailableBuffer()[:10]
+	copy(raw, "0123456789")
+	node.deliveryBuf = b
+	node.delivered = raw
+	node.at = 2
+	if _, _, ok := node.DetachInbound(4); ok {
+		t.Fatal("DetachInbound accepted partial held slice")
+	}
+
+	// Exact detach at non-zero offset transfers buffer with clipped capacity.
+	gotBuf, gotData, ok := node.DetachInbound(8)
+	if !ok || gotBuf != b || string(gotData) != "23456789" {
+		t.Fatalf("DetachInbound(8) = (%v, %q, %v), want (b, 23456789, true)", gotBuf, gotData, ok)
+	}
+	if cap(gotData) != len(gotData) {
+		t.Fatalf("detached slice cap = %d, want clipped to len %d", cap(gotData), len(gotData))
+	}
+	if node.deliveryBuf != nil || node.held() != 0 {
+		t.Fatalf("node retained delivery after detach: buf=%v held=%d", node.deliveryBuf, node.held())
+	}
+	ReleaseBuffer(gotBuf)
+
+	// Oversized buffer (>4 KiB and >4x payload) declines rather than pinning.
+	big := AcquireBuffer(16 << 10)
+	node.deliveryBuf = big
+	node.delivered = big.AvailableBuffer()[:32]
+	node.at = 0
+	if _, _, ok := node.DetachInbound(32); ok {
+		t.Fatal("DetachInbound pinned oversized 16 KiB buffer for 32-byte tail")
+	}
+	node.releaseDelivery()
+}

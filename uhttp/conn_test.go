@@ -150,26 +150,6 @@ func TestHandlerIgnoresBody(t *testing.T) {
 	}
 }
 
-// A handler that ignores a chunked body: drain keeps the connection usable.
-func TestHandlerIgnoresChunkedBody(t *testing.T) {
-	h := HandlerFunc(func(w ResponseWriter, r *Request) {
-		w.Header().Set("X-Path", string(r.URI.Path))
-		w.WriteString("ok")
-	})
-	addr := startServer(t, h, Options{})
-	c, br := dial(t, addr)
-	fmt.Fprintf(c, "POST /first HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
-	fmt.Fprintf(c, "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
-	fmt.Fprintf(c, "GET /second HTTP/1.1\r\nHost: x\r\n\r\n")
-	r1 := readResp(t, br, "POST")
-	io.ReadAll(r1.Body)
-	r2 := readResp(t, br, "GET")
-	io.ReadAll(r2.Body)
-	if r2.Header.Get("X-Path") != "/second" {
-		t.Fatalf("second path = %q (chunked body not drained?)", r2.Header.Get("X-Path"))
-	}
-}
-
 // An error reply with pending inbound body must still reach the client
 // (lingering drain avoids a reset discarding the reply).
 func TestErrorReplyWithPendingBody(t *testing.T) {
@@ -827,12 +807,9 @@ func TestKeepAliveSurvivesWriteTimeout(t *testing.T) {
 	}
 }
 
-// A sync handler's response to a client that stopped reading is cut by
-// WriteTimeout on both backends. The first flush drains the queue, so the
-// deadline must arm on the stall that follows, not only on a flush that leaves
-// bytes behind — the stdio writer once reported a batch only once all of it was
-// out, and a stalled batch never armed the deadline at all.
-func TestSyncWriteTimeoutCutsStalledClient(t *testing.T) {
+// A response to a client that stopped reading is cut by WriteTimeout on both
+// backends even when an initial small write drained before a later write stalls.
+func TestWriteTimeoutCutsStalledClient(t *testing.T) {
 	const size = 64 << 20
 	h := HandlerFunc(func(w ResponseWriter, r *Request) {
 		w.Header().Set("Content-Length", fmt.Sprint(size))

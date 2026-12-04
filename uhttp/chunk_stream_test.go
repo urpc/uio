@@ -140,28 +140,70 @@ func refDecode(buf []byte) []byte {
 	}
 }
 
-// checkChunkStream compares the streaming decoder with the buffered chunkScan
-// over the same bytes: a body the walk accepts whole, the stream accepts with
-// the same decoded bytes; a body the walk refuses, the stream never completes.
+// chunkOracle is a reference whole-buffer chunked framing validator used to
+// differential-test chunkStream under arbitrary read splits.
+func chunkOracle(buf []byte, maxTrailer int) (end int, ok bool) {
+	off := 0
+	for {
+		i := bytes.Index(buf[off:], crlf)
+		if i < 0 || i > maxChunkLine {
+			return 0, false
+		}
+		line := buf[off : off+i]
+		if ext := bytes.IndexByte(line, ';'); ext >= 0 {
+			line = line[:ext]
+		}
+		size, valid := parseHex(line)
+		if !valid {
+			return 0, false
+		}
+		off += i + 2
+		if size == 0 {
+			trailStart := off
+			for {
+				j := bytes.Index(buf[off:], crlf)
+				if j < 0 {
+					return 0, false
+				}
+				field := buf[off : off+j]
+				off += j + 2
+				if off-trailStart > maxTrailer {
+					return 0, false
+				}
+				if j == 0 {
+					return off, true
+				}
+				if checkTrailerLine(field) != nil {
+					return 0, false
+				}
+			}
+		}
+		if int64(len(buf)-off) < size+2 {
+			return 0, false
+		}
+		if buf[off+int(size)] != '\r' || buf[off+int(size)+1] != '\n' {
+			return 0, false
+		}
+		off += int(size) + 2
+	}
+}
+
+// checkChunkStream compares the streaming decoder with the reference oracle
+// over the same bytes: a body the oracle accepts whole, the stream accepts with
+// the same decoded bytes; a body the oracle refuses, the stream never completes.
 func checkChunkStream(t *testing.T, buf []byte, step, maxTrail int) {
 	t.Helper()
-	var scan chunkScan
-	end, done, _ := scan.advance(buf, maxTrail)
-	if done {
-		// The inline path validates the trailer section separately from the
-		// framing walk; the stream does both, so the oracle must too.
-		done = validTrailerSection(buf[scan.trailers:end])
-	}
+	end, done := chunkOracle(buf, maxTrail)
 	sdone, serr, decoded := runChunkStream(buf, step, maxTrail)
 	if done {
 		if !sdone || serr != nil {
-			t.Fatalf("walk accepts %q (end %d) but stream done=%v err=%v", buf, end, sdone, serr)
+			t.Fatalf("oracle accepts %q (end %d) but stream done=%v err=%v", buf, end, sdone, serr)
 		}
 		if want := refDecode(buf[:end]); !bytes.Equal(decoded, want) {
 			t.Fatalf("stream decoded %q, want %q for %q", decoded, want, buf)
 		}
 	} else if sdone {
-		t.Fatalf("walk refuses %q but stream completed with %q", buf, decoded)
+		t.Fatalf("oracle refuses %q but stream completed with %q", buf, decoded)
 	}
 }
 

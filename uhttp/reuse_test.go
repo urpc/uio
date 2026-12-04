@@ -17,10 +17,8 @@
 package uhttp
 
 import (
-	"bufio"
 	"fmt"
 	"io"
-	"net"
 	"strconv"
 	"testing"
 	"time"
@@ -91,55 +89,6 @@ func TestClosedConnectionStateDoesNotLeakIntoTheNext(t *testing.T) {
 			if want := fmt.Sprintf("1 false %s", local); string(body) != want {
 				t.Fatalf("connection %d: body %q, want %q", i, body, want)
 			}
-		}
-		_ = c.Close()
-		waitNoConns(t, srv)
-	}
-}
-
-// A Defer resume func outlives its connection: a stale one, called after its
-// client left, must not finish a later connection's parked response.
-func TestStaleDeferResumeLeavesLaterConnectionsAlone(t *testing.T) {
-	type parked struct {
-		w      ResponseWriter
-		resume func()
-	}
-	parks := make(chan parked, 1)
-	srv, addr := startStatsServer(t, HandlerFunc(func(w ResponseWriter, r *Request) {
-		if resume := w.Defer(); resume != nil {
-			parks <- parked{w, resume}
-			return
-		}
-		_, _ = w.WriteString("unparked")
-	}))
-	park := func() (net.Conn, *bufio.Reader, parked) {
-		c, br := dial(t, addr)
-		fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
-		select {
-		case p := <-parks:
-			return c, br, p
-		case <-time.After(5 * time.Second):
-			t.Fatal("the request was never parked")
-		}
-		return nil, nil, parked{}
-	}
-	for round := range 10 {
-		stale, _, ps := park()
-		_ = stale.Close()
-		waitNoConns(t, srv)
-		c, br, p := park()
-		ps.resume()
-		_ = c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-		if _, err := br.Peek(1); err == nil {
-			t.Fatalf("round %d: a stale resume finished another connection's response", round)
-		}
-		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-		_, _ = p.w.WriteString("late")
-		p.resume()
-		resp := readResp(t, br, "GET")
-		body, _ := io.ReadAll(resp.Body)
-		if string(body) != "late" {
-			t.Fatalf("round %d: body %q", round, body)
 		}
 		_ = c.Close()
 		waitNoConns(t, srv)
