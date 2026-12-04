@@ -207,6 +207,29 @@ func (w *responseWriter) reset(conn uio.Conn, req *Request, buf []byte) {
 	w.buf = buf[:0]
 }
 
+// resetAsync resets per-request fields for a reused connection whose
+// connection-scoped fields (hc, conn, req, direct, layered, useOwned) were
+// bound once in newHTTPConn.
+func (w *responseWriter) resetAsync(buf []byte, gate *writeGate) {
+	if w.ownedBuf != nil {
+		w.releaseOwned()
+	}
+	w.header.reset()
+	w.status = 0
+	w.wroteHeader = false
+	w.chunked = false
+	w.hasCL = false
+	w.contentLen = 0
+	w.wrote = 0
+	w.noBody = false
+	w.hijacked = false
+	w.interimSent = false
+	w.headPending = false
+	w.gate = gate
+	w.baseBuf = buf[:0]
+	w.buf = buf[:0]
+}
+
 func (w *responseWriter) Header() *Header { return &w.header }
 func (w *responseWriter) Status() int     { return w.status }
 
@@ -582,7 +605,13 @@ func (w *responseWriter) ensureHeader() error {
 }
 
 func (w *responseWriter) ensureHeaderFastOK() bool {
-	b := append(w.buf[:0], cachedDateOK()...)
+	var head string
+	if s := coarseState.Load(); s != nil {
+		head = s.okDate
+	} else {
+		head = loadCachedDate().okDate
+	}
+	b := append(w.buf[:0], head...)
 	var hasCL bool
 	for i := range w.header.kv {
 		k := w.header.kv[i].key
@@ -601,11 +630,7 @@ func (w *responseWriter) ensureHeaderFastOK() bool {
 			case "application/json; charset=utf-8":
 				b = append(b, "Content-Type: application/json; charset=utf-8\r\n"...)
 			default:
-				if isCleanASCIIHeaderVal(v) {
-					b = appendCleanHeader(b, k, v)
-				} else {
-					b = appendSanitizedHeaderStr(b, k, v)
-				}
+				b = appendFastHeaderVal(b, k, v)
 			}
 		case "Content-Length":
 			if hasCL {
@@ -629,28 +654,14 @@ func (w *responseWriter) ensureHeaderFastOK() bool {
 			case "br":
 				b = append(b, "Content-Encoding: br\r\n"...)
 			default:
-				if isCleanASCIIHeaderVal(v) {
-					b = appendCleanHeader(b, k, v)
-				} else {
-					b = appendSanitizedHeaderStr(b, k, v)
-				}
+				b = appendFastHeaderVal(b, k, v)
 			}
 		default:
-			switch len(k) {
-			case 4:
-				if equalFoldStrLower(k, "date") {
-					goto slow
-				}
-			case 14:
-				if equalFoldStrLower(k, "content-length") {
-					goto slow
-				}
-			case 17:
-				if equalFoldStrLower(k, "transfer-encoding") {
-					goto slow
-				}
+			var ok bool
+			b, ok = appendFastHeaderOther(b, k, v)
+			if !ok {
+				goto slow
 			}
-			b = appendSanitizedHeaderStr(b, k, v)
 		}
 	}
 	if !hasCL {
@@ -667,6 +678,33 @@ slow:
 	w.contentLen = 0
 	w.buf = b[:0]
 	return false
+}
+
+//go:noinline
+func appendFastHeaderVal(b []byte, k, v string) []byte {
+	if isCleanASCIIHeaderVal(v) {
+		return appendCleanHeader(b, k, v)
+	}
+	return appendSanitizedHeaderStr(b, k, v)
+}
+
+//go:noinline
+func appendFastHeaderOther(b []byte, k, v string) ([]byte, bool) {
+	switch len(k) {
+	case 4:
+		if equalFoldStrLower(k, "date") {
+			return b, false
+		}
+	case 14:
+		if equalFoldStrLower(k, "content-length") {
+			return b, false
+		}
+	case 17:
+		if equalFoldStrLower(k, "transfer-encoding") {
+			return b, false
+		}
+	}
+	return appendSanitizedHeaderStr(b, k, v), true
 }
 
 func (w *responseWriter) ensureHeaderSlow() error {
@@ -1021,6 +1059,7 @@ type cachedDateValue struct {
 	okDate   string
 }
 
+//go:noinline
 func loadCachedDate() *cachedDateValue {
 	now := time.Now()
 	sec := now.Unix()

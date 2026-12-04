@@ -68,12 +68,16 @@ type httpConn struct {
 	lingering     bool        // error reply sent; draining inbound before close (avoid RST)
 	lingerDrained int         // inbound bytes discarded while lingering
 	lingerLimit   int         // byte cap for lingering drain (0 = time-bounded only)
-	idle          atomic.Bool // keep-alive waiting (no request in flight)
-	async     *asyncState // non-nil while an async handler runs
-	asyncBuf  asyncState  // embedded reusable asyncState for keep-alive requests
-	// workerActive is 1 while an async worker is executing asyncBuf.run() and
-	// 0 otherwise. onClose recycles hc only when !retained && workerActive == 0.
-	workerActive atomic.Int32
+	// Hot completion fields touched together at the end of asyncState.run(),
+	// kept contiguous right before asyncBuf to minimize L3 cache misses at
+	// 32k+ concurrent connections.
+	idle         atomic.Bool  // keep-alive waiting (no request in flight)
+	workerActive atomic.Int32 // 1 while an async worker runs asyncBuf.run(), 0 otherwise
+	lastActive   atomic.Int64 // unix nano the connection opened or last ended a response
+	wakeArmedDue atomic.Int64 // unix nano of the currently armed wake deadline (0: none)
+	wdAt         atomic.Int64 // when write deadline was last set (0: none)
+	async        *asyncState  // non-nil while an async handler runs
+	asyncBuf     asyncState   // embedded reusable asyncState for keep-alive requests
 	// gate holds async handlers' writes for room; built by the first async
 	// dispatch. Atomic: the write observer reads it on any goroutine.
 	gate atomic.Pointer[writeGate]
@@ -82,24 +86,11 @@ type httpConn struct {
 	// releases it.
 	ahead atomic.Pointer[readcontrol.Pause]
 
-	lastActive atomic.Int64 // unix nano the connection opened or last ended a response; the idle clock counts from it
-	// wakeArmedDue is the unix nano of the wake deadline currently armed on the
-	// connection (0: none). scheduleWake arms only when the desired deadline is
-	// EARLIER than the one pending, so a busy keep-alive connection arms
-	// nothing per request; the earlier timer fires, sees the state not expired,
-	// and re-arms itself for the true deadline. Atomic so an off-turn async
-	// worker can verify an adequate timer stands before skipping Wake.
-	wakeArmedDue atomic.Int64
-	headSince    int64 // unix nano a pending head's clock started: the open for the first head, its first byte for later ones (0: none)
-	bodySince    int64 // unix nano of the turn that left a body incomplete (0: none)
+	headSince int64 // unix nano a pending head's clock started: the open for the first head, its first byte for later ones (0: none)
+	bodySince int64 // unix nano of the turn that left a body incomplete (0: none)
 
-	// wdAt is when the write deadline was last set (0: none), so a fully
-	// flushed response (the common case) never touches the timer at all.
-	// Atomic: an async handler's writes flush off-turn and report through
-	// onBytesWritten there, beside the turn's own bookkeeping. wdMu orders
-	// arming against clearing; see noteWriteProgress.
+	// wdMu orders arming against clearing wdAt; see noteWriteProgress.
 	wdMu sync.Mutex
-	wdAt atomic.Int64
 
 	// retained marks state that code outliving the connection may still
 	// reach — the driver of a hijacked or tunneled connection — so its close
@@ -170,6 +161,12 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	hc.direct = writecontrol.DirectSenderOf(c)
 	_, hc.layered = c.(interface{ Unwrap() uio.Conn })
 	hc.useOwned = hc.direct == nil && !hc.layered
+	hc.asyncBuf.rw.hc = hc
+	hc.asyncBuf.rw.conn = c
+	hc.asyncBuf.rw.req = &hc.req
+	hc.asyncBuf.rw.direct = hc.direct
+	hc.asyncBuf.rw.layered = hc.layered
+	hc.asyncBuf.rw.useOwned = hc.useOwned
 	hc.lim = srv.opts.limits()
 	hc.maxBody = srv.opts.maxBodyBytes()
 	if sk, ok := c.(interface{ ShardKey() uint32 }); ok {
@@ -209,15 +206,26 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	hc.idle.Store(true)
 	hc.lastActive.Store(nowNano)
 	if headerTimeout > 0 {
-		due := nowNano + int64(headerTimeout)
+		due := nowNano + int64(headerTimeout) + hc.wakeJitter(headerTimeout)
 		hc.wakeArmedDue.Store(due)
 		_ = hc.conn.SetWakeDeadline(time.Unix(0, due))
 	} else if idleTimeout > 0 {
-		due := nowNano + int64(idleTimeout)
+		due := nowNano + int64(idleTimeout) + hc.wakeJitter(idleTimeout)
 		hc.wakeArmedDue.Store(due)
 		_ = hc.conn.SetWakeDeadline(time.Unix(0, due))
 	}
 	return hc
+}
+
+// wakeJitter spreads multi-second wake deadlines across 128 × 4ms timewheel
+// slots (0..508ms) so connections accepted within the same 100ms coarse clock
+// tick do not pile into one bucket and contend on the wheel lock when re-arming.
+// Sub-5s timeouts receive zero jitter.
+func (hc *httpConn) wakeJitter(d time.Duration) int64 {
+	if d < 5*time.Second {
+		return 0
+	}
+	return int64(hc.key&0x7F) * int64(4*time.Millisecond)
 }
 
 // wakeDue is the deadline the connection's wake timer should hold next: the
@@ -234,18 +242,18 @@ func (hc *httpConn) wakeDue() int64 {
 	}
 	if hc.state == stateHead && hc.headSince != 0 {
 		if d := hc.srv.opts.headerTimeout(); d > 0 {
-			return hc.headSince + int64(d)
+			return hc.headSince + int64(d) + hc.wakeJitter(d)
 		}
 	}
 	if hc.state == stateBody {
 		if since := hc.bodySince; since != 0 {
 			if d := hc.srv.opts.bodyTimeout(); d > 0 {
-				return since + int64(d)
+				return since + int64(d) + hc.wakeJitter(d)
 			}
 		}
 	}
 	if d := hc.srv.opts.idleTimeout(); d > 0 {
-		return hc.lastActive.Load() + int64(d)
+		return hc.lastActive.Load() + int64(d) + hc.wakeJitter(d)
 	}
 	return 0
 }
