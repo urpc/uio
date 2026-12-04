@@ -18,6 +18,7 @@ package uhttp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -101,6 +102,16 @@ func TestRequestContextDefault(t *testing.T) {
 	var r Request
 	if r.Context() == nil {
 		t.Fatal("zero-value Context should default to Background")
+	}
+	type ctxKey struct{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "v1")
+	r.SetContext(ctx)
+	if got := r.Context().Value(ctxKey{}); got != "v1" {
+		t.Fatalf("Context().Value = %v, want v1", got)
+	}
+	r.SetContext(nil)
+	if r.Context() == nil || r.Context().Value(ctxKey{}) != nil {
+		t.Fatal("SetContext(nil) did not reset to Background")
 	}
 }
 

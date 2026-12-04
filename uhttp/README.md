@@ -330,6 +330,37 @@ Without `ConnectDial`, `CONNECT` is answered 501; a failed dial 502; a malformed
 authority (no port, or userinfo) or a `CONNECT` carrying a body 400. The
 connection is hijacked for the tunnel's lifetime — no keep-alive afterwards.
 
+## Middleware
+
+The companion package `github.com/urpc/uio/uhttp/middleware` provides composable
+HTTP/1.1 middleware built over `uhttp.Handler` without adding external
+dependencies or modifying the transport:
+
+- `Chain` — composes `Middleware` outermost-first.
+- `Recover` / `RecoverWith` — panic recovery (optional stack capture and hook).
+- `Logger` / `LoggerWith` — pooled access logging with `Skip` support.
+- `Compress` / `CompressWith` — pooled gzip compression with minimum-size
+  buffering, `Accept-Encoding` q-value negotiation, MIME exclusions, and
+  zero-copy passthrough for small/excluded `SendFile` and `WriteShared`.
+- `CORS` / `CORSWith` — precompiled Fetch/CORS origin and preflight handling.
+- `RequestID` / `RequestIDWith` / `GetRequestID` — incoming validation,
+  lock-free ID generation, and context propagation via `Request.SetContext`.
+- `Timeout` — cooperative `context.WithTimeout` deadline with automatic `504`
+  fallback when the handler returns uncommitted after expiry.
+
+```go
+h := middleware.Chain(
+	mux,
+	middleware.RequestID(),
+	middleware.Logger(nil),
+	middleware.Recover(),
+	middleware.Timeout(5*time.Second),
+	middleware.CORS(),
+	middleware.Compress(),
+)
+srv := uhttp.NewServer(uhttp.Options{Handler: h})
+```
+
 ## Request smuggling defenses
 
 Framing is resolved strictly, and ambiguous input is rejected before the handler

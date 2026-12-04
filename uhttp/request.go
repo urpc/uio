@@ -162,12 +162,19 @@ func (r *Request) SetPathValue(name, value string) {
 	r.addPathParam(name, val)
 }
 
-// Context returns the request's context, cancelled when the connection closes.
+// Context returns the request's context, defaulting to context.Background().
 func (r *Request) Context() context.Context {
 	if r.ctx == nil {
 		return context.Background()
 	}
 	return r.ctx
+}
+
+// SetContext replaces the request's context in place without copying r.
+// Passing nil resets the context to context.Background(). Middleware using
+// SetContext should restore the previous context before returning.
+func (r *Request) SetContext(ctx context.Context) {
+	r.ctx = ctx
 }
 
 // RawHead returns the raw request head block (request line + headers, ending in

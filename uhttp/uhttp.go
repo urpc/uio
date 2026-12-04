@@ -73,6 +73,7 @@ const (
 	StatusNotImplemented     = 501
 	StatusBadGateway         = 502
 	StatusServiceUnavailable = 503
+	StatusGatewayTimeout     = 504
 	StatusHTTPVersionNotSup  = 505
 )
 
@@ -145,6 +146,8 @@ func statusText(code int) string {
 		return "Bad Gateway"
 	case 503:
 		return "Service Unavailable"
+	case 504:
+		return "Gateway Timeout"
 	case 505:
 		return "HTTP Version Not Supported"
 	}
