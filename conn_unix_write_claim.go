@@ -107,6 +107,9 @@ func (conn *fdConn) tryClaimWrite(extra uint32) bool {
 // writeCloseWaitFlag, to be handed back to the connection's turn now.
 func (conn *fdConn) releaseWrite() {
 	old := conn.writeState.And(^(writeOwnerFlag | writeTurnHeldFlag | writeTurnFlushFlag | writeBorrowFlag))
+	if old&writeBorrowFlag != 0 {
+		conn.notifyWriteSpace()
+	}
 	if old&writeCloseWaitFlag != 0 {
 		conn.writeState.And(^writeCloseWaitFlag)
 		// A stopped loop's shutdown pass releases the connection instead.

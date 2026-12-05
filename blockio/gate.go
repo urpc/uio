@@ -49,23 +49,38 @@ const (
 //     into the transport or waits on a channel while holding mu.
 //   - The writecontrol watcher checks waiters atomically before acquiring mu
 //     to broadcast on notify (R1: non-blocking, zero alloc when idle).
+type ownedWaiter struct {
+	prev   *ownedWaiter
+	next   *ownedWaiter
+	wake   chan struct{}
+	queued bool
+	woken  bool
+}
+
 type writeGate struct {
 	raw           uio.Conn
 	outboundLimit int // transport's static MaxOutboundBuffered (0 = unlimited/dynamic)
 	wmu           sync.Mutex
 	waiters       atomic.Int32
+	ownedQueued   atomic.Int32  // mirrors queued ownedWaiter count for lock-free fast path
+	closed        atomic.Bool   // mirrors cause != nil for lock-free fast path
+	hasDeadline   atomic.Bool   // mirrors !wdl.IsZero() for lock-free fast path
 	seq           atomic.Uint64 // incremented on every write-progress signal
 	done          chan struct{}
 
-	mu     sync.Mutex
-	cause  error
-	wdl    time.Time
-	notify chan struct{} // broadcast channel closed and replaced on signal/deadline change
+	mu        sync.Mutex
+	cause     error
+	wdl       time.Time
+	notify    chan struct{} // broadcast channel closed and replaced on signal/deadline change
+	dlNotify  chan struct{} // broadcast channel closed and replaced on deadline change only
+	ownedHead *ownedWaiter
+	ownedTail *ownedWaiter
 }
 
 func (g *writeGate) init() {
 	g.done = make(chan struct{})
 	g.notify = make(chan struct{})
+	g.dlNotify = make(chan struct{})
 }
 
 func (g *writeGate) bind(raw uio.Conn) bool {
@@ -98,6 +113,7 @@ func (g *writeGate) close(err error) {
 	g.mu.Lock()
 	if g.cause == nil {
 		g.cause = err
+		g.closed.Store(true)
 		close(g.done)
 	}
 	g.mu.Unlock()
@@ -107,8 +123,54 @@ func (g *writeGate) close(err error) {
 func (g *writeGate) setWriteDeadline(t time.Time) {
 	g.mu.Lock()
 	g.wdl = t
+	g.hasDeadline.Store(!t.IsZero())
 	close(g.notify)
 	g.notify = make(chan struct{})
+	close(g.dlNotify)
+	g.dlNotify = make(chan struct{})
+	g.mu.Unlock()
+}
+
+func (g *writeGate) enqueueOwnedLocked(w *ownedWaiter) {
+	w.prev = g.ownedTail
+	w.next = nil
+	if g.ownedTail != nil {
+		g.ownedTail.next = w
+	} else {
+		g.ownedHead = w
+	}
+	g.ownedTail = w
+	w.queued = true
+	g.ownedQueued.Add(1)
+	if g.ownedHead == w && !w.woken {
+		w.woken = true
+		close(w.wake)
+	}
+}
+
+func (g *writeGate) dequeueOwned(w *ownedWaiter) {
+	g.mu.Lock()
+	if w.queued {
+		wasHead := g.ownedHead == w
+		if w.prev != nil {
+			w.prev.next = w.next
+		} else {
+			g.ownedHead = w.next
+		}
+		if w.next != nil {
+			w.next.prev = w.prev
+		} else {
+			g.ownedTail = w.prev
+		}
+		w.prev = nil
+		w.next = nil
+		w.queued = false
+		g.ownedQueued.Add(-1)
+		if wasHead && g.ownedHead != nil && !g.ownedHead.woken {
+			g.ownedHead.woken = true
+			close(g.ownedHead.wake)
+		}
+	}
 	g.mu.Unlock()
 }
 
@@ -302,15 +364,46 @@ func (g *writeGate) writeOwnedContext(ctx context.Context, buf *uio.Buffer) (int
 		limit = writeWindow
 	}
 
+	// Fast path: when neither closed nor write-deadlined, no earlier caller is
+	// queued waiting for space, and the frame fits within the outbound
+	// limit/window, submit directly to raw.WriteOwned without acquiring g.mu.
+	if !g.closed.Load() && !g.hasDeadline.Load() && g.ownedQueued.Load() == 0 {
+		if g.outboundLimit > 0 && n > g.outboundLimit {
+			uio.ReleaseBuffer(buf)
+			return 0, uio.ErrOutboundOverflow
+		}
+		if buffered := g.raw.OutboundBuffered(); buffered == 0 || buffered+n <= limit {
+			written, err := g.raw.WriteOwned(buf)
+			if err == nil {
+				return written, nil
+			}
+			if !errors.Is(err, uio.ErrOutboundOverflow) {
+				if written == 0 && g.closed.Load() {
+					g.mu.Lock()
+					cause := g.cause
+					g.mu.Unlock()
+					if cause != nil {
+						return 0, cause
+					}
+				}
+				return written, err
+			}
+		}
+	}
+
 	var (
 		ctxDone <-chan struct{}
 		timer   *time.Timer
 		waiting bool
+		me      *ownedWaiter
 	)
 	if ctx != nil {
 		ctxDone = ctx.Done()
 	}
 	defer func() {
+		if me != nil {
+			g.dequeueOwned(me)
+		}
 		if waiting {
 			g.waiters.Add(-1)
 		}
@@ -321,7 +414,13 @@ func (g *writeGate) writeOwnedContext(ctx context.Context, buf *uio.Buffer) (int
 
 	for {
 		g.mu.Lock()
-		cause, deadline, notify := g.cause, g.wdl, g.notify
+		cause, deadline, notify, dlNotify := g.cause, g.wdl, g.notify, g.dlNotify
+		var isHead bool
+		if me != nil {
+			isHead = g.ownedHead == me
+		} else {
+			isHead = g.ownedHead == nil
+		}
 		g.mu.Unlock()
 
 		if cause != nil {
@@ -345,32 +444,45 @@ func (g *writeGate) writeOwnedContext(ctx context.Context, buf *uio.Buffer) (int
 			return 0, uio.ErrOutboundOverflow
 		}
 
-		// Admit when the frame fits within the effective window, when the
-		// queue is completely empty (so frames larger than the default 512 KiB
-		// soft window on an unlimited transport still submit atomically), or
-		// when the write half is already ending/closed so CloseWrite wakes
-		// parked writers with the transport's close error even if buffered
-		// bytes remain ahead of a stalled peer.
-		buffered := g.raw.OutboundBuffered()
-		writeEnding := g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0
-		if buffered == 0 || buffered+n <= limit || writeEnding {
-			written, err := g.raw.WriteOwned(buf)
-			if err == nil {
-				return written, nil
+		// Only the FIFO head (or a direct caller when no queue exists yet) may
+		// submit to raw.WriteOwned, preventing smaller frames from barging ahead
+		// and starving a parked large frame.
+		if isHead {
+			// Admit when the frame fits within the effective window, when the
+			// queue is completely empty (so frames larger than the default 512 KiB
+			// soft window on an unlimited transport still submit atomically), or
+			// when the write half is already ending/closed so CloseWrite wakes
+			// parked writers with the transport's close error even if buffered
+			// bytes remain ahead of a stalled peer.
+			buffered := g.raw.OutboundBuffered()
+			writeEnding := g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0
+			if buffered == 0 || buffered+n <= limit || writeEnding {
+				written, err := g.raw.WriteOwned(buf)
+				if err == nil {
+					return written, nil
+				}
+				if !errors.Is(err, uio.ErrOutboundOverflow) {
+					// raw.WriteOwned already consumed buf on non-overflow errors.
+					return written, err
+				}
+				if writeEnding || g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0 {
+					// Defensive: e.g. a stream aborted with ErrOutboundOverflow.
+					uio.ReleaseBuffer(buf)
+					return 0, err
+				}
+				// ErrOutboundOverflow left buf owned by us; wait for room and retry.
 			}
-			if !errors.Is(err, uio.ErrOutboundOverflow) {
-				// raw.WriteOwned already consumed buf on non-overflow errors.
-				return written, err
-			}
-			if writeEnding || g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0 {
-				// Defensive: e.g. a stream aborted with ErrOutboundOverflow.
-				uio.ReleaseBuffer(buf)
-				return 0, err
-			}
-			// ErrOutboundOverflow left buf owned by us; wait for room and retry.
 		}
 
-		if !waiting {
+		if me == nil {
+			me = &ownedWaiter{wake: make(chan struct{})}
+			g.mu.Lock()
+			g.enqueueOwnedLocked(me)
+			g.mu.Unlock()
+			continue
+		}
+
+		if isHead && !waiting {
 			g.waiters.Add(1)
 			waiting = true
 			// Re-snapshot notify and re-check room after publishing waiters > 0
@@ -395,11 +507,21 @@ func (g *writeGate) writeOwnedContext(ctx context.Context, buf *uio.Buffer) (int
 			timer.Stop()
 		}
 
-		select {
-		case <-notify:
-		case <-g.done:
-		case <-ctxDone:
-		case <-expiry:
+		if isHead {
+			select {
+			case <-notify:
+			case <-g.done:
+			case <-ctxDone:
+			case <-expiry:
+			}
+		} else {
+			select {
+			case <-me.wake:
+			case <-dlNotify:
+			case <-g.done:
+			case <-ctxDone:
+			case <-expiry:
+			}
 		}
 	}
 }

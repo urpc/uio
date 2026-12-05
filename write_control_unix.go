@@ -112,6 +112,7 @@ func (conn *fdConn) BorrowTurnWrite(minCap int) (*bytebuf.Buffer, bool) {
 			conn.releaseWriteAndKick()
 		} else if borrowFlag != 0 {
 			conn.writeState.And(^borrowFlag)
+			conn.notifyWriteSpace()
 		}
 	}
 	holder := conn.scratch
@@ -153,6 +154,7 @@ func (conn *fdConn) CommitTurnWrite(n int) {
 	}
 	if conn.writeState.Load()&writeBorrowFlag != 0 {
 		conn.writeState.And(^writeBorrowFlag)
+		conn.notifyWriteSpace()
 	}
 }
 

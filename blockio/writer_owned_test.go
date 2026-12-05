@@ -32,6 +32,7 @@ import (
 
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/blockio"
+	"github.com/urpc/uio/internal/bytebuf"
 	"github.com/urpc/uio/umux"
 	"github.com/urpc/uio/utls"
 )
@@ -1186,5 +1187,516 @@ func TestWriterWriteOwnedContextEdgeContracts(t *testing.T) {
 	}
 	if _, err := closedWriter.WriteOwnedContext(context.Background(), makeOwnedFrame(7, 32)); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("WriteOwnedContext on closed conn writer = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestConnWriteOwnedContextBackpressureTimeoutAndClose(t *testing.T) {
+	const (
+		maxOut       = 32 << 10
+		framePayload = 8 << 10
+	)
+	accepted := make(chan *blockio.Conn, 1)
+	ev := &uio.Events{
+		MaxOutboundBuffered: maxOut,
+		Handler: &blockio.Handler{
+			Accept: func(c *blockio.Conn) {
+				accepted <- c
+			},
+		},
+	}
+	stopEv, err := startEvents(ev)
+	if err != nil {
+		t.Fatalf("startEvents: %v", err)
+	}
+	defer stopEv()
+
+	ln, err := ev.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	peer, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer peer.Close()
+	shrinkPeerRecvBuf(peer)
+
+	var srv *blockio.Conn
+	select {
+	case srv = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for accepted blockio.Conn")
+	}
+	defer srv.Close()
+
+	// Fast path: write one frame into open outbound window and verify arrival.
+	n, err := srv.WriteOwnedContext(context.Background(), makeOwnedFrame(100, 128))
+	if err != nil || n != 128+8 {
+		t.Fatalf("fast-path Conn.WriteOwnedContext = (%d, %v), want (%d, nil)", n, err, 128+8)
+	}
+	id, payloadLen, err := readFrame(peer)
+	if err != nil || id != 100 || payloadLen != 128 {
+		t.Fatalf("readFrame = (id=%d len=%d err=%v)", id, payloadLen, err)
+	}
+
+	// Fill outbound window until Conn.WriteOwnedContext hits backpressure timeout.
+	stalled := false
+	for seq := uint32(1); seq <= 8192; seq++ {
+		wctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		_, werr := srv.WriteOwnedContext(wctx, makeOwnedFrame(seq, framePayload))
+		cancel()
+		if errors.Is(werr, context.DeadlineExceeded) && srv.Unwrap().OutboundBuffered()+8+framePayload > maxOut {
+			stalled = true
+			break
+		}
+		if werr != nil && !errors.Is(werr, context.DeadlineExceeded) {
+			t.Fatalf("unexpected error while filling outbound: %v", werr)
+		}
+	}
+	if !stalled {
+		t.Fatal("Conn.WriteOwnedContext never hit backpressure timeout on stalled peer")
+	}
+
+	// Parked Conn.WriteOwnedContext wakes immediately with net.ErrClosed on Close.
+	parked := make(chan error, 1)
+	go func() {
+		_, werr := srv.WriteOwnedContext(context.Background(), makeOwnedFrame(999, framePayload))
+		parked <- werr
+	}()
+	time.Sleep(30 * time.Millisecond)
+	_ = srv.Close()
+
+	select {
+	case werr := <-parked:
+		if !errors.Is(werr, net.ErrClosed) {
+			t.Fatalf("parked Conn.WriteOwnedContext after Close = %v, want net.ErrClosed", werr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("parked Conn.WriteOwnedContext did not wake on Close")
+	}
+}
+
+// TestConnWriteOwnedContextLargeFrameNotStarvedBySmallFrames reproduces
+// large-frame starvation under sustained mixed traffic: with a 2 MiB outbound
+// ceiling (larger than the OS socket buffer so each kernel drain frees only a
+// small fraction of the window) and continuous 8 KiB writers keeping the queue
+// hovered above 1 MiB, a 1 MiB large frame must be admitted in FIFO order
+// rather than starving behind smaller frames that still fit in the headroom.
+func TestConnWriteOwnedContextLargeFrameNotStarvedBySmallFrames(t *testing.T) {
+	const (
+		maxOut       = 2 << 20
+		smallPayload = (8 << 10) - 8
+		largePayload = (1 << 20) - 8
+	)
+	accepted := make(chan *blockio.Conn, 1)
+	ev := &uio.Events{
+		MaxOutboundBuffered: maxOut,
+		Handler: &blockio.Handler{
+			Accept: func(c *blockio.Conn) {
+				accepted <- c
+			},
+		},
+	}
+	stopEv, err := startEvents(ev)
+	if err != nil {
+		t.Fatalf("startEvents: %v", err)
+	}
+	defer stopEv()
+
+	ln, err := ev.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	peer, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer peer.Close()
+	shrinkPeerRecvBuf(peer)
+
+	var srv *blockio.Conn
+	select {
+	case srv = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for accepted blockio.Conn")
+	}
+	defer srv.Close()
+
+	// Paced peer reader (~16 MB/s): fast enough to drain a 1 MiB frame in ~64ms,
+	// yet slow enough that 8 small-frame writers easily keep the 2 MiB outbound
+	// buffer hovered in the 1-2 MiB band while each kernel flush only frees a
+	// socket-buffer-sized slice (~64-128 KiB).
+	stopTest, cancelTest := context.WithCancel(context.Background())
+	defer cancelTest()
+
+	var largeReceived atomic.Int32
+	readerErr := make(chan error, 1)
+	go func() {
+		var drained int
+		for {
+			id, payloadLen, rerr := readFrame(peer)
+			if rerr != nil {
+				if stopTest.Err() != nil {
+					readerErr <- nil
+					return
+				}
+				readerErr <- rerr
+				return
+			}
+			if id >= 1000000 {
+				if payloadLen != largePayload {
+					readerErr <- fmt.Errorf("corrupted large frame len=%d want=%d", payloadLen, largePayload)
+					return
+				}
+				largeReceived.Add(1)
+			}
+			drained += payloadLen + 8
+			if drained >= 64<<10 {
+				time.Sleep(time.Duration(drained/(16<<10)) * time.Millisecond)
+				drained = 0
+			}
+		}
+	}()
+
+	var smallWG sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		smallWG.Add(1)
+		go func(worker int) {
+			defer smallWG.Done()
+			var seq uint32
+			for stopTest.Err() == nil {
+				seq++
+				_, werr := srv.WriteOwnedContext(stopTest, makeOwnedFrame(uint32(worker*100000)+seq, smallPayload))
+				if werr != nil {
+					return
+				}
+			}
+		}(g)
+	}
+
+	// Wait until small writers saturate the outbound buffer past the 1 MiB mark.
+	satDeadline := time.Now().Add(5 * time.Second)
+	for srv.Unwrap().OutboundBuffered()+largePayload+8 <= maxOut {
+		if time.Now().After(satDeadline) {
+			t.Fatal("small writers did not saturate outbound buffer past large-frame threshold")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Submit 3 large frames while small writers keep hammering the connection.
+	// At ~16 MB/s drain, draining 1 MiB takes ~64ms; without FIFO fairness,
+	// small frames repeatedly refill the 1-2 MiB band and starve the 1 MiB
+	// frames past this 800ms budget.
+	for i := 0; i < 3; i++ {
+		wctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		n, werr := srv.WriteOwnedContext(wctx, makeOwnedFrame(uint32(1000000+i), largePayload))
+		cancel()
+		if werr != nil {
+			t.Fatalf("large frame %d starved/failed: %v (outboundBuffered=%d)", i, werr, srv.Unwrap().OutboundBuffered())
+		}
+		if n != largePayload+8 {
+			t.Fatalf("large frame %d wrote %d bytes, want %d", i, n, largePayload+8)
+		}
+	}
+
+	cancelTest()
+	smallWG.Wait()
+	drainDeadline := time.Now().Add(3 * time.Second)
+	for largeReceived.Load() < 3 {
+		if time.Now().After(drainDeadline) {
+			t.Fatalf("peer received only %d/3 large frames before close", largeReceived.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = srv.Close()
+	_ = peer.Close()
+	if rerr := <-readerErr; rerr != nil {
+		t.Fatalf("peer reader error: %v", rerr)
+	}
+}
+
+// TestConnWriteOwnedContextFIFOCancelAndDeadlinePromotion verifies that when
+// multiple WriteOwnedContext callers are queued in FIFO order:
+//   - a middle waiter's ctx cancellation wakes it immediately without disturbing the head;
+//   - SetWriteDeadline wakes non-head waiters immediately via dlNotify;
+//   - canceling the head promotes the next waiter immediately.
+func TestConnWriteOwnedContextFIFOCancelAndDeadlinePromotion(t *testing.T) {
+	const (
+		maxOut       = 64 << 10
+		fillPayload  = (8 << 10) - 8
+		largePayload = (32 << 10) - 8
+	)
+	accepted := make(chan *blockio.Conn, 1)
+	ev := &uio.Events{
+		MaxOutboundBuffered: maxOut,
+		Handler: &blockio.Handler{
+			Accept: func(c *blockio.Conn) {
+				accepted <- c
+			},
+		},
+	}
+	stopEv, err := startEvents(ev)
+	if err != nil {
+		t.Fatalf("startEvents: %v", err)
+	}
+	defer stopEv()
+
+	ln, err := ev.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	peer, err := net.DialTimeout("tcp", ln.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer peer.Close()
+	shrinkPeerRecvBuf(peer)
+
+	var srv *blockio.Conn
+	select {
+	case srv = <-accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for accepted blockio.Conn")
+	}
+	defer srv.Close()
+
+	// Fill outbound until saturated (> 32 KiB buffered so a 32 KiB frame must park).
+	for seq := uint32(1); seq <= 8192; seq++ {
+		wctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		_, werr := srv.WriteOwnedContext(wctx, makeOwnedFrame(seq, fillPayload))
+		cancel()
+		if errors.Is(werr, context.DeadlineExceeded) && srv.Unwrap().OutboundBuffered()+largePayload+8 > maxOut {
+			break
+		}
+		if werr != nil && !errors.Is(werr, context.DeadlineExceeded) {
+			t.Fatalf("unexpected fill error: %v", werr)
+		}
+	}
+	if srv.Unwrap().OutboundBuffered()+largePayload+8 <= maxOut {
+		t.Fatal("failed to saturate outbound buffer")
+	}
+
+	// Park w1 (head), then w2 (middle), then w3 (tail).
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	err1 := make(chan error, 1)
+	go func() {
+		_, werr := srv.WriteOwnedContext(ctx1, makeOwnedFrame(1001, largePayload))
+		err1 <- werr
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	err2 := make(chan error, 1)
+	go func() {
+		_, werr := srv.WriteOwnedContext(ctx2, makeOwnedFrame(1002, fillPayload))
+		err2 <- werr
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	err3 := make(chan error, 1)
+	go func() {
+		_, werr := srv.WriteOwnedContext(context.Background(), makeOwnedFrame(1003, fillPayload))
+		err3 <- werr
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// 1. Canceling middle waiter w2 wakes w2 promptly with context.Canceled.
+	cancel2()
+	select {
+	case werr := <-err2:
+		if !errors.Is(werr, context.Canceled) {
+			t.Fatalf("w2 err = %v, want context.Canceled", werr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("middle waiter w2 did not wake on cancel")
+	}
+
+	// 2. Setting an already-expired write deadline wakes non-head waiter w3 (and w1) immediately.
+	if err := srv.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("SetWriteDeadline: %v", err)
+	}
+	select {
+	case werr := <-err3:
+		if !errors.Is(werr, os.ErrDeadlineExceeded) {
+			t.Fatalf("non-head waiter w3 err = %v, want os.ErrDeadlineExceeded", werr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("non-head waiter w3 did not wake on SetWriteDeadline")
+	}
+	select {
+	case werr := <-err1:
+		if !errors.Is(werr, os.ErrDeadlineExceeded) {
+			t.Fatalf("head waiter w1 err = %v, want os.ErrDeadlineExceeded", werr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("head waiter w1 did not wake on SetWriteDeadline")
+	}
+
+	// 3. Clear deadline, park a new head w4 (large) + follower w5 (small), drain peer,
+	//    cancel head w4 -> w5 must be promoted and succeed immediately.
+	if err := srv.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear SetWriteDeadline: %v", err)
+	}
+	ctx4, cancel4 := context.WithCancel(context.Background())
+	err4 := make(chan error, 1)
+	go func() {
+		_, werr := srv.WriteOwnedContext(ctx4, makeOwnedFrame(1004, largePayload))
+		err4 <- werr
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	err5 := make(chan error, 1)
+	go func() {
+		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, werr := srv.WriteOwnedContext(wctx, makeOwnedFrame(1005, fillPayload))
+		err5 <- werr
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// Start draining peer and cancel head w4 so w5 is promoted and completes.
+	go func() {
+		for {
+			if _, _, rerr := readFrame(peer); rerr != nil {
+				return
+			}
+		}
+	}()
+	cancel4()
+	select {
+	case <-err4:
+	case <-time.After(2 * time.Second):
+		t.Fatal("head waiter w4 did not exit after cancel")
+	}
+	select {
+	case werr := <-err5:
+		if werr != nil {
+			t.Fatalf("promoted waiter w5 err = %v, want nil", werr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("promoted waiter w5 did not complete")
+	}
+}
+
+// TestWriterWriteOwnedContextNotLostOnCommitTurnWriteZero reproduces the narrow
+// lost-wakeup race where an off-turn Writer.WriteOwnedContext hits
+// ErrOutboundOverflow solely because a turn holds writeBorrowFlag
+// (borrowHeadroom) and then releases it via CommitTurnWrite(0) without writing
+// any bytes.
+func TestWriterWriteOwnedContextNotLostOnCommitTurnWriteZero(t *testing.T) {
+	const (
+		maxOut    = 128 << 10
+		frameSize = maxOut - 1024 // <= maxOut, but frameSize + borrowHeadroom > maxOut
+	)
+	type turnBorrower interface {
+		BorrowTurnWrite(minCap int) (*bytebuf.Buffer, bool)
+		CommitTurnWrite(n int)
+	}
+	borrowed := make(chan struct{})
+	releaseBorrow := make(chan struct{})
+	borrowUnsupported := make(chan struct{})
+	writerCh := make(chan *blockio.Writer, 1)
+
+	ev := &uio.Events{
+		MaxOutboundBuffered: maxOut,
+		Handler: uio.FuncHandler{
+			Open: func(c uio.Conn) {
+				w, err := blockio.NewWriter(c)
+				if err != nil {
+					t.Errorf("NewWriter failed: %v", err)
+					return
+				}
+				c.SetUserdata(w)
+				writerCh <- w
+			},
+			Read: func(c uio.Conn) error {
+				var b [1]byte
+				_, _ = c.Read(b[:])
+				tb, ok := c.(turnBorrower)
+				if !ok {
+					close(borrowUnsupported)
+					return nil
+				}
+				if _, ok := tb.BorrowTurnWrite(16); !ok {
+					close(borrowUnsupported)
+					return nil
+				}
+				close(borrowed)
+				<-releaseBorrow
+				tb.CommitTurnWrite(0)
+				return nil
+			},
+			Close: func(c uio.Conn, err error) {
+				if w, ok := c.Userdata().(*blockio.Writer); ok && w != nil {
+					w.Release(err)
+				}
+			},
+		},
+	}
+	stopEv, err := startEvents(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopEv()
+
+	ln, err := ev.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	peer, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	go func() { _, _ = io.Copy(io.Discard, peer) }()
+
+	var w *blockio.Writer
+	select {
+	case w = <-writerCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for server Writer")
+	}
+
+	if _, err := peer.Write([]byte{'x'}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-borrowUnsupported:
+		t.Skip("BorrowTurnWrite unsupported on this backend (e.g. stdio)")
+	case <-borrowed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for BorrowTurnWrite")
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		wctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer cancel()
+		buf := uio.AcquireBuffer(frameSize)
+		_, _ = buf.Write(make([]byte, frameSize))
+		_, werr := w.WriteOwnedContext(wctx, buf)
+		writeDone <- werr
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	close(releaseBorrow)
+
+	select {
+	case werr := <-writeDone:
+		if werr != nil {
+			t.Fatalf("WriteOwnedContext lost wakeup after CommitTurnWrite(0): %v", werr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WriteOwnedContext hung after CommitTurnWrite(0)")
 	}
 }

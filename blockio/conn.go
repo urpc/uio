@@ -17,6 +17,7 @@
 package blockio
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -409,6 +410,14 @@ func (c *Conn) Read(p []byte) (int, error) {
 // full instead of returning [uio.ErrOutboundOverflow].
 func (c *Conn) Write(p []byte) (int, error) {
 	return c.gate.write(p)
+}
+
+// WriteOwnedContext submits buf atomically without copying, blocking when
+// outbound backpressure applies until space opens, ctx ends, the write
+// deadline expires, or the connection closes. See [Writer.WriteOwnedContext]
+// for ownership, concurrency, and framing semantics.
+func (c *Conn) WriteOwnedContext(ctx context.Context, buf *uio.Buffer) (int, error) {
+	return c.gate.writeOwnedContext(ctx, buf)
 }
 
 // Close closes the connection gracefully, unblocking any pending Read or Write
