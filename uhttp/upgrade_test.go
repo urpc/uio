@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -342,4 +343,177 @@ func TestWebSocketUpgradeAuthorize(t *testing.T) {
 	if got := wsReadText(t, br2); got != "authorized" {
 		t.Fatalf("echo = %q", got)
 	}
+}
+
+type wsRequestLifecycleHandler struct {
+	openPath   chan string
+	openQuery  chan string
+	openHeader chan string
+	openRemote chan string
+	msgReqNil  chan bool
+}
+
+func (h *wsRequestLifecycleHandler) OnOpen(c *uws.Conn) {
+	req := c.Request()
+	if req == nil {
+		h.openPath <- "<nil>"
+		h.openQuery <- ""
+		h.openHeader <- ""
+		h.openRemote <- ""
+		return
+	}
+	h.openPath <- req.URL.Path
+	h.openQuery <- req.URL.RawQuery
+	h.openHeader <- req.Header.Get("X-Custom")
+	h.openRemote <- req.RemoteAddr
+}
+
+func (h *wsRequestLifecycleHandler) OnMessage(c *uws.Conn, m uws.Message) {
+	h.msgReqNil <- c.Request() == nil
+	_ = c.Send(m.Type(), m.Bytes())
+}
+
+func (h *wsRequestLifecycleHandler) OnClose(*uws.Conn, uws.CloseEvent) {}
+
+// TestUpgradeConnLazyRequestOnlyInOnOpen verifies that UpgradeConn without
+// Authorize lazily builds Conn.Request() during OnOpen and releases it as soon
+// as OnOpen returns.
+func TestUpgradeConnLazyRequestOnlyInOnOpen(t *testing.T) {
+	h := &wsRequestLifecycleHandler{
+		openPath:   make(chan string, 1),
+		openQuery:  make(chan string, 1),
+		openHeader: make(chan string, 1),
+		openRemote: make(chan string, 1),
+		msgReqNil:  make(chan bool, 1),
+	}
+	ws := uws.NewServer(uws.Options{Handler: h})
+	t.Cleanup(func() { _ = ws.Close(nil) })
+	addr := startServer(t, wsHandoffHandler(ws), Options{})
+
+	c, br := dial(t, addr)
+	const key = "dGhlIHNhbXBsZSBub25jZQ=="
+	fmt.Fprintf(c, "GET /ws/room?token=abc HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nX-Custom: val\r\n\r\n", key)
+	req, _ := http.NewRequest("GET", "http://x/ws/room?token=abc", nil)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatalf("read upgrade response: %v", err)
+	}
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	if got := <-h.openPath; got != "/ws/room" {
+		t.Fatalf("OnOpen path = %q, want /ws/room", got)
+	}
+	if got := <-h.openQuery; got != "token=abc" {
+		t.Fatalf("OnOpen query = %q, want token=abc", got)
+	}
+	if got := <-h.openHeader; got != "val" {
+		t.Fatalf("OnOpen X-Custom = %q, want val", got)
+	}
+	if got := <-h.openRemote; got == "" {
+		t.Fatal("OnOpen RemoteAddr is empty")
+	}
+
+	wsWriteText(t, c, "ping")
+	if got := wsReadText(t, br); got != "ping" {
+		t.Fatalf("echo = %q, want ping", got)
+	}
+	if reqNil := <-h.msgReqNil; !reqNil {
+		t.Fatal("expected Conn.Request() to be nil after OnOpen returned")
+	}
+}
+
+type wsSlowOpenHandler struct {
+	openEntered chan struct{}
+	allowOpen   chan struct{}
+	openDone    atomic.Bool
+	msgBefore   atomic.Bool
+	closed      chan struct{}
+}
+
+func (h *wsSlowOpenHandler) OnOpen(*uws.Conn) {
+	close(h.openEntered)
+	<-h.allowOpen
+	h.openDone.Store(true)
+}
+
+func (h *wsSlowOpenHandler) OnMessage(c *uws.Conn, m uws.Message) {
+	if !h.openDone.Load() {
+		h.msgBefore.Store(true)
+	}
+	_ = c.Send(m.Type(), m.Bytes())
+}
+
+func (h *wsSlowOpenHandler) OnClose(*uws.Conn, uws.CloseEvent) {
+	select {
+	case <-h.closed:
+	default:
+		close(h.closed)
+	}
+}
+
+// TestUpgradeConnSlowOnOpenEarlyMessageAndEarlyClose verifies that when a peer
+// immediately sends a frame or disconnects right after 101 while OnOpen is
+// still running, OnOpen still precedes OnMessage, early frames are delivered
+// after driver handoff, and OnClose is never lost.
+func TestUpgradeConnSlowOnOpenEarlyMessageAndEarlyClose(t *testing.T) {
+	const key = "dGhlIHNhbXBsZSBub25jZQ=="
+
+	t.Run("early_message", func(t *testing.T) {
+		h := &wsSlowOpenHandler{
+			openEntered: make(chan struct{}),
+			allowOpen:   make(chan struct{}),
+			closed:      make(chan struct{}),
+		}
+		ws := uws.NewServer(uws.Options{Handler: h})
+		t.Cleanup(func() { _ = ws.Close(nil) })
+		addr := startServer(t, wsHandoffHandler(ws), Options{})
+
+		c, br := dial(t, addr)
+		resp := wsUpgrade(t, c, br, key)
+		if resp.StatusCode != 101 {
+			t.Fatalf("status = %d, want 101", resp.StatusCode)
+		}
+		<-h.openEntered
+		// Send frame while OnOpen is still blocked (before upgradeDriver is installed).
+		wsWriteText(t, c, "early-msg")
+		time.Sleep(30 * time.Millisecond)
+		close(h.allowOpen)
+
+		if got := wsReadText(t, br); got != "early-msg" {
+			t.Fatalf("echo = %q, want early-msg", got)
+		}
+		if h.msgBefore.Load() {
+			t.Fatal("OnMessage ran before OnOpen completed")
+		}
+	})
+
+	t.Run("early_close", func(t *testing.T) {
+		h := &wsSlowOpenHandler{
+			openEntered: make(chan struct{}),
+			allowOpen:   make(chan struct{}),
+			closed:      make(chan struct{}),
+		}
+		ws := uws.NewServer(uws.Options{Handler: h})
+		t.Cleanup(func() { _ = ws.Close(nil) })
+		addr := startServer(t, wsHandoffHandler(ws), Options{})
+
+		c, br := dial(t, addr)
+		resp := wsUpgrade(t, c, br, key)
+		if resp.StatusCode != 101 {
+			t.Fatalf("status = %d, want 101", resp.StatusCode)
+		}
+		<-h.openEntered
+		// Close TCP while OnOpen is still running (before upgradeDriver is installed).
+		_ = c.Close()
+		time.Sleep(40 * time.Millisecond)
+		close(h.allowOpen)
+
+		select {
+		case <-h.closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("OnClose lost after peer closed during slow OnOpen")
+		}
+	})
 }

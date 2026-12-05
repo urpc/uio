@@ -301,12 +301,12 @@ func (s *Server) onClose(raw uio.Conn, err error) {
 // callback. onClose calls it for the Server's own accepts; an UpgradeConn
 // driver calls it for a connection another server's loops drive.
 func (s *Server) closeConn(conn *Conn, err error) {
-	conn.releaseReadState()
 	if !conn.isOpened() {
 		conn.stopHandshakeTimer()
 		if !conn.claimClosed() {
 			return
 		}
+		conn.releaseReadState()
 		if conn.config != nil {
 			conn.config.stats.noteHandshakeFailed(conn, false)
 		}
@@ -316,6 +316,7 @@ func (s *Server) closeConn(conn *Conn, err error) {
 	if !conn.claimClosed() {
 		return
 	}
+	conn.releaseReadState()
 	if conn.config != nil {
 		conn.config.stats.noteClosed(conn)
 	}

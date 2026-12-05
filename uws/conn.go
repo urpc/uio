@@ -421,6 +421,17 @@ func (c *Conn) handshakeHTTPRequest(state *handshakeState) *http.Request {
 		return nil // OnOpen returned meanwhile; the state may be another's now
 	}
 	if state.upgrade != nil {
+		if state.upgrade.request.HTTP == nil {
+			// UpgradeConn parses the raw head without net/http when Authorize is
+			// unset; build it lazily only if OnOpen asks for Request(), and
+			// notifyOpen still releases state immediately when OnOpen returns.
+			if request, err := state.upgrade.request.BuildHTTP(); err == nil {
+				if request.RemoteAddr == "" && c.raw != nil && c.raw.RemoteAddr() != nil {
+					request.RemoteAddr = c.raw.RemoteAddr().String()
+				}
+				state.upgrade.request.HTTP = request
+			}
+		}
 		return state.upgrade.request.HTTP
 	}
 	if state.request == nil {

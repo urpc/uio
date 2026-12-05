@@ -18,6 +18,7 @@ package uws
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -297,6 +298,17 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 		return nil, err
 	}
 	raw.SetUserdata(&upgradeDriver{s: s, c: conn})
+	if raw.State()&uio.StateClosed != 0 {
+		// Peer closed between Flush(101)/OnOpen and driver handoff: the owning
+		// server's OnClose saw the previous userdata instead of upgradeDriver.
+		s.closeConn(conn, net.ErrClosed)
+		return conn, nil
+	}
+	// Wake the loop so any early WebSocket frame buffered during OnOpen is
+	// drained by upgradeDriver.OnRead; also catches a close racing with Wake.
+	if err := raw.Wake(); errors.Is(err, net.ErrClosed) && raw.State()&uio.StateClosed != 0 {
+		s.closeConn(conn, net.ErrClosed)
+	}
 	return conn, nil
 }
 
