@@ -127,6 +127,7 @@ func (ld *acceptor) startAccepting() error {
 func (ld *acceptor) closeGroup(group []*listener) {
 	ld.mux.Lock()
 	var servers []*fdConn
+	var unlinkPaths []string
 	for _, l := range group {
 		if ld.listeners[l.key] != l {
 			continue
@@ -134,6 +135,9 @@ func (ld *acceptor) closeGroup(group []*listener) {
 		delete(ld.listeners, l.key)
 		if l.udpSvr != nil {
 			servers = append(servers, l.udpSvr)
+			if _, ok := l.udp.(*net.UnixConn); ok && l.addr != "" && l.addr[0] != '@' {
+				unlinkPaths = append(unlinkPaths, l.addr)
+			}
 			continue
 		}
 		ld.closeListener(l)
@@ -141,6 +145,9 @@ func (ld *acceptor) closeGroup(group []*listener) {
 	ld.mux.Unlock()
 	for _, server := range servers {
 		server.closeListenerSocket(net.ErrClosed)
+	}
+	for _, path := range unlinkPaths {
+		_ = os.RemoveAll(path)
 	}
 }
 
@@ -156,13 +163,17 @@ func (ld *acceptor) addLocked(l *listener, userdata any) error {
 	if nil == ld.listeners {
 		ld.listeners = make(map[int]*listener)
 	}
-	l.userdata = userdata
-	// The requested address may be repeated with port 0; each bind is distinct.
-	l.key = ld.next
-	ld.next++
-	ld.listeners[l.key] = l
-
 	if l.udp != nil {
+		var udpState *stdUDPState
+		switch pc := l.udp.(type) {
+		case *net.UDPConn:
+			udpState = &stdUDPState{sock: pc, peers: make(map[netip.AddrPort]*fdConn)}
+		case *net.UnixConn:
+			udpState = &stdUDPState{sock: pc, unixPeers: make(map[string]*fdConn), isUnix: true}
+		default:
+			ld.closeListener(l)
+			return fmt.Errorf("unsupported packet connection type: %T", l.udp)
+		}
 		l.udpSvr = &fdConn{}
 		// Its peers run the endpoint's own: the listener's entry, set before
 		// the group was added.
@@ -174,8 +185,13 @@ func (ld *acceptor) addLocked(l *listener, userdata any) error {
 		l.udpSvr.internal = true
 		l.udpSvr.setLocalAddr(l.udp.LocalAddr()) // what its peers report
 		l.udpSvr.SetUserdata(userdata)           // what its peers start with
-		l.udpSvr.udp = &stdUDPState{sock: l.udp.(*net.UDPConn), peers: make(map[netip.AddrPort]*fdConn)}
+		l.udpSvr.udp = udpState
 	}
+	l.userdata = userdata
+	// The requested address may be repeated with port 0; each bind is distinct.
+	l.key = ld.next
+	ld.next++
+	ld.listeners[l.key] = l
 	if ld.accepting {
 		ld.startLocked(l)
 	}
@@ -260,7 +276,7 @@ func (ld *acceptor) listen(addr string, reusePort bool, control SocketControl) (
 	if ld.events != nil {
 		l.entry = ld.events.plainEntry()
 	}
-	lnConfig := netListenConfigFor(reusePort, control)
+	lnConfig := netListenConfigFor(reusePort && !strings.HasPrefix(u.Scheme, "unix"), control)
 
 	switch u.Scheme {
 	case "tcp", "tcp4", "tcp6":
@@ -269,10 +285,15 @@ func (ld *acceptor) listen(addr string, reusePort bool, control SocketControl) (
 	case "udp", "udp4", "udp6":
 		l.addr = u.Host
 		l.udp, err = lnConfig.ListenPacket(context.Background(), u.Scheme, u.Host)
-	case "unix", "unixgram", "unixpacket":
+	case "unix", "unixpacket":
 		if err = os.RemoveAll(u.Path); nil == err || os.IsNotExist(err) {
 			l.addr = u.Path
 			l.ln, err = lnConfig.Listen(context.Background(), u.Scheme, u.Path)
+		}
+	case "unixgram":
+		if err = os.RemoveAll(u.Path); nil == err || os.IsNotExist(err) {
+			l.addr = u.Path
+			l.udp, err = lnConfig.ListenPacket(context.Background(), u.Scheme, u.Path)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported protocol: %s", u.Scheme)
@@ -300,6 +321,9 @@ func (ld *acceptor) closeListener(l *listener) {
 
 	if l.udp != nil {
 		_ = l.udp.Close()
+		if _, ok := l.udp.(*net.UnixConn); ok && l.addr != "" && l.addr[0] != '@' {
+			_ = os.RemoveAll(l.addr)
+		}
 	}
 }
 

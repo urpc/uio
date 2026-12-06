@@ -162,6 +162,8 @@ func (fc *fdConn) enqueueClose(err error) error {
 	if fc.udp != nil && fc.internal {
 		fc.udp.closingPeers = fc.udp.peers
 		fc.udp.peers = nil
+		fc.udp.closingUnixPeers = fc.udp.unixPeers
+		fc.udp.unixPeers = nil
 	}
 	fc.mux.Unlock()
 	if hook := testHookStdCloseRequested.Load(); hook != nil {
@@ -207,7 +209,11 @@ func (fc *fdConn) closeOnLoop(err error) {
 		// may have replaced it there already. The child's own lock always
 		// comes before its server's.
 		fc.udp.svr.mux.Lock()
-		if peers := fc.udp.svr.udp.peers; peers != nil && peers[peerKey(fc.remoteAddr)] == fc {
+		if fc.udp.isUnix {
+			if peers := fc.udp.svr.udp.unixPeers; peers != nil && peers[fc.udp.unixKey] == fc {
+				delete(peers, fc.udp.unixKey)
+			}
+		} else if peers := fc.udp.svr.udp.peers; peers != nil && peers[peerKey(fc.remoteAddr)] == fc {
 			delete(peers, peerKey(fc.remoteAddr))
 		}
 		fc.udp.svr.mux.Unlock()
@@ -217,17 +223,28 @@ func (fc *fdConn) closeOnLoop(err error) {
 		return
 	}
 	var children []*fdConn
-	if fc.udp != nil && (fc.udp.peers != nil || fc.udp.closingPeers != nil) {
+	if fc.udp != nil {
 		peers := fc.udp.peers
 		if peers == nil {
 			peers = fc.udp.closingPeers
 		}
-		children = make([]*fdConn, 0, len(peers))
-		for _, child := range peers {
-			children = append(children, child)
+		unixPeers := fc.udp.unixPeers
+		if unixPeers == nil {
+			unixPeers = fc.udp.closingUnixPeers
+		}
+		if len(peers)+len(unixPeers) > 0 {
+			children = make([]*fdConn, 0, len(peers)+len(unixPeers))
+			for _, child := range peers {
+				children = append(children, child)
+			}
+			for _, child := range unixPeers {
+				children = append(children, child)
+			}
 		}
 		fc.udp.peers = nil
 		fc.udp.closingPeers = nil
+		fc.udp.unixPeers = nil
+		fc.udp.closingUnixPeers = nil
 	}
 	atomic.StoreInt32(&fc.closed, 1)
 	fc.mux.Unlock()

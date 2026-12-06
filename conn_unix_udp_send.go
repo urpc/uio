@@ -77,7 +77,13 @@ func (conn *fdConn) writevUDP(vec [][]byte) (int, error) {
 		owner.submitMu.Unlock()
 		return 0, net.ErrClosed
 	}
-	written, err := socket.SendUDPBatch(int(conn.fd), vec, conn.udp.remote)
+	var written int
+	var err error
+	if conn.udp.isUnix {
+		written, err = socket.SendDatagramBatch(int(conn.fd), vec, conn.udp.remote)
+	} else {
+		written, err = socket.SendUDPBatch(int(conn.fd), vec, conn.udp.remote)
+	}
 	gate.leave()
 	owner.submitMu.Unlock()
 	conn.reportOutbound(written)

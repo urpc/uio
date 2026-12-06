@@ -219,8 +219,12 @@ func (ld *acceptor) bindGroup(addr string, control SocketControl) (group []*list
 	}
 	group = append(group, l)
 
+	scheme := "tcp"
+	if mark := strings.Index(addr, "://"); mark >= 0 {
+		scheme = addr[:mark]
+	}
 	count := 1
-	if ld.events.ReusePort {
+	if ld.events.ReusePort && !strings.HasPrefix(scheme, "unix") {
 		if l.tcp {
 			count = reusePortListeners(runtime.GOMAXPROCS(0), len(ld.events.loops))
 		} else if listenersOverride > 0 {
@@ -233,10 +237,6 @@ func (ld *acceptor) bindGroup(addr string, control SocketControl) (group []*list
 	// still yields one shared port. The scheme goes along: without it the
 	// address defaults to tcp, and a group requested as tcp4 or tcp6 would
 	// bind dual-stack sockets instead.
-	scheme := "tcp"
-	if mark := strings.Index(addr, "://"); mark >= 0 {
-		scheme = addr[:mark]
-	}
 	resolved := scheme + "://" + l.pair.local.String()
 	for range count - 1 {
 		next, err := ld.listen(resolved, true, control)
@@ -278,9 +278,24 @@ func (ld *acceptor) addGroupLocked(group []*listener, userdata any) (err error) 
 			l.userdataBox = &box
 		}
 		if l.udp != nil {
-			family, err := socket.SocketFamily(l.fd)
-			if err != nil {
-				return err
+			var udpState *unixUDPState
+			if l.network == "unixgram" {
+				udpState = &unixUDPState{
+					unixPeers: make(map[string]*fdConn),
+					isUnix:    true,
+					shardKey:  uint32(i),
+				}
+			} else {
+				family, err := socket.SocketFamily(l.fd)
+				if err != nil {
+					return err
+				}
+				udpState = &unixUDPState{
+					peers:      make(map[socket.UDPAddress]*fdConn),
+					family:     family,
+					groEnabled: l.groEnabled,
+					shardKey:   uint32(i),
+				}
 			}
 			l.udpSvr = &fdConn{}
 			// Its peers run the endpoint's own: the listener's entry, set
@@ -290,12 +305,7 @@ func (ld *acceptor) addGroupLocked(group []*listener, userdata any) (err error) 
 				l.udpSvr.entry = ld.events.plainEntry()
 			}
 			l.udpSvr.fd = int32(l.fd)
-			l.udpSvr.udp = &unixUDPState{
-				peers:      make(map[socket.UDPAddress]*fdConn),
-				family:     family,
-				groEnabled: l.groEnabled,
-				shardKey:   uint32(i),
-			}
+			l.udpSvr.udp = udpState
 			l.udpSvr.loop = ld.events.selectLoop()
 			l.udpSvr.internal = true
 			l.udpSvr.addr = l.pair
@@ -428,17 +438,24 @@ func (ld *acceptor) stopLocked(l *listener) {
 func (ld *acceptor) closeGroup(group []*listener) {
 	ld.mux.Lock()
 	var servers []*fdConn
+	var unlinkPaths []string
 	for _, l := range group {
 		if ld.listeners[l.fd] == l {
 			ld.stopLocked(l)
 			if l.udpSvr != nil {
 				servers = append(servers, l.udpSvr)
+				if _, ok := l.udp.(*net.UnixConn); ok && l.addr != "" && l.addr[0] != '@' {
+					unlinkPaths = append(unlinkPaths, l.addr)
+				}
 			}
 		}
 	}
 	ld.mux.Unlock()
 	for _, server := range servers {
 		server.releaseSocketNow()
+	}
+	for _, path := range unlinkPaths {
+		_ = os.RemoveAll(path)
 	}
 }
 
@@ -488,6 +505,9 @@ func (ld *acceptor) closeListener(l *listener) {
 
 	if l.udp != nil {
 		_ = l.udp.Close()
+		if _, ok := l.udp.(*net.UnixConn); ok && l.addr != "" && l.addr[0] != '@' {
+			_ = os.RemoveAll(l.addr)
+		}
 	}
 }
 
@@ -527,7 +547,7 @@ func (ld *acceptor) listen(addr string, reusePort bool, control SocketControl) (
 		l.entry = ld.events.plainEntry()
 	}
 	l.controlled = control != nil
-	lnConfig := netListenConfigFor(reusePort, control)
+	lnConfig := netListenConfigFor(reusePort && !strings.HasPrefix(u.Scheme, "unix"), control)
 
 	switch u.Scheme {
 	case "tcp", "tcp4", "tcp6":
@@ -536,10 +556,15 @@ func (ld *acceptor) listen(addr string, reusePort bool, control SocketControl) (
 	case "udp", "udp4", "udp6":
 		l.addr = u.Host
 		l.udp, err = lnConfig.ListenPacket(context.Background(), u.Scheme, u.Host)
-	case "unix", "unixgram", "unixpacket":
+	case "unix", "unixpacket":
 		if err = os.RemoveAll(u.Path); nil == err || os.IsNotExist(err) {
 			l.addr = u.Path
 			l.ln, err = lnConfig.Listen(context.Background(), u.Scheme, u.Path)
+		}
+	case "unixgram":
+		if err = os.RemoveAll(u.Path); nil == err || os.IsNotExist(err) {
+			l.addr = u.Path
+			l.udp, err = lnConfig.ListenPacket(context.Background(), u.Scheme, u.Path)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported protocol: %s", u.Scheme)
@@ -573,6 +598,9 @@ func (ld *acceptor) listen(addr string, reusePort bool, control SocketControl) (
 		case *net.UDPConn:
 			l.fd, err = socket.DupNetConn(pc)
 			_ = pc.Close()
+		case *net.UnixConn:
+			l.fd, err = socket.DupNetConn(pc)
+			_ = pc.Close()
 		default:
 			err = fmt.Errorf("unsupported udp connection type: %T", l.udp)
 		}
@@ -592,7 +620,7 @@ func (ld *acceptor) listen(addr string, reusePort bool, control SocketControl) (
 	if l.file != nil {
 		l.fd = int(l.file.Fd())
 	}
-	if l.udp != nil && ld.events != nil && max(ld.events.readBufSize, ld.events.ReadBufferSize) >= 64<<10 {
+	if l.udp != nil && u.Scheme != "unixgram" && ld.events != nil && max(ld.events.readBufSize, ld.events.ReadBufferSize) >= 64<<10 {
 		l.groEnabled = socket.EnableGRO(l.fd)
 	}
 	l.network = u.Scheme

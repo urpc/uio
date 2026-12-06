@@ -59,12 +59,15 @@ func (fc *fdConn) Write(p []byte) (n int, err error) {
 
 	if fc.udp != nil {
 
-		if nil == fc.udp.svr && nil == fc.udp.peers {
-			// connected udp client.
+		if fc.udp.svr == nil {
+			// connected datagram client.
 			n, err = fc.udp.sock.Write(p)
-		} else {
+		} else if fc.remoteAddr.IsValid() {
 			// udp child connection.
 			n, err = fc.udp.sock.WriteTo(p, net.UDPAddrFromAddrPort(fc.remoteAddr))
+		} else {
+			// unixgram child connection (RemoteAddr may be nil for unbound peers).
+			n, err = fc.udp.sock.WriteTo(p, fc.RemoteAddr())
 		}
 
 		if n > 0 {

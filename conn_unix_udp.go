@@ -39,17 +39,21 @@ import (
 // to them; a child closed or woken from elsewhere is queued for the server's
 // next turn.
 type unixUDPState struct {
-	remote syscall.Sockaddr
-	server *fdConn
-	peers  map[socket.UDPAddress]*fdConn
-	key    socket.UDPAddress
+	remote    syscall.Sockaddr
+	server    *fdConn
+	peers     map[socket.UDPAddress]*fdConn
+	unixPeers map[string]*fdConn // unixgram server only; nil for UDP
+	key       socket.UDPAddress
+	unixKey   string // unixgram child only; "" for UDP or unbound peer
 
 	family      uint8     // server only: the socket's address family, 4 or 6
+	isUnix      bool      // immutable; true for unixgram sockets
 	moreInBatch bool      // true while additional datagrams for this peer wait in the active recvmmsg batch
 	groEnabled  bool      // true if UDP_GRO is enabled on this socket
 	shardKey    uint32    // server only: 1-to-1 shard index in a ReusePort UDP group
 	group       []*fdConn // server only: all sibling servers in a ReusePort UDP group
 	forwarded   [][]byte  // dialed child only: datagrams received on sibling ReusePort sockets
+	unixBuf     []byte    // unixgram reader scratch buffer; belongs to the reading turn
 
 	// peerMu guards a server's peers, which its turns read for every
 	// datagram and DialPeer adds to from any goroutine, and its queues.
@@ -85,10 +89,17 @@ type unixUDPState struct {
 	closed  chan struct{}
 }
 
+func (u *unixUDPState) hasPeers() bool {
+	return u.peers != nil || u.unixPeers != nil
+}
+
 // onRecvUDP drains the socket with bounded work per turn, and a read left
 // owed when the budget runs out is redelivered to the next turn. A server's
 // children share this socket and its peer map, so their callbacks run here.
 func (conn *fdConn) onRecvUDP() error {
+	if conn.udp.isUnix {
+		return conn.onRecvUnixGram()
+	}
 	slot := conn.events().readBufSize
 	if conn.udp.groEnabled && slot < 64<<10 {
 		slot = 64 << 10
@@ -244,6 +255,81 @@ func (conn *fdConn) handleUDPPacketCached(packet []byte, source socket.UDPAddres
 	return packetConn, source
 }
 
+func (conn *fdConn) onRecvUnixGram() error {
+	slot := max(conn.events().readBufSize, 1)
+	if len(conn.udp.unixBuf) < slot {
+		conn.udp.unixBuf = make([]byte, slot)
+	}
+	buf := conn.udp.unixBuf[:slot]
+	totalRead, packets := 0, 0
+	for packets < 256 && totalRead < 1<<20 {
+		gate, open := conn.enterDescriptor()
+		if !open {
+			return nil
+		}
+		n, peerPath, err := socket.RecvUnixGram(int(conn.fd), buf)
+		gate.leave()
+		if err != nil {
+			if isWouldBlock(err) {
+				return nil
+			}
+			return err
+		}
+		totalRead += n
+		packets++
+		if conn.internal {
+			conn.handleUnixGramPacket(buf[:n], peerPath)
+		} else if err := conn.deliverUDPPacket(buf[:n], false); err != nil {
+			conn.requestClose(err)
+		}
+		if conn.isClosing() {
+			return nil
+		}
+	}
+	if !conn.isClosing() {
+		conn.taskState.Or(ioEventRead)
+	}
+	return nil
+}
+
+func (conn *fdConn) handleUnixGramPacket(packet []byte, peerPath string) {
+	udp := conn.udp
+	udp.peerMu.Lock()
+	packetConn := udp.unixPeers[peerPath]
+	created := false
+	if packetConn == nil && udp.unixPeers != nil {
+		var sockaddr syscall.Sockaddr
+		var remoteAddr net.Addr
+		if peerPath != "" {
+			sockaddr = &syscall.SockaddrUnix{Name: peerPath}
+			remoteAddr = &net.UnixAddr{Name: peerPath, Net: "unixgram"}
+		}
+		packetConn = &fdConn{
+			fd:  conn.fd,
+			udp: &unixUDPState{remote: sockaddr, server: conn, unixKey: peerPath, isUnix: true},
+		}
+		packetConn.entry = conn.entry
+		packetConn.loop = conn.loop
+		packetConn.SetUserdata(conn.Userdata()) // the listener's
+		packetConn.addr = &addrPair{local: conn.LocalAddr(), remote: remoteAddr}
+		udp.unixPeers[peerPath] = packetConn
+		created = true
+	}
+	udp.peerMu.Unlock()
+	if packetConn == nil {
+		return
+	}
+	if created || packetConn.udp.openOwed.CompareAndSwap(true, false) {
+		packetConn.fireOnOpen()
+	}
+	if packetConn.isClosing() {
+		return
+	}
+	if err := packetConn.deliverUDPPacket(packet, false); err != nil {
+		packetConn.requestClose(err)
+	}
+}
+
 func (packetConn *fdConn) deliverUDPPacket(packet []byte, more bool) error {
 	packetConn.udp.moreInBatch = more
 	packetConn.inboundTail = packet
@@ -384,7 +470,7 @@ func (server *fdConn) writeToPeer(b []byte, addr netip.AddrPort) (int, error) {
 func (server *fdConn) queuePeer(child *fdConn, wake bool) {
 	udp := server.udp
 	udp.peerMu.Lock()
-	if udp.peers == nil {
+	if !udp.hasPeers() {
 		udp.peerMu.Unlock()
 		return // The release pass already owns every child and queued request.
 	}

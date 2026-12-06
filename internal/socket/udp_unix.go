@@ -21,6 +21,7 @@ package socket
 import (
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"syscall"
 	"unsafe"
@@ -99,6 +100,63 @@ func (receive *UDPReceive) parse(addrLen uint32) error {
 		return unix.EAFNOSUPPORT
 	}
 	return nil
+}
+
+// RecvUnixGram receives one AF_UNIX datagram and returns the payload length
+// and peer path ("" for an unbound sender).
+func RecvUnixGram(fd int, packet []byte) (int, string, error) {
+	var raw unix.RawSockaddrUnix
+	addrLen := uint32(unsafe.Sizeof(raw))
+	var zero byte
+	data := unsafe.Pointer(&zero)
+	if len(packet) > 0 {
+		data = unsafe.Pointer(&packet[0])
+	}
+	n, _, errno := unix.Syscall6(
+		unix.SYS_RECVFROM,
+		uintptr(fd),
+		uintptr(data),
+		uintptr(len(packet)),
+		0,
+		uintptr(unsafe.Pointer(&raw)),
+		uintptr(unsafe.Pointer(&addrLen)),
+	)
+	if errno != 0 {
+		return int(n), "", errno
+	}
+	const pathOffset = uint32(unsafe.Offsetof(raw.Path))
+	if addrLen <= pathOffset || raw.Family != unix.AF_UNIX {
+		return int(n), "", nil
+	}
+	pathLen := int(addrLen - pathOffset)
+	if pathLen > len(raw.Path) {
+		pathLen = len(raw.Path)
+	}
+	path := unsafe.Slice((*byte)(unsafe.Pointer(&raw.Path[0])), pathLen)
+	if path[0] == 0 {
+		if runtime.GOOS != "linux" {
+			return int(n), "", nil
+		}
+		// Linux abstract Unix domain socket: leading NUL rewritten as '@'.
+		end := 1
+		for end < len(path) && path[end] != 0 {
+			end++
+		}
+		if end == 1 {
+			return int(n), "", nil
+		}
+		buf := make([]byte, end)
+		buf[0] = '@'
+		copy(buf[1:], path[1:end])
+		return int(n), string(buf), nil
+	}
+	for i, b := range path {
+		if b == 0 {
+			path = path[:i]
+			break
+		}
+	}
+	return int(n), string(path), nil
 }
 
 func networkPort(port uint16) uint16 {

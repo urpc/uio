@@ -42,10 +42,20 @@ func (fc *fdConn) moreInUDPBatch() bool { return false }
 // are the vast majority: sock is the shared packet socket of a server's peers
 // or a connected client's socket, svr links a logical peer back to its
 // server, and peers is the server's logical-peer map.
+// stdPacketConn is the packet socket surface shared by *net.UDPConn and *net.UnixConn.
+type stdPacketConn interface {
+	net.Conn
+	net.PacketConn
+	syscall.Conn
+}
+
 type stdUDPState struct {
-	sock  *net.UDPConn
-	svr   *fdConn
-	peers map[netip.AddrPort]*fdConn
+	sock      stdPacketConn
+	svr       *fdConn
+	peers     map[netip.AddrPort]*fdConn
+	unixPeers map[string]*fdConn // unixgram server only; nil for UDP
+	unixKey   string             // unixgram child only
+	isUnix    bool               // immutable; true for unixgram sockets
 
 	// deadlines are a server child's own: the socket it shares with its
 	// server and every other peer must not carry them. Allocated by the
@@ -62,7 +72,8 @@ type stdUDPState struct {
 	// A server's accepted close detaches the address table immediately so
 	// DialPeer and WriteTo refuse it; the counted close task owns it until
 	// physical release, even when the close queue has already stopped.
-	closingPeers map[netip.AddrPort]*fdConn
+	closingPeers     map[netip.AddrPort]*fdConn
+	closingUnixPeers map[string]*fdConn
 
 	// controlling lists the goroutines inside a Control on a server's
 	// socket, its peers' included. Closing the socket waits for their
@@ -223,7 +234,10 @@ func (fc *fdConn) checkPeerAddr(addr netip.AddrPort) error {
 	if !ip.IsValid() {
 		return fmt.Errorf("uio: dial peer %v: %w", addr, syscall.EINVAL)
 	}
-	local := fc.LocalAddr().(*net.UDPAddr)
+	local, ok := fc.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return fmt.Errorf("uio: dial peer %v on %s: %w", addr, fc.LocalAddr().Network(), syscall.EAFNOSUPPORT)
+	}
 	if local.IP.To4() != nil && !ip.Unmap().Is4() {
 		return fmt.Errorf("uio: dial peer %v on udp4: %w", addr, syscall.EAFNOSUPPORT)
 	}
@@ -233,6 +247,9 @@ func (fc *fdConn) checkPeerAddr(addr netip.AddrPort) error {
 // writeToPeer sends one datagram to addr from a UDP server's socket; see
 // Listener.WriteTo.
 func (fc *fdConn) writeToPeer(b []byte, addr netip.AddrPort) (int, error) {
+	if err := fc.checkPeerAddr(addr); err != nil {
+		return 0, err
+	}
 	fc.mux.Lock()
 	peers := fc.udp.peers
 	fc.mux.Unlock()
@@ -305,27 +322,54 @@ func (fc *fdConn) listenUDP() error {
 			return err
 		}
 
-		// remote address, in the one form every side of a peer agrees on.
-		rAddr := peerKey(remoteAddrFrom(addr))
+		var udpConn *fdConn
+		var ok bool
+		if fc.udp.isUnix {
+			var peerPath string
+			if ua, isUnix := addr.(*net.UnixAddr); isUnix && ua != nil {
+				peerPath = ua.Name
+			}
+			fc.mux.Lock()
+			udpConn, ok = fc.udp.unixPeers[peerPath]
+			// A closed server leaves unixPeers nil; drop late datagrams.
+			if !ok && fc.udp.unixPeers != nil {
+				udpConn = &fdConn{}
+				udpConn.entry = fc.entry
+				udpConn.udp = &stdUDPState{sock: fc.udp.sock, svr: fc, unixKey: peerPath, isUnix: true}
+				udpConn.addr = fc.addr
+				if peerPath != "" {
+					udpConn.setRemoteAddr(addr)
+				}
+				udpConn.loop = fc.loop
+				udpConn.SetUserdata(fc.Userdata()) // the listener's
+				udpConn.retainLifecycle()
 
-		// udp server
-		fc.mux.Lock()
-		udpConn, ok := fc.udp.peers[rAddr]
-		// A closed server leaves peers nil; a lookup on the nil map misses,
-		// and inserting would panic. The datagram is dropped instead.
-		if !ok && fc.udp.peers != nil {
-			udpConn = &fdConn{}
-			udpConn.entry = fc.entry
-			udpConn.udp = &stdUDPState{sock: fc.udp.sock, svr: fc}
-			udpConn.addr = fc.addr
-			udpConn.setRemoteAddr(addr)
-			udpConn.loop = fc.loop
-			udpConn.SetUserdata(fc.Userdata()) // the listener's
-			udpConn.retainLifecycle()
+				fc.udp.unixPeers[peerPath] = udpConn
+			}
+			fc.mux.Unlock()
+		} else {
+			// remote address, in the one form every side of a peer agrees on.
+			rAddr := peerKey(remoteAddrFrom(addr))
 
-			fc.udp.peers[rAddr] = udpConn
+			// udp server
+			fc.mux.Lock()
+			udpConn, ok = fc.udp.peers[rAddr]
+			// A closed server leaves peers nil; a lookup on the nil map misses,
+			// and inserting would panic. The datagram is dropped instead.
+			if !ok && fc.udp.peers != nil {
+				udpConn = &fdConn{}
+				udpConn.entry = fc.entry
+				udpConn.udp = &stdUDPState{sock: fc.udp.sock, svr: fc}
+				udpConn.addr = fc.addr
+				udpConn.setRemoteAddr(addr)
+				udpConn.loop = fc.loop
+				udpConn.SetUserdata(fc.Userdata()) // the listener's
+				udpConn.retainLifecycle()
+
+				fc.udp.peers[rAddr] = udpConn
+			}
+			fc.mux.Unlock()
 		}
-		fc.mux.Unlock()
 		if udpConn == nil {
 			continue
 		}

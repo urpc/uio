@@ -466,7 +466,7 @@ func (conn *fdConn) runIOTask() {
 		}
 		conn.closeDeferredReadEOF()
 	}
-	if conn.udp != nil && conn.udp.peers != nil {
+	if conn.udp != nil && conn.udp.hasPeers() {
 		conn.settlePeers()
 	}
 	if conn.pending.Load() != 0 && !conn.isClosing() {

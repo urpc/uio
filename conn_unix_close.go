@@ -468,23 +468,41 @@ func (conn *fdConn) releaseResources(cause, flushErr error) error {
 		// DialPeer may have replaced it there already.
 		members := lockUDPGroup(conn.udp.server)
 		conn.udp.forwarded = nil
-		for _, m := range members {
-			if m.udp.peers[conn.udp.key] == conn {
-				delete(m.udp.peers, conn.udp.key)
+		if conn.udp.isUnix {
+			for _, m := range members {
+				if m.udp.unixPeers[conn.udp.unixKey] == conn {
+					delete(m.udp.unixPeers, conn.udp.unixKey)
+				}
+			}
+		} else {
+			for _, m := range members {
+				if m.udp.peers[conn.udp.key] == conn {
+					delete(m.udp.peers, conn.udp.key)
+				}
 			}
 		}
 		unlockUDPGroup(members)
 	} else {
-		if conn.udp != nil && conn.udp.peers != nil {
+		if conn.udp != nil && conn.udp.hasPeers() {
 			conn.udp.peerMu.Lock()
 			children := conn.udp.peers
+			unixChildren := conn.udp.unixPeers
 			closing, opening, waking := conn.udp.closing, conn.udp.opening, conn.udp.waking
 			conn.udp.peers = nil
+			conn.udp.unixPeers = nil
 			conn.udp.closing = nil
 			conn.udp.opening = nil
 			conn.udp.waking = nil
 			conn.udp.peerMu.Unlock()
 			for _, child := range children {
+				if child.udp.server != conn {
+					continue
+				}
+				if childErr, ok := child.teardown(finalErr); ok {
+					child.scheduleCloseCallback(childErr)
+				}
+			}
+			for _, child := range unixChildren {
 				if child.udp.server != conn {
 					continue
 				}

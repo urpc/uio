@@ -64,8 +64,11 @@ func (ev *Events) newDialedConn(scheme string, conn net.Conn) (*fdConn, error) {
 	fdc := &fdConn{fd: int32(fd)}
 	fdc.setLocalAddr(local)
 	fdc.setRemoteAddr(remote)
-	if strings.HasPrefix(scheme, "udp") {
+	switch {
+	case strings.HasPrefix(scheme, "udp"):
 		fdc.udp = &unixUDPState{groEnabled: max(ev.readBufSize, ev.ReadBufferSize) >= 64<<10 && socket.EnableGRO(fd)}
+	case scheme == "unixgram":
+		fdc.udp = &unixUDPState{isUnix: true}
 	}
 	return fdc, nil
 }

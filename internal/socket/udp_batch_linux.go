@@ -67,6 +67,19 @@ type udpGSOCmsg struct {
 // per run instead of once per MTU packet. If the socket or kernel does not
 // support UDP_SEGMENT, it transparently falls back to one mmsghdr per datagram.
 func SendUDPBatch(fd int, packets [][]byte, remote syscall.Sockaddr) (int, error) {
+	_, isUnix := remote.(*syscall.SockaddrUnix)
+	return sendDatagramBatch(fd, packets, remote, !isUnix)
+}
+
+// SendDatagramBatch sends each packet as its own datagram via sendmmsg without
+// UDP_SEGMENT (GSO) coalescing. Connected AF_UNIX SOCK_DGRAM sockets have
+// remote == nil and silently ignore SOL_UDP cmsgs on Linux, which would merge
+// GSO iovecs into one oversized datagram.
+func SendDatagramBatch(fd int, packets [][]byte, remote syscall.Sockaddr) (int, error) {
+	return sendDatagramBatch(fd, packets, remote, false)
+}
+
+func sendDatagramBatch(fd int, packets [][]byte, remote syscall.Sockaddr, useGSO bool) (int, error) {
 	var storage unix.RawSockaddrAny
 	name, nameLen, err := sockaddrName(remote, &storage)
 	if err != nil {
@@ -79,8 +92,7 @@ func SendUDPBatch(fd int, packets [][]byte, remote syscall.Sockaddr) (int, error
 		}
 		return sendtoSyscall(fd, pkt, name, nameLen)
 	}
-	_, isUnix := remote.(*syscall.SockaddrUnix)
-	return sendUDPBatchMmsg(fd, packets, name, nameLen, !isUnix)
+	return sendUDPBatchMmsg(fd, packets, name, nameLen, useGSO)
 }
 
 func sendUDPBatchMmsg(fd int, packets [][]byte, name *byte, nameLen uint32, useGSO bool) (int, error) {

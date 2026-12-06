@@ -57,11 +57,19 @@ func (ev *Events) newAdoptedConn(conn net.Conn) (*fdConn, error) {
 	return fdc, nil
 }
 
-func (ev *Events) newDialedConn(_ string, conn net.Conn) (*fdConn, error) {
+func (ev *Events) newDialedConn(scheme string, conn net.Conn) (*fdConn, error) {
 	fdc := &fdConn{writeSig: make(chan struct{}, 1)}
-	if udpConn, ok := conn.(*net.UDPConn); ok {
-		fdc.udp = &stdUDPState{sock: udpConn}
-	} else {
+	switch c := conn.(type) {
+	case *net.UDPConn:
+		fdc.udp = &stdUDPState{sock: c}
+	case *net.UnixConn:
+		if scheme == "unixgram" {
+			fdc.udp = &stdUDPState{sock: c, isUnix: true}
+		} else {
+			fdc.conn = conn
+			fdc.readResume = make(chan struct{}, 1)
+		}
+	default:
 		fdc.conn = conn
 		fdc.readResume = make(chan struct{}, 1)
 	}

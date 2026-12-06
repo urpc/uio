@@ -23,6 +23,12 @@ import "syscall"
 // EnableGRO reports false on platforms without Linux UDP_GRO support.
 func EnableGRO(int) bool { return false }
 
+// SendDatagramBatch sends each packet as its own datagram without GSO; on
+// non-Linux systems this is identical to SendUDPBatch.
+func SendDatagramBatch(fd int, packets [][]byte, remote syscall.Sockaddr) (int, error) {
+	return SendUDPBatch(fd, packets, remote)
+}
+
 // SendUDPBatch sends each packet as its own datagram to remote — nil for a
 // connected socket — one syscall each: this system has no sendmmsg. Empty
 // packets carry no datagram and are skipped.
