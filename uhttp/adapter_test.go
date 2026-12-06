@@ -515,3 +515,53 @@ func TestAdaptHandlerPostCommit1xxDoesNotWipeHeaders(t *testing.T) {
 		t.Fatalf("status=%d body=%q X-Keep=%q", resp.StatusCode, body, resp.Header.Get("X-Keep"))
 	}
 }
+
+// AdaptHandler forwards both pre-declared Trailer updates and http.TrailerPrefix
+// entries written after WriteHeader/Write, matching net/http.ResponseWriter.
+func TestAdaptHandlerResponseTrailers(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("Trailer", "X-Digest, X-Drop")
+		w.Header().Set("X-Digest", "stale")
+		w.Header().Set("X-Drop", "will-be-deleted")
+		w.Header().Set(http.TrailerPrefix+"X-Pre", "old")
+		w.Header().Set(http.TrailerPrefix+"X-Pre-Del", "gone")
+		_, _ = w.Write([]byte("payload"))
+		w.Header().Set("X-Digest", "sha256-final")
+		w.Header().Add("X-Digest", "sha256-alt")
+		w.Header().Del("X-Drop")
+		w.Header().Set(http.TrailerPrefix+"X-Pre", "updated")
+		w.Header().Del(http.TrailerPrefix + "X-Pre-Del")
+		w.Header().Set(http.TrailerPrefix+"X-Post", "dynamic")
+	})
+	addr := startServer(t, AdaptHandler(h), Options{})
+	resp, err := http.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "payload" {
+		t.Fatalf("body = %q, want payload", body)
+	}
+	if resp.Header.Get("X-Digest") != "" || resp.Header.Get("X-Drop") != "" {
+		t.Fatalf("pre-declared trailers leaked into Header: %v", resp.Header)
+	}
+	if got := resp.Trailer.Values("X-Digest"); len(got) != 2 || got[0] != "sha256-final" || got[1] != "sha256-alt" {
+		t.Fatalf("Trailer X-Digest = %v, want [sha256-final sha256-alt]", got)
+	}
+	if got := resp.Trailer.Get("X-Drop"); got != "" {
+		t.Fatalf("deleted trailer X-Drop still present: %q", got)
+	}
+	if got := resp.Trailer.Get("X-Pre"); got != "updated" {
+		t.Fatalf("Trailer X-Pre = %q, want updated", got)
+	}
+	if got := resp.Trailer.Get("X-Pre-Del"); got != "" {
+		t.Fatalf("deleted prefixed trailer X-Pre-Del still present: %q", got)
+	}
+	if got := resp.Trailer.Get("X-Post"); got != "dynamic" {
+		t.Fatalf("Trailer X-Post = %q, want dynamic", got)
+	}
+}

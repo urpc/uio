@@ -108,6 +108,12 @@ var (
 	ErrAbortHandler = http.ErrAbortHandler
 )
 
+// TrailerPrefix is a magic prefix for ResponseWriter.Header keys signaling
+// that the entry is a response trailer rather than a response header, for
+// trailers whose names are not known before headers are written. It aliases
+// net/http.TrailerPrefix.
+const TrailerPrefix = http.TrailerPrefix
+
 // statusText maps the common codes to their reason phrases without allocation.
 func statusText(code int) string {
 	switch code {

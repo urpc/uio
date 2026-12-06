@@ -675,6 +675,10 @@ func appendFastHeaderOther(b []byte, k, v string) ([]byte, bool) {
 		if equalFoldStrLower(k, "date") {
 			return b, false
 		}
+	case 7:
+		if equalFoldStrLower(k, "trailer") {
+			return b, false
+		}
 	case 14:
 		if equalFoldStrLower(k, "content-length") {
 			return b, false
@@ -683,6 +687,9 @@ func appendFastHeaderOther(b []byte, k, v string) ([]byte, bool) {
 		if equalFoldStrLower(k, "transfer-encoding") {
 			return b, false
 		}
+	}
+	if len(k) > len(TrailerPrefix) && k[0] == 'T' && k[:len(TrailerPrefix)] == TrailerPrefix {
+		return b, false
 	}
 	return appendSanitizedHeaderStr(b, k, v), true
 }
@@ -693,12 +700,13 @@ func (w *responseWriter) ensureHeaderSlow() error {
 
 	// Framing and header presence decision in a single pass over w.header.kv.
 	var (
-		clVal   string
-		teVal   string
-		hasCL   bool
-		hasTE   bool
-		hasDate bool
-		hasConn bool
+		clVal      string
+		teVal      string
+		hasCL      bool
+		hasTE      bool
+		hasDate    bool
+		hasConn    bool
+		hasTrailer bool
 	)
 	for i := range w.header.kv {
 		k := w.header.kv[i].key
@@ -706,6 +714,10 @@ func (w *responseWriter) ensureHeaderSlow() error {
 		case 4:
 			if !hasDate && equalFoldStrLower(k, "date") {
 				hasDate = true
+			}
+		case 7:
+			if equalFoldStrLower(k, "trailer") {
+				hasTrailer = true
 			}
 		case 10:
 			if !hasConn && equalFoldStrLower(k, "connection") {
@@ -722,6 +734,9 @@ func (w *responseWriter) ensureHeaderSlow() error {
 				teVal = w.header.kv[i].value
 			}
 		}
+		if len(k) > len(TrailerPrefix) && k[0] == 'T' && k[:len(TrailerPrefix)] == TrailerPrefix {
+			hasTrailer = true
+		}
 	}
 	if hasCL {
 		if n, err := parseContentLength(s2b(clVal)); err == nil {
@@ -732,6 +747,16 @@ func (w *responseWriter) ensureHeaderSlow() error {
 	if hasTE && equalFoldLower(trimOWS(s2b(teVal)), "chunked") {
 		w.chunked = true
 		w.hasCL = false
+	}
+	// Response trailers require chunked transfer coding in HTTP/1.1; drop any
+	// Content-Length so trailers are not silently suppressed.
+	if hasTrailer && !w.noBody && w.req.ProtoMinor == 1 && !w.chunked {
+		w.chunked = true
+		w.hasCL = false
+		if !hasTE {
+			w.header.Set("Transfer-Encoding", "chunked")
+			hasTE = true
+		}
 	}
 	if !w.hasCL && !w.chunked && !w.noBody {
 		if w.req.ProtoMinor == 1 {
@@ -754,14 +779,14 @@ func (w *responseWriter) ensureHeaderSlow() error {
 		w.header.Del("Transfer-Encoding")
 	}
 
-	w.serializeHead(hasDate, hasConn)
+	w.serializeHead(hasDate, hasConn, hasTrailer)
 	w.headPending = true // sent with the first body write (or Flush/finish)
 	return nil
 }
 
 // serializeHead builds the status line and headers into w.buf (zero-alloc
 // beyond the pooled buffer's growth).
-func (w *responseWriter) serializeHead(hasDate, hasConn bool) {
+func (w *responseWriter) serializeHead(hasDate, hasConn, hasTrailer bool) {
 	b := w.buf
 	if w.status == StatusOK && !w.req.Close && w.req.ProtoMinor == 1 && !hasDate {
 		b = append(b, cachedDateOK()...)
@@ -790,12 +815,97 @@ func (w *responseWriter) serializeHead(hasDate, hasConn bool) {
 			b = append(b, cachedDateLine()...)
 		}
 	}
-	// Handler headers in order, sanitized against CRLF injection.
+	// Handler headers in order, sanitized against CRLF injection. When trailers
+	// are declared, skip TrailerPrefix entries and pre-declared trailer keys so
+	// they appear only in the chunked trailer section, and strip forbidden/invalid
+	// names from Trailer header values so clients do not reject the response.
 	for i := range w.header.kv {
-		b = appendSanitizedHeaderStr(b, w.header.kv[i].key, w.header.kv[i].value)
+		k := w.header.kv[i].key
+		if hasTrailer {
+			if equalFoldStrLower(k, "trailer") {
+				b = appendSanitizedTrailerHeader(b, w.header.kv[i].value)
+				continue
+			}
+			if isResponseTrailerKey(&w.header, k) {
+				continue
+			}
+		}
+		b = appendSanitizedHeaderStr(b, k, w.header.kv[i].value)
 	}
 	b = append(b, crlf...)
 	w.buf = b
+}
+
+// appendSanitizedTrailerHeader writes a Trailer header line containing only
+// valid, non-forbidden comma-separated field names. If none remain, nothing is
+// appended.
+func appendSanitizedTrailerHeader(b []byte, v string) []byte {
+	start := len(b)
+	wroteAny := false
+	for len(v) > 0 {
+		elem := v
+		if c := bytes.IndexByte(s2b(v), ','); c >= 0 {
+			elem = v[:c]
+			v = v[c+1:]
+		} else {
+			v = ""
+		}
+		elem = b2s(trimOWS(s2b(elem)))
+		if len(elem) == 0 || !validTokenStr(elem) || forbiddenTrailer(s2b(elem)) {
+			continue
+		}
+		if !wroteAny {
+			b = append(b, "Trailer: "...)
+			wroteAny = true
+		} else {
+			b = append(b, ", "...)
+		}
+		b = append(b, elem...)
+	}
+	if !wroteAny {
+		return b[:start]
+	}
+	return append(b, crlf...)
+}
+
+// isResponseTrailerKey reports whether k should be withheld from the initial
+// response headers because it uses TrailerPrefix or was declared in a Trailer
+// header (and is permitted as a trailer field).
+func isResponseTrailerKey(h *Header, k string) bool {
+	if len(k) > len(TrailerPrefix) && k[0] == 'T' && k[:len(TrailerPrefix)] == TrailerPrefix {
+		return true
+	}
+	if equalFoldStrLower(k, "trailer") || forbiddenTrailer(s2b(k)) {
+		return false
+	}
+	for i := range h.kv {
+		if !equalFoldStrLower(h.kv[i].key, "trailer") {
+			continue
+		}
+		if headerListContains(h.kv[i].value, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// headerListContains reports whether the comma-separated header list v contains
+// token key (case-insensitive, OWS-trimmed).
+func headerListContains(v, key string) bool {
+	for len(v) > 0 {
+		elem := v
+		if c := bytes.IndexByte(s2b(v), ','); c >= 0 {
+			elem = v[:c]
+			v = v[c+1:]
+		} else {
+			v = ""
+		}
+		elem = b2s(trimOWS(s2b(elem)))
+		if len(elem) > 0 && equalFoldStr(elem, key) {
+			return true
+		}
+	}
+	return false
 }
 
 // isStandardHeaderKey fast-paths common canonical response header names that
@@ -955,28 +1065,58 @@ func (w *responseWriter) writeChunkFrame(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// appendChunkTail appends the terminating chunk, any declared trailers, and
-// the final CRLF onto b.
+// appendChunkTail appends the terminating chunk, any declared or
+// TrailerPrefix-prefixed trailers, and the final CRLF onto b.
 func (w *responseWriter) appendChunkTail(b []byte) []byte {
 	b = append(b, '0')
 	b = append(b, crlf...)
-	if declared, ok := w.header.Lookup("Trailer"); ok {
+	var seenBuf [8]string
+	seen := seenBuf[:0]
+	for i := range w.header.kv {
+		if !equalFoldStrLower(w.header.kv[i].key, "trailer") {
+			continue
+		}
+		declared := w.header.kv[i].value
 		for len(declared) > 0 {
 			key := declared
-			if k := bytes.IndexByte(declared, ','); k >= 0 {
-				key = declared[:k]
-				declared = declared[k+1:]
+			if c := bytes.IndexByte(s2b(declared), ','); c >= 0 {
+				key = declared[:c]
+				declared = declared[c+1:]
 			} else {
-				declared = nil
+				declared = ""
 			}
-			key = trimOWS(key)
-			if len(key) == 0 {
+			key = b2s(trimOWS(s2b(key)))
+			if len(key) == 0 || forbiddenTrailer(s2b(key)) {
 				continue
 			}
-			if val, ok := w.header.Lookup(b2s(key)); ok {
-				b = appendSanitizedHeader(b, key, val)
+			dup := false
+			for _, prev := range seen {
+				if equalFoldStr(prev, key) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			seen = append(seen, key)
+			for j := range w.header.kv {
+				if equalFoldStr(w.header.kv[j].key, key) {
+					b = appendSanitizedHeaderStr(b, key, w.header.kv[j].value)
+				}
 			}
 		}
+	}
+	for i := range w.header.kv {
+		k := w.header.kv[i].key
+		if len(k) <= len(TrailerPrefix) || k[0] != 'T' || k[:len(TrailerPrefix)] != TrailerPrefix {
+			continue
+		}
+		name := k[len(TrailerPrefix):]
+		if len(name) == 0 || forbiddenTrailer(s2b(name)) {
+			continue
+		}
+		b = appendSanitizedHeaderStr(b, name, w.header.kv[i].value)
 	}
 	return append(b, crlf...)
 }

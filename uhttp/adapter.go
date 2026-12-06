@@ -74,7 +74,7 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 	}
 	hw := &httpRWAdapter{w: w, header: make(http.Header)}
 	a.h.ServeHTTP(hw, hr)
-	hw.flushHeader()
+	hw.finish()
 }
 
 func adapterURL(r *Request) *url.URL {
@@ -187,4 +187,52 @@ func (a *httpRWAdapter) flushHeader() {
 	}
 	a.headersFlushed = true
 	a.copyHeaders()
+}
+
+// finish ensures headers are flushed when the handler never wrote a body, or
+// forwards any post-header trailers (pre-declared Trailer keys and
+// TrailerPrefix entries) into the underlying ResponseWriter.
+func (a *httpRWAdapter) finish() {
+	if !a.headersFlushed {
+		a.flushHeader()
+		return
+	}
+	a.flushTrailers()
+}
+
+func (a *httpRWAdapter) flushTrailers() {
+	dst := a.w.Header()
+	// Sync pre-declared Trailer keys (snapshot from the committed response
+	// header so post-WriteHeader mutations of the Trailer header itself do not
+	// alter the declared set).
+	for _, decl := range dst.Values("Trailer") {
+		for elem := range strings.SplitSeq(decl, ",") {
+			key := strings.TrimSpace(elem)
+			if key == "" {
+				continue
+			}
+			dst.Del(key)
+			for _, v := range a.header.Values(key) {
+				dst.Add(key, v)
+			}
+		}
+	}
+	// Replace any TrailerPrefix entries with the handler's final values.
+	var oldPrefixed []string
+	for i := range dst.kv {
+		if strings.HasPrefix(dst.kv[i].key, TrailerPrefix) {
+			oldPrefixed = append(oldPrefixed, dst.kv[i].key)
+		}
+	}
+	for _, k := range oldPrefixed {
+		dst.Del(k)
+	}
+	for k, vs := range a.header {
+		if !strings.HasPrefix(k, TrailerPrefix) {
+			continue
+		}
+		for _, v := range vs {
+			dst.Add(k, v)
+		}
+	}
 }

@@ -85,10 +85,17 @@ func checkTrailerLine(line []byte) error {
 	return nil
 }
 
-// forbiddenTrailer reports a field that must not be sent as a trailer.
+// forbiddenTrailer reports a field that must not be sent as a trailer
+// (RFC 9110 §6.5.1, RFC 9112 §7.1.2, matching net/http ValidTrailerHeader).
 func forbiddenTrailer(key []byte) bool {
+	if len(key) >= 3 && (key[0] == 'I' || key[0] == 'i') && (key[1] == 'f' || key[1] == 'F') && key[2] == '-' {
+		return true
+	}
 	switch {
 	case equalFold(key, "Content-Length"), equalFold(key, "Transfer-Encoding"),
+		equalFold(key, "Content-Encoding"), equalFold(key, "Content-Range"),
+		equalFold(key, "Content-Type"), equalFold(key, "Proxy-Connection"),
+		equalFold(key, "Realm"),
 		equalFold(key, "Host"), equalFold(key, "Connection"),
 		equalFold(key, "Trailer"), equalFold(key, "TE"),
 		equalFold(key, "Upgrade"), equalFold(key, "Expect"),

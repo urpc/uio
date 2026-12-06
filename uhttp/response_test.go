@@ -636,3 +636,102 @@ func TestSanitizeInvalidHeaderKey(t *testing.T) {
 		t.Fatalf("valid header missing:\n%s", head)
 	}
 }
+
+// Response trailers support multiple Trailer declarations, multi-value fields,
+// TrailerPrefix (set before or after Write), Content-Length override to
+// chunked, withholding pre-declared/prefixed keys from the head, and rejecting
+// RFC-forbidden trailer names.
+func TestResponseTrailerFullSemantics(t *testing.T) {
+	mux := NewServeMux()
+	mux.HandleFunc("GET /multi", func(w ResponseWriter, _ *Request) {
+		w.Header().Add("Trailer", "X-Alpha, X-Beta")
+		w.Header().Add("Trailer", "X-Gamma, x-alpha, Content-Length, If-Match")
+		// Pre-declared key set before WriteHeader must appear only in trailers.
+		w.Header().Set("X-Beta", "pre-set")
+		// Explicit Content-Length conflicts with Trailer and must switch to chunked.
+		w.Header().Set("Content-Length", "5")
+		w.Header().Set(TrailerPrefix+"X-Pre-Dyn", "before-write")
+		_, _ = w.WriteString("hello")
+		w.Header().Add("X-Alpha", "a1")
+		w.Header().Add("X-Alpha", "a2")
+		w.Header().Set("X-Gamma", "g1")
+		w.Header().Set("If-Match", "forbidden")
+		w.Header().Set(TrailerPrefix+"X-Post-Dyn", "after-write")
+		w.Header().Set(TrailerPrefix+"Content-Type", "forbidden/type")
+	})
+	mux.HandleFunc("GET /prefix-only", func(w ResponseWriter, _ *Request) {
+		// No Trailer header at all: only TrailerPrefix after Write.
+		_, _ = w.WriteString("stream")
+		w.Header().Add(TrailerPrefix+"X-Dyn", "d1")
+		w.Header().Add(TrailerPrefix+"X-Dyn", "d2")
+	})
+
+	addr := startServer(t, mux, Options{})
+	client := &http.Client{}
+
+	// 1. Multi-header, multi-value, Content-Length override, forbidden filter.
+	resp, err := client.Get("http://" + addr + "/multi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "hello" {
+		t.Fatalf("body = %q, want hello", body)
+	}
+	if resp.Header.Get("X-Beta") != "" {
+		t.Fatalf("pre-declared trailer leaked into Header: %q", resp.Header.Get("X-Beta"))
+	}
+	if resp.Header.Get("Content-Length") != "" {
+		t.Fatalf("Content-Length should be dropped for chunked trailer response: %q", resp.Header.Get("Content-Length"))
+	}
+	for k := range resp.Header {
+		if strings.HasPrefix(k, TrailerPrefix) {
+			t.Fatalf("TrailerPrefix key leaked into Header: %q", k)
+		}
+	}
+	if got := resp.Trailer.Values("X-Alpha"); len(got) != 2 || got[0] != "a1" || got[1] != "a2" {
+		t.Fatalf("Trailer X-Alpha = %v, want [a1 a2]", got)
+	}
+	if got := resp.Trailer.Get("X-Beta"); got != "pre-set" {
+		t.Fatalf("Trailer X-Beta = %q, want pre-set", got)
+	}
+	if got := resp.Trailer.Get("X-Gamma"); got != "g1" {
+		t.Fatalf("Trailer X-Gamma = %q, want g1", got)
+	}
+	if got := resp.Trailer.Get("X-Pre-Dyn"); got != "before-write" {
+		t.Fatalf("Trailer X-Pre-Dyn = %q, want before-write", got)
+	}
+	if got := resp.Trailer.Get("X-Post-Dyn"); got != "after-write" {
+		t.Fatalf("Trailer X-Post-Dyn = %q, want after-write", got)
+	}
+	if got := resp.Trailer.Get("If-Match"); got != "" {
+		t.Fatalf("forbidden trailer If-Match emitted: %q", got)
+	}
+	if got := resp.Trailer.Get("Content-Type"); got != "" {
+		t.Fatalf("forbidden trailer Content-Type emitted: %q", got)
+	}
+	if got := resp.Trailer.Get("Content-Length"); got != "" {
+		t.Fatalf("forbidden trailer Content-Length emitted: %q", got)
+	}
+
+	// 2. Dynamic TrailerPrefix only (no Trailer header declared).
+	resp2, err := client.Get("http://" + addr + "/prefix-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body2, err := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body2) != "stream" {
+		t.Fatalf("body2 = %q, want stream", body2)
+	}
+	if got := resp2.Trailer.Values("X-Dyn"); len(got) != 2 || got[0] != "d1" || got[1] != "d2" {
+		t.Fatalf("Trailer X-Dyn = %v, want [d1 d2]", got)
+	}
+}
