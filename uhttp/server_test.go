@@ -184,9 +184,11 @@ func TestChunkedRequestBody(t *testing.T) {
 }
 
 func TestChunkedResponse(t *testing.T) {
+	// Explicit Flush before the handler returns commits chunked framing.
 	addr := startServer(t, HandlerFunc(func(w ResponseWriter, r *Request) {
-		w.Write([]byte("part1"))
-		w.Write([]byte("part2"))
+		_, _ = w.Write([]byte("part1"))
+		_ = w.Flush()
+		_, _ = w.Write([]byte("part2"))
 	}), Options{})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")

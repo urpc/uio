@@ -54,9 +54,11 @@ type Server struct {
 	stats                counters
 	registry             connRegistry // the connections serving HTTP, for Shutdown
 
-	mu           sync.Mutex
-	listeners    []uio.Listener
-	shuttingDown atomic.Bool
+	mu                sync.Mutex
+	listeners         []uio.Listener
+	onShutdown        []func()
+	shutdownHooksOnce sync.Once
+	shuttingDown      atomic.Bool
 }
 
 // NewServer builds a Server. Configure transport layers (TLS/KCP/WS) through
@@ -162,6 +164,19 @@ func (s *Server) Serve(addrs ...string) error {
 // Close stops the server immediately, ending live connections.
 func (s *Server) Close() error { return s.ev.Close(nil) }
 
+// RegisterOnShutdown registers a function to call on Shutdown (matching
+// net/http.Server.RegisterOnShutdown). Each registered function runs in its
+// own goroutine when Shutdown begins, without blocking Shutdown's drain wait.
+// A nil function is ignored.
+func (s *Server) RegisterOnShutdown(f func()) {
+	if f == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onShutdown = append(s.onShutdown, f)
+	s.mu.Unlock()
+}
+
 // Shutdown gracefully stops: it stops accepting, closes idle connections,
 // lets in-flight requests finish (they close after their response), and waits
 // for the drain until ctx is done, then force-closes the rest.
@@ -174,6 +189,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for _, ln := range lns {
 		_ = ln.Close()
 	}
+	s.shutdownHooksOnce.Do(func() {
+		s.mu.Lock()
+		hooks := s.onShutdown
+		s.onShutdown = nil
+		s.mu.Unlock()
+		for _, f := range hooks {
+			go f()
+		}
+	})
 	for _, c := range s.registry.idle() {
 		_ = c.Close()
 	}

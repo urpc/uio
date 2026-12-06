@@ -81,8 +81,12 @@ type responseWriter struct {
 	wrote       int64
 	noBody      bool
 	hijacked    bool
-	interimSent bool        // a 1xx interim response was sent; final still pending
-	headPending bool        // head serialized but not yet sent (coalesce with body)
+	interimSent   bool        // a 1xx interim response was sent; final still pending
+	headPending   bool        // head serialized but not yet sent (coalesce with body)
+	autoCL        bool        // buffering small unsized response to infer Content-Length on finish
+	customReadDL  bool        // handler called ResponseController.SetReadDeadline on this request
+	customWriteDL bool        // handler called ResponseController.SetWriteDeadline on this request
+	autoHeadEnd   int         // end of serialized headers before autoCLGap in w.buf
 	buf         []byte      // active head/chunk serialization buffer
 	baseBuf     []byte      // fallback reusable buffer when ownedBuf is transferred or absent
 	ownedBuf    *uio.Buffer // pooled outbound buffer backing w.buf on off-turn async writes
@@ -96,6 +100,12 @@ type responseWriter struct {
 const (
 	asyncCoalesceCap        = 4<<10 + 512
 	asyncLayeredCoalesceCap = 16 << 10
+	// autoCLMax bounds the response body buffered before inferring Content-Length
+	// at finish() (matching net/http's automatic Content-Length for small replies).
+	autoCLMax = 4 << 10
+	// autoCLGap reserves exact space for "Transfer-Encoding: chunked\r\n\r\n" (30B),
+	// which also fits "Content-Length: 4096\r\n\r\n" (24B) without moving the head.
+	autoCLGap = len("Transfer-Encoding: chunked\r\n\r\n")
 )
 
 func (w *responseWriter) coalesceCap() int {
@@ -205,6 +215,10 @@ func (w *responseWriter) resetAsync(buf []byte, gate *writeGate) {
 	w.hijacked = false
 	w.interimSent = false
 	w.headPending = false
+	w.autoCL = false
+	w.customReadDL = false
+	w.customWriteDL = false
+	w.autoHeadEnd = 0
 	w.gate = gate
 	w.baseBuf = buf[:0]
 	w.buf = buf[:0]
@@ -250,8 +264,26 @@ func (w *responseWriter) WriteString(s string) (int, error) {
 }
 
 func (w *responseWriter) Write(p []byte) (int, error) {
-	if err := w.ensureHeader(); err != nil {
-		return 0, err
+	if !w.wroteHeader {
+		if w.tryBeginAutoCL(p) {
+			return len(p), nil
+		}
+		if err := w.ensureHeader(); err != nil {
+			return 0, err
+		}
+	} else if w.autoCL {
+		bodyLen := len(w.buf) - (w.autoHeadEnd + autoCLGap)
+		if bodyLen+len(p) <= autoCLMax &&
+			(w.gate == nil || len(w.buf)+len(p) <= w.gate.window) &&
+			w.conn.State()&(uio.StateClosing|uio.StateClosed) == 0 {
+			w.ensureOwnedCap(len(w.buf) + len(p))
+			w.buf = append(w.buf, p...)
+			w.wrote += int64(len(p))
+			return len(p), nil
+		}
+		if err := w.commitAutoChunked(); err != nil {
+			return 0, err
+		}
 	}
 	if w.noBody {
 		return len(p), nil // suppress body, report accepted; head flushes on Flush/finish
@@ -342,6 +374,12 @@ func (w *responseWriter) Flush() error {
 		// final response.
 		return w.conn.Flush()
 	}
+	if w.autoCL {
+		if err := w.commitAutoChunked(); err != nil {
+			return err
+		}
+		return w.flushHead()
+	}
 	if err := w.ensureHeader(); err != nil {
 		return err
 	}
@@ -349,6 +387,11 @@ func (w *responseWriter) Flush() error {
 }
 
 func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, error) {
+	if w.autoCL {
+		if err := w.commitAutoChunked(); err != nil {
+			return 0, err
+		}
+	}
 	if err := w.ensureHeader(); err != nil {
 		return 0, err
 	}
@@ -413,6 +456,12 @@ func (w *responseWriter) ReadFrom(r io.Reader) (int64, error) {
 		if limit.N < want {
 			want = limit.N
 		}
+	}
+	// Only take the SendFile fast path when Content-Length (or an already
+	// committed non-chunked head) is present; otherwise fall through to Write so
+	// small files can still infer automatic Content-Length instead of forcing chunked.
+	if w.autoCL || (!w.wroteHeader && w.header.Get("Content-Length") == "") {
+		return io.Copy(responseWriterOnly{w}, r)
 	}
 	if err := w.ensureHeader(); err != nil {
 		return 0, err
@@ -495,6 +544,11 @@ func (w *responseWriter) sendFileStreamPieces(file *os.File, offset int64) (sent
 }
 
 func (w *responseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
+	if w.autoCL {
+		if err := w.commitAutoChunked(); err != nil {
+			return 0, err
+		}
+	}
 	if err := w.ensureHeader(); err != nil {
 		return 0, err
 	}
@@ -784,10 +838,184 @@ func (w *responseWriter) ensureHeaderSlow() error {
 	return nil
 }
 
+// tryBeginAutoCL starts buffering a small unsized response so finish() can emit
+// an exact Content-Length instead of chunked framing. Returns false when
+// framing is already explicit, the status forbids a body, trailers are present,
+// or p exceeds the auto-CL buffer budget.
+func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
+	if len(p) > autoCLMax || w.req.Method == MethodHead {
+		return false
+	}
+	status := w.status
+	if status == 0 {
+		status = StatusOK
+	}
+	if status < 200 || status == StatusNoContent || status == StatusNotModified {
+		return false
+	}
+	if w.conn.State()&(uio.StateClosing|uio.StateClosed) != 0 {
+		return false
+	}
+	if w.gate != nil && len(p)+autoCLGap+128 > w.gate.window {
+		return false
+	}
+	var hasDate, hasConn bool
+	for i := range w.header.kv {
+		k := w.header.kv[i].key
+		switch len(k) {
+		case 4:
+			if !hasDate && equalFoldStrLower(k, "date") {
+				hasDate = true
+			}
+		case 7:
+			if equalFoldStrLower(k, "trailer") {
+				return false
+			}
+		case 10:
+			if !hasConn && equalFoldStrLower(k, "connection") {
+				hasConn = true
+			}
+		case 14:
+			if equalFoldStrLower(k, "content-length") {
+				return false
+			}
+		case 17:
+			if equalFoldStrLower(k, "transfer-encoding") {
+				return false
+			}
+		}
+		if len(k) > len(TrailerPrefix) && k[0] == 'T' && k[:len(TrailerPrefix)] == TrailerPrefix {
+			return false
+		}
+	}
+	w.status = status
+	w.wroteHeader = true
+	if w.useOwned && w.ownedBuf == nil {
+		ob := uio.AcquireBuffer(max(512, 256+autoCLGap+len(p)))
+		w.ownedBuf = ob
+		w.buf = ob.AvailableBuffer()[:0]
+	} else {
+		w.buf = w.buf[:0]
+	}
+	w.serializeHeadLines(hasDate, hasConn, false)
+	headEnd := len(w.buf)
+	need := headEnd + autoCLGap + len(p)
+	if w.gate != nil && need > w.gate.window {
+		w.wroteHeader = false
+		w.buf = w.buf[:0]
+		return false
+	}
+	w.ensureOwnedCap(need)
+	var gap [autoCLGap]byte
+	w.buf = append(w.buf, gap[:]...)
+	w.buf = append(w.buf, p...)
+	w.autoHeadEnd = headEnd
+	w.autoCL = true
+	w.wrote = int64(len(p))
+	return true
+}
+
+// commitAutoChunked transitions an autoCL-buffered response to chunked (HTTP/1.1)
+// or close-delimited (HTTP/1.0) when the handler calls Flush, overflows
+// autoCLMax, or adds a TrailerPrefix entry after Write.
+//
+//go:noinline
+func (w *responseWriter) commitAutoChunked() error {
+	bodyStart := w.autoHeadEnd + autoCLGap
+	var tmp [autoCLMax]byte
+	body := tmp[:copy(tmp[:], w.buf[bodyStart:])]
+	w.autoCL = false
+	if w.req.ProtoMinor == 1 {
+		copy(w.buf[w.autoHeadEnd:bodyStart], "Transfer-Encoding: chunked\r\n\r\n")
+		w.buf = w.buf[:bodyStart]
+		w.chunked = true
+		w.headPending = true
+		w.wrote = 0
+		if len(body) > 0 {
+			_, err := w.writeChunk(body)
+			return err
+		}
+		return nil
+	}
+	// HTTP/1.0 cannot chunk: patch the frozen serialized head to close-delimited
+	// without re-reading w.header (so post-Write header mutations stay ignored).
+	head := w.buf[:w.autoHeadEnd]
+	if !w.req.Close {
+		w.req.Close = true
+		const ka = "\r\nConnection: keep-alive\r\n"
+		const cl = "\r\nConnection: close\r\n"
+		if idx := bytes.Index(head, s2b(ka)); idx >= 0 {
+			copy(head[idx:], cl)
+			copy(head[idx+len(cl):], head[idx+len(ka):])
+			head = head[:len(head)-(len(ka)-len(cl))]
+		} else {
+			head = append(head, "Connection: close\r\n"...)
+		}
+	}
+	head = append(head, crlf...)
+	w.buf = head
+	w.headPending = true
+	w.wrote = 0
+	if len(body) > 0 {
+		_, err := w.writeGated(body)
+		return err
+	}
+	return nil
+}
+
+func (w *responseWriter) canAutoZeroCL() bool {
+	if w.req.Method == MethodHead {
+		return false
+	}
+	status := w.status
+	if status == 0 {
+		status = StatusOK
+	}
+	if status < 200 || status == StatusNoContent || status == StatusNotModified {
+		return false
+	}
+	for i := range w.header.kv {
+		k := w.header.kv[i].key
+		switch len(k) {
+		case 7:
+			if equalFoldStrLower(k, "trailer") {
+				return false
+			}
+		case 14:
+			if equalFoldStrLower(k, "content-length") {
+				return false
+			}
+		case 17:
+			if equalFoldStrLower(k, "transfer-encoding") {
+				return false
+			}
+		}
+		if len(k) > len(TrailerPrefix) && k[0] == 'T' && k[:len(TrailerPrefix)] == TrailerPrefix {
+			return false
+		}
+	}
+	return true
+}
+
+func hasTrailerPrefix(h *Header) bool {
+	for i := range h.kv {
+		k := h.kv[i].key
+		if len(k) > len(TrailerPrefix) && k[0] == 'T' && k[:len(TrailerPrefix)] == TrailerPrefix {
+			return true
+		}
+	}
+	return false
+}
+
 // serializeHead builds the status line and headers into w.buf (zero-alloc
 // beyond the pooled buffer's growth).
 func (w *responseWriter) serializeHead(hasDate, hasConn, hasTrailer bool) {
-	b := w.buf
+	w.serializeHeadLines(hasDate, hasConn, hasTrailer)
+	w.buf = append(w.buf, crlf...)
+}
+
+func (w *responseWriter) serializeHeadLines(hasDate, hasConn, hasTrailer bool) {
+	b := w.buf[:0]
 	if w.status == StatusOK && !w.req.Close && w.req.ProtoMinor == 1 && !hasDate {
 		b = append(b, cachedDateOK()...)
 	} else {
@@ -832,7 +1060,6 @@ func (w *responseWriter) serializeHead(hasDate, hasConn, hasTrailer bool) {
 		}
 		b = appendSanitizedHeaderStr(b, k, w.header.kv[i].value)
 	}
-	b = append(b, crlf...)
 	w.buf = b
 }
 
@@ -1121,10 +1348,60 @@ func (w *responseWriter) appendChunkTail(b []byte) []byte {
 	return append(b, crlf...)
 }
 
+// clearCustomDeadlines resets per-request deadlines set via ResponseController
+// so they never poison subsequent requests on a keep-alive connection.
+func (w *responseWriter) clearCustomDeadlines() {
+	if w.hijacked {
+		return
+	}
+	if w.customReadDL {
+		w.customReadDL = false
+		if w.conn != nil {
+			_ = w.conn.SetReadDeadline(time.Time{})
+		}
+	}
+	if w.customWriteDL {
+		w.customWriteDL = false
+		if w.hc != nil {
+			w.hc.clearCustomWriteDeadline()
+		} else if w.conn != nil {
+			_ = w.conn.SetWriteDeadline(time.Time{})
+		}
+	}
+}
+
 // finish completes the response body framing after the handler returns.
 func (w *responseWriter) finish() error {
 	if w.hijacked {
 		return nil
+	}
+	if w.customReadDL || w.customWriteDL {
+		defer w.clearCustomDeadlines()
+	}
+	if w.autoCL {
+		if w.req.ProtoMinor == 1 && hasTrailerPrefix(&w.header) {
+			if err := w.commitAutoChunked(); err != nil {
+				return err
+			}
+		} else {
+			bodyStart := w.autoHeadEnd + autoCLGap
+			bodyLen := len(w.buf) - bodyStart
+			var clBuf [32]byte
+			clLine := append(clBuf[:0], "Content-Length: "...)
+			clLine = strconv.AppendInt(clLine, int64(bodyLen), 10)
+			clLine = append(clLine, '\r', '\n', '\r', '\n')
+			copy(w.buf[w.autoHeadEnd:], clLine)
+			copy(w.buf[w.autoHeadEnd+len(clLine):], w.buf[bodyStart:])
+			w.buf = w.buf[:w.autoHeadEnd+len(clLine)+bodyLen]
+			w.autoCL = false
+			w.hasCL = true
+			w.contentLen = int64(bodyLen)
+			w.headPending = true
+			return w.flushHead()
+		}
+	}
+	if !w.wroteHeader && w.canAutoZeroCL() {
+		w.header.Set("Content-Length", "0")
 	}
 	// Send the head even if the handler only called WriteHeader (or nothing):
 	// every request gets a response.

@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // httpAdapter runs a net/http.Handler on the native engine. This is the
@@ -64,6 +65,7 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 		Host:          adapterHost(r),
 		RequestURI:    string(r.URI.Raw),
 		RemoteAddr:    r.RemoteAddr.String(),
+		TLS:           r.TLS(),
 	}).WithContext(r.Context())
 	r.Header.Range(func(key, value []byte) bool {
 		hr.Header.Add(string(key), string(value))
@@ -71,11 +73,53 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 	})
 	if r.Chunked {
 		hr.TransferEncoding = []string{"chunked"}
+		for _, decl := range hr.Header.Values("Trailer") {
+			for elem := range strings.SplitSeq(decl, ",") {
+				k := strings.TrimSpace(elem)
+				if k == "" || forbiddenTrailer(s2b(k)) {
+					continue
+				}
+				if hr.Trailer == nil {
+					hr.Trailer = make(http.Header)
+				}
+				hr.Trailer[http.CanonicalHeaderKey(k)] = nil
+			}
+		}
+		hr.Header.Del("Trailer")
+		hr.Body = &adapterBody{r: r.Body, req: r, hr: hr}
 	}
 	hw := &httpRWAdapter{w: w, header: make(http.Header)}
 	a.h.ServeHTTP(hw, hr)
 	hw.finish()
 }
+
+// adapterBody wraps a chunked request's Body so that once EOF is reached,
+// parsed chunk trailers are populated into hr.Trailer (matching net/http).
+type adapterBody struct {
+	r   io.Reader
+	req *Request
+	hr  *http.Request
+	eof bool
+}
+
+func (b *adapterBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err == io.EOF && !b.eof {
+		b.eof = true
+		if b.req.Trailer.Len() > 0 {
+			if b.hr.Trailer == nil {
+				b.hr.Trailer = make(http.Header, b.req.Trailer.Len())
+			}
+			b.req.Trailer.Range(func(k, v []byte) bool {
+				b.hr.Trailer.Add(string(k), string(v))
+				return true
+			})
+		}
+	}
+	return n, err
+}
+
+func (b *adapterBody) Close() error { return nil }
 
 func adapterURL(r *Request) *url.URL {
 	rawPath := string(r.URI.Path)
@@ -152,6 +196,44 @@ func (a *httpRWAdapter) Flush() {
 		a.WriteHeader(http.StatusOK)
 	}
 	_ = a.w.Flush()
+}
+
+// FlushError implements the interface recognized by http.ResponseController.Flush.
+func (a *httpRWAdapter) FlushError() error {
+	if !a.wroteHeader {
+		a.WriteHeader(http.StatusOK)
+	}
+	return a.w.Flush()
+}
+
+// SetWriteDeadline implements the interface recognized by http.ResponseController.
+func (a *httpRWAdapter) SetWriteDeadline(deadline time.Time) error {
+	rw := responseWriterOf(a.w)
+	if rw == nil || rw.hijacked || rw.conn == nil {
+		return http.ErrNotSupported
+	}
+	rw.customWriteDL = true
+	if rw.hc != nil {
+		return rw.hc.setCustomWriteDeadline(deadline)
+	}
+	return rw.conn.SetWriteDeadline(deadline)
+}
+
+// SetReadDeadline implements the interface recognized by http.ResponseController.
+func (a *httpRWAdapter) SetReadDeadline(deadline time.Time) error {
+	rw := responseWriterOf(a.w)
+	if rw == nil || rw.hijacked || rw.conn == nil {
+		return http.ErrNotSupported
+	}
+	rw.customReadDL = true
+	return rw.conn.SetReadDeadline(deadline)
+}
+
+func responseWriterOf(w ResponseWriter) *responseWriter {
+	if rw, ok := w.(*responseWriter); ok {
+		return rw
+	}
+	return nil
 }
 
 // ReadFrom forwards to the underlying responseWriter's io.ReaderFrom so

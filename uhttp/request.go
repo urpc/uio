@@ -17,10 +17,16 @@
 package uhttp
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"io"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -403,6 +409,159 @@ func (r *Request) MultipartStream(limits MultipartLimits) (*MultipartStream, err
 	}
 	r.bodyClaim = true
 	return ms, nil
+}
+
+// TLS returns the TLS connection state on which the request was received, or
+// nil for plain (non-TLS) connections.
+func (r *Request) TLS() *tls.ConnectionState {
+	if r.async != nil && r.async.hc != nil {
+		return r.async.hc.tlsState
+	}
+	return nil
+}
+
+// Cookies parses and returns all HTTP cookies sent with the request.
+// Malformed semicolon-separated segments are skipped (matching net/http) and
+// returned cookie strings are detached from the connection's head buffer.
+func (r *Request) Cookies() []*http.Cookie {
+	var cookies []*http.Cookie
+	for i := range r.Header.kv {
+		if !equalFoldStrLower(r.Header.kv[i].key, "cookie") {
+			continue
+		}
+		line := strings.Clone(r.Header.kv[i].value)
+		for part := range strings.SplitSeq(line, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			parsed, err := http.ParseCookie(part)
+			if err != nil {
+				continue
+			}
+			cookies = append(cookies, parsed...)
+		}
+	}
+	return cookies
+}
+
+// Cookie returns the named cookie provided in the request or http.ErrNoCookie
+// if not found. If multiple cookies match the given name, only the first one
+// is returned (matching net/http.Request.Cookie).
+func (r *Request) Cookie(name string) (*http.Cookie, error) {
+	if name == "" {
+		return nil, http.ErrNoCookie
+	}
+	for i := range r.Header.kv {
+		if !equalFoldStrLower(r.Header.kv[i].key, "cookie") {
+			continue
+		}
+		line := r.Header.kv[i].value
+		for part := range strings.SplitSeq(line, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			parsed, err := http.ParseCookie(part)
+			if err != nil {
+				continue
+			}
+			for _, c := range parsed {
+				if c.Name == name {
+					c.Name = strings.Clone(c.Name)
+					c.Value = strings.Clone(c.Value)
+					return c, nil
+				}
+			}
+		}
+	}
+	return nil, http.ErrNoCookie
+}
+
+// Query parses r.URI.RawQuery and returns the corresponding values, silently
+// discarding malformed pairs (matching net/url.URL.Query).
+func (r *Request) Query() url.Values {
+	if len(r.URI.RawQuery) == 0 {
+		return url.Values{}
+	}
+	v, _ := url.ParseQuery(string(r.URI.RawQuery))
+	if v == nil {
+		return url.Values{}
+	}
+	return v
+}
+
+// QueryValue returns the first query parameter value for key from
+// r.URI.RawQuery without allocating a url.Values map. Returns "" if absent or
+// malformed.
+func (r *Request) QueryValue(key string) string {
+	raw := r.URI.RawQuery
+	for len(raw) > 0 {
+		var pair []byte
+		if i := bytes.IndexByte(raw, '&'); i >= 0 {
+			pair, raw = raw[:i], raw[i+1:]
+		} else {
+			pair, raw = raw, nil
+		}
+		if len(pair) == 0 || bytes.IndexByte(pair, ';') >= 0 {
+			continue
+		}
+		var k, v []byte
+		if eq := bytes.IndexByte(pair, '='); eq >= 0 {
+			k, v = pair[:eq], pair[eq+1:]
+		} else {
+			k = pair
+		}
+		var ks string
+		if bytes.IndexAny(k, "%+") >= 0 {
+			var err error
+			ks, err = url.QueryUnescape(string(k))
+			if err != nil {
+				continue
+			}
+		} else {
+			ks = b2s(k)
+		}
+		if ks != key {
+			continue
+		}
+		if len(v) == 0 {
+			return ""
+		}
+		if bytes.IndexAny(v, "%+") >= 0 {
+			vs, err := url.QueryUnescape(string(v))
+			if err != nil {
+				continue
+			}
+			return vs
+		}
+		return string(v)
+	}
+	return ""
+}
+
+// BasicAuth returns the username and password provided in the request's
+// Authorization header, if the request uses HTTP Basic Authentication
+// (matching net/http.Request.BasicAuth).
+func (r *Request) BasicAuth() (username, password string, ok bool) {
+	auth := r.Header.Get("Authorization")
+	if auth == "" {
+		return "", "", false
+	}
+	const prefix = "Basic "
+	if len(auth) < len(prefix) || !equalFoldStrLower(auth[:len(prefix)], "basic ") {
+		return "", "", false
+	}
+	c, err := base64.StdEncoding.DecodeString(auth[len(prefix):])
+	if err != nil {
+		return "", "", false
+	}
+	cs := string(c)
+	username, password, ok = strings.Cut(cs, ":")
+	if !ok {
+		return "", "", false
+	}
+	return username, password, true
 }
 
 func (r *Request) spliceTo(dst io.Writer) (int64, error) {

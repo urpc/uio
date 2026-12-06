@@ -90,10 +90,11 @@ finished. The zero `Options` is a usable server with safe defaults; with no
    `uio.NewExecutor(0)`). Larger fixed-length bodies and chunked bodies stream
    from the head through a bounded window. The handler reads `Request.Body` and
    writes the response through `ResponseWriter`.
-4. **Frame the reply.** The status line and headers are serialized once; the
-   body is framed by `Content-Length`, chunked, or close-delimited as
-   appropriate, and small replies coalesce head, body, and chunk terminator into
-   a single zero-copy write. `HEAD` and 1xx/204/304 suppress the body.
+4. **Frame the reply.** The status line and headers are serialized once; small
+   unflushed replies (≤ 4 KiB) without trailers automatically infer
+   `Content-Length` (including `Content-Length: 0` for empty responses and
+   HTTP/1.0 keep-alive), while streamed or larger replies switch to chunked or
+   close-delimited framing. `HEAD` and 1xx/204/304 suppress the body.
 5. **Keep-alive or close.** Once the handler completes, up to 256 KiB of any
    unread streamed request body is drained automatically (matching `net/http`)
    so keep-alive connections stay reusable; larger unread bodies close the
@@ -112,6 +113,7 @@ read when the server starts.
 | `Handler` | nil | The request handler. nil answers 404. Convert a `net/http.Handler` with `AdaptHandler`. |
 | `Executor` | shared `uio.NewExecutor(0)` | Runs each handler as a task off the turn: large/chunked bodies stream with backpressure, and writes wait while the client lags. Override with a custom `uio.Executor` if desired. |
 | `BaseContext` | nil (`context.Background()`) | Optional base context for incoming requests; values, deadlines, and cancellation propagate into `Request.Context()` without allocating per connection when nil. |
+| `ConnContext` | nil | Optional hook `func(ctx context.Context, c uio.Conn) context.Context` that derives a per-connection base context from `BaseContext` (matching `net/http.Server.ConnContext`). |
 | `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers), and the cap on a chunked body's trailer section; larger is answered 431. |
 | `MaxHeaderCount` | 100 | Header field count cap; more is answered 431. |
 | `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared body is answered 413, and an oversize chunked body fails `Body.Read` with `ErrBodyTooLarge`. Streamed bodies hold only the 256 KiB window in memory. |

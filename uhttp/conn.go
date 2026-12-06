@@ -18,7 +18,10 @@ package uhttp
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"net"
+	"net/http"
 	"net/netip"
 	"runtime"
 	"strconv"
@@ -97,6 +100,7 @@ type httpConn struct {
 	// leaves it to the garbage collector rather than to connPool. Atomic:
 	// Hijack/SwitchProtocols set it from the handler goroutine.
 	retained  atomic.Bool
+	customWD  atomic.Bool // true while an active handler holds a custom SetWriteDeadline
 	poolKeyed atomic.Bool // true while counted in srv.pool via AddKey
 
 	// prev, next and registered place the connection in its shard of the
@@ -111,6 +115,13 @@ type httpConn struct {
 	// selfBox points to the immutable any(hc) header co-allocated in
 	// pooledHTTPConn so onOpen publishes userdata without boxing per connection.
 	selfBox *any
+
+	// tlsState caches the settled TLS ConnectionState when c carries a TLS layer
+	// (e.g. utls), resolved once on open; nil for plain connections.
+	tlsState *tls.ConnectionState
+	// connCtx holds the connection-scoped base context produced by
+	// Options.ConnContext once on open; nil when ConnContext is unset.
+	connCtx context.Context
 }
 
 // pooledHTTPConn co-allocates an immutable userdata box alongside httpConn.
@@ -160,6 +171,25 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	hc.srv, hc.conn = srv, c
 	hc.direct = writecontrol.DirectSenderOf(c)
 	_, hc.layered = c.(interface{ Unwrap() uio.Conn })
+	if hc.layered {
+		if tl, ok := uio.FindLayer[interface{ State() tls.ConnectionState }](c); ok {
+			cs := tl.State()
+			hc.tlsState = &cs
+		}
+	}
+	if srv.opts.ConnContext != nil {
+		base := context.Background()
+		if srv.opts.BaseContext != nil {
+			if b := srv.opts.BaseContext(); b != nil {
+				base = b
+			}
+		}
+		if cc := srv.opts.ConnContext(base, c); cc != nil {
+			hc.connCtx = cc
+		} else {
+			hc.connCtx = base
+		}
+	}
 	hc.useOwned = hc.direct == nil && !hc.layered
 	hc.asyncBuf.rw.hc = hc
 	hc.asyncBuf.rw.conn = c
@@ -550,7 +580,7 @@ func (hc *httpConn) armWriteDeadline() {
 		return
 	}
 	hc.wdMu.Lock()
-	if hc.retained.Load() {
+	if hc.retained.Load() || hc.customWD.Load() {
 		hc.wdMu.Unlock()
 		return
 	}
@@ -618,7 +648,7 @@ func (hc *httpConn) armIfQueued(c uio.Conn) error {
 	// A hijacked or closing connection no longer belongs to HTTP: its driver
 	// owns the deadlines now (Hijack/SwitchProtocols set retained; handOver sets
 	// closed), so leave them alone.
-	if hc.closed || hc.retained.Load() {
+	if hc.closed || hc.retained.Load() || hc.customWD.Load() {
 		return nil
 	}
 	if hc.srv.opts.writeTimeout() <= 0 || hc.wdAt.Load() != 0 || c.OutboundBuffered() == 0 {
@@ -654,7 +684,7 @@ func (hc *httpConn) noteWriteProgress() {
 		return
 	}
 	hc.wdMu.Lock()
-	if hc.retained.Load() {
+	if hc.retained.Load() || hc.customWD.Load() {
 		hc.wdMu.Unlock()
 		return
 	}
@@ -681,12 +711,42 @@ func (hc *httpConn) noteWriteProgress() {
 // draining observer never misses an arming deadline.
 func (hc *httpConn) clearWriteDeadline() {
 	hc.wdMu.Lock()
-	if hc.wdAt.Load() != 0 && hc.conn.OutboundBuffered() == 0 {
+	if !hc.customWD.Load() && hc.wdAt.Load() != 0 && hc.conn.OutboundBuffered() == 0 {
 		hc.wdAt.Store(0)
 		hc.srv.activeWriteDeadlines.Add(-1)
 		_ = hc.conn.SetWriteDeadline(time.Time{})
 	}
 	hc.wdMu.Unlock()
+}
+
+func (hc *httpConn) setCustomWriteDeadline(deadline time.Time) error {
+	hc.wdMu.Lock()
+	defer hc.wdMu.Unlock()
+	if hc.retained.Load() {
+		return http.ErrNotSupported
+	}
+	if hc.wdAt.Swap(0) != 0 {
+		hc.srv.activeWriteDeadlines.Add(-1)
+	}
+	// Keep Server.WriteTimeout suppressed for the remainder of this request
+	// even when deadline is zero (the standard net/http pattern to disable
+	// WriteTimeout for SSE/streaming). clearCustomWriteDeadline restores it at
+	// finish().
+	hc.customWD.Store(true)
+	return hc.conn.SetWriteDeadline(deadline)
+}
+
+func (hc *httpConn) clearCustomWriteDeadline() {
+	hc.wdMu.Lock()
+	defer hc.wdMu.Unlock()
+	if hc.retained.Load() {
+		return
+	}
+	hc.customWD.Store(false)
+	if hc.wdAt.Swap(0) != 0 {
+		hc.srv.activeWriteDeadlines.Add(-1)
+	}
+	_ = hc.conn.SetWriteDeadline(time.Time{})
 }
 
 // dropWriteDeadline clears the deadline whatever the queue holds: the

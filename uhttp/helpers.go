@@ -123,6 +123,17 @@ func Redirect(w ResponseWriter, r *Request, target string, code int) {
 	}
 }
 
+// SetCookie adds a Set-Cookie header to the provided ResponseWriter's headers
+// (matching net/http.SetCookie). Invalid cookies are silently dropped.
+func SetCookie(w ResponseWriter, cookie *http.Cookie) {
+	if cookie == nil {
+		return
+	}
+	if v := cookie.String(); v != "" {
+		w.Header().Add("Set-Cookie", v)
+	}
+}
+
 func hexEscapeNonASCII(s string) string {
 	newLen := 0
 	for i := 0; i < len(s); i++ {

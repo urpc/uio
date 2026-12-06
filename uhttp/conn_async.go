@@ -75,10 +75,7 @@ func (a *asyncState) requestContext() context.Context {
 		}
 		return rc
 	}
-	var parent context.Context
-	if fn := a.hc.srv.opts.BaseContext; fn != nil {
-		parent = fn()
-	}
+	parent := a.parentBaseContext()
 	fresh := &reqContext{parent: parent}
 	if a.reqCtx.CompareAndSwap(nil, fresh) {
 		fresh.attachParentCancel()
@@ -93,13 +90,19 @@ func (a *asyncState) requestContext() context.Context {
 	return a.closedBaseContext()
 }
 
+func (a *asyncState) parentBaseContext() context.Context {
+	if cc := a.hc.connCtx; cc != nil {
+		return cc
+	}
+	if fn := a.hc.srv.opts.BaseContext; fn != nil {
+		return fn()
+	}
+	return nil
+}
+
 //go:noinline
 func (a *asyncState) closedBaseContext() context.Context {
-	fn := a.hc.srv.opts.BaseContext
-	if fn == nil {
-		return closedReqCtx
-	}
-	parent := fn()
+	parent := a.parentBaseContext()
 	if parent == nil {
 		return closedReqCtx
 	}

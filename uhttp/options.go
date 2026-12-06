@@ -89,6 +89,12 @@ type Options struct {
 	// return.
 	BaseContext func() context.Context
 
+	// ConnContext optionally specifies a function that modifies the context
+	// used for a new connection c (matching net/http.Server.ConnContext). The
+	// provided ctx is derived from BaseContext (or context.Background() when
+	// BaseContext is nil). A nil return falls back to ctx.
+	ConnContext func(ctx context.Context, c uio.Conn) context.Context
+
 	// ConnectDial enables CONNECT tunneling (RFC 9110 §9.3.6): it dials the
 	// requested authority, and uhttp answers 200 then relays the two legs
 	// bidirectionally. nil disables CONNECT (answered 501).
