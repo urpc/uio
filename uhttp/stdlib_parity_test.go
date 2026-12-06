@@ -187,7 +187,7 @@ func TestRequestCookiesQueryBasicAuthAndSetCookie(t *testing.T) {
 	_ = sr.Query()
 	sr.Header.Add("Cookie", "bad\x00cookie; flag; a=1;; b=2;")
 	sr.Header.Add("Cookie", "good=yes")
-	if cs := sr.Cookies(); len(cs) != 3 || cs[0].Name != "a" || cs[1].Name != "b" || cs[2].Name != "good" {
+	if cs := sr.Cookies(); len(cs) != 4 || cs[0].Name != "flag" || cs[1].Name != "a" || cs[2].Name != "b" || cs[3].Name != "good" {
 		t.Fatalf("Cookies with noisy segments = %+v", cs)
 	}
 	if c, err := sr.Cookie("b"); err != nil || c.Value != "2" {

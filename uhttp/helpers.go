@@ -108,7 +108,7 @@ func Redirect(w ResponseWriter, r *Request, target string, code int) {
 	h := w.Header()
 	hadCT := h.Get("Content-Type") != ""
 	h.Set("Location", escaped)
-	if !hadCT && r != nil && r.Method == MethodGet {
+	if !hadCT && r != nil && (r.Method == MethodGet || r.Method == MethodHead) {
 		h.Set("Content-Type", "text/html; charset=utf-8")
 	}
 	w.WriteHeader(code)
@@ -118,7 +118,7 @@ func Redirect(w ResponseWriter, r *Request, target string, code int) {
 		if label == "" {
 			label = "Redirect"
 		}
-		body := "<a href=\"" + html.EscapeString(escaped) + "\">" + label + "</a>.\n\n"
+		body := "<a href=\"" + html.EscapeString(target) + "\">" + label + "</a>.\n\n"
 		_, _ = w.WriteString(body)
 	}
 }

@@ -65,47 +65,87 @@ func (hc *httpConn) handleConnect() error {
 			_ = conn.Close()
 			return
 		}
-		closeBoth := func() { _ = targetConn.Close(); _ = conn.Close() }
-
 		// The relay bridge drives both legs through the userdata handler the
 		// hijacked connection delegates to: native splice where the platform
-		// allows, end-to-end backpressure otherwise. Its observer feeds the
-		// idle watchdog.
-		var last atomic.Int64
-		last.Store(time.Now().UnixNano())
-		touch := func() { last.Store(time.Now().UnixNano()) }
-		bridge := &ubridge.Bridge{
-			Observer: uio.FuncHandler{
-				BytesRead:    func(uio.Conn, int) { touch() },
-				BytesWritten: func(uio.Conn, int) { touch() },
-			},
+		// allows, end-to-end backpressure otherwise. Idle expiry uses each
+		// leg's built-in wake timer (SetWakeDeadline/OnTimer) rather than a
+		// per-tunnel watchdog goroutine, so closed tunnels release immediately
+		// with no background timer left running.
+		idle := hc.srv.opts.connectIdleTimeout()
+		driver := &connectDriver{
+			Bridge: &ubridge.Bridge{},
+			idle:   idle,
 		}
-		if idle := hc.srv.opts.connectIdleTimeout(); idle > 0 {
-			go func() {
-				t := time.NewTicker(idle / 2)
-				defer t.Stop()
-				for range t.C {
-					if bridge.Stats().ActivePairs == 0 {
-						return // the tunnel ended
-					}
-					if time.Since(time.Unix(0, last.Load())) >= idle {
-						closeBoth()
-						return
-					}
-				}
-			}()
-		}
+		driver.touch()
 
-		targetLeg, err := hc.srv.ev.AdoptContext(context.Background(), targetConn, uio.WithUserdata(bridge))
+		targetLeg, err := hc.srv.ev.AdoptContext(context.Background(), targetConn, uio.WithUserdata(driver))
 		if err != nil {
-			closeBoth()
+			_ = targetConn.Close()
+			_ = conn.Close()
 			return
 		}
-		conn.SetUserdata(bridge)
-		if err := bridge.Pair(conn, targetLeg); err != nil {
-			closeBoth()
+		driver.closeBoth = func() {
+			_ = targetLeg.Close()
+			_ = conn.Close()
+		}
+		conn.SetUserdata(driver)
+		if err := driver.Pair(conn, targetLeg); err != nil {
+			driver.closeBoth()
+			return
+		}
+		if idle > 0 {
+			due := time.Now().Add(idle)
+			_ = conn.SetWakeDeadline(due)
+			_ = targetLeg.SetWakeDeadline(due)
+		} else {
+			_ = conn.SetWakeDeadline(time.Time{})
 		}
 	}()
+	return nil
+}
+
+// connectDriver embeds a per-tunnel ubridge.Bridge and enforces
+// ConnectIdleTimeout via uio.Conn wake deadlines instead of a ticker goroutine.
+type connectDriver struct {
+	*ubridge.Bridge
+	idle      time.Duration
+	last      atomic.Int64
+	closeBoth func()
+}
+
+func (d *connectDriver) touch() {
+	d.last.Store(time.Now().UnixNano())
+}
+
+func (d *connectDriver) OnRead(c uio.Conn) error {
+	d.touch()
+	return d.Bridge.OnRead(c)
+}
+
+func (d *connectDriver) OnBytesRead(c uio.Conn, n int) {
+	if n > 0 {
+		d.touch()
+	}
+	d.Bridge.OnBytesRead(c, n)
+}
+
+func (d *connectDriver) OnBytesWritten(c uio.Conn, n int) {
+	if n > 0 {
+		d.touch()
+	}
+	d.Bridge.OnBytesWritten(c, n)
+}
+
+func (d *connectDriver) OnTimer(c uio.Conn) error {
+	if d.idle <= 0 {
+		return nil
+	}
+	remaining := d.idle - time.Since(time.Unix(0, d.last.Load()))
+	if remaining <= 0 {
+		d.closeBoth()
+		return nil
+	}
+	_ = c.SetWakeDeadline(time.Now().Add(remaining))
 	return nil
 }
 

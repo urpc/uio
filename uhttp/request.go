@@ -420,29 +420,15 @@ func (r *Request) TLS() *tls.ConnectionState {
 	return nil
 }
 
-// Cookies parses and returns all HTTP cookies sent with the request.
-// Malformed semicolon-separated segments are skipped (matching net/http) and
-// returned cookie strings are detached from the connection's head buffer.
+// Cookies parses and returns all HTTP cookies sent with the request
+// (matching net/http.Request.Cookies). Returned cookie strings are detached
+// from the connection's head buffer.
 func (r *Request) Cookies() []*http.Cookie {
-	var cookies []*http.Cookie
-	for i := range r.Header.kv {
-		if !equalFoldStrLower(r.Header.kv[i].key, "cookie") {
-			continue
-		}
-		line := strings.Clone(r.Header.kv[i].value)
-		for part := range strings.SplitSeq(line, ";") {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				continue
-			}
-			parsed, err := http.ParseCookie(part)
-			if err != nil {
-				continue
-			}
-			cookies = append(cookies, parsed...)
-		}
+	lines := r.cookieLines()
+	if len(lines) == 0 {
+		return []*http.Cookie{}
 	}
-	return cookies
+	return (&http.Request{Header: http.Header{"Cookie": lines}}).Cookies()
 }
 
 // Cookie returns the named cookie provided in the request or http.ErrNoCookie
@@ -452,30 +438,21 @@ func (r *Request) Cookie(name string) (*http.Cookie, error) {
 	if name == "" {
 		return nil, http.ErrNoCookie
 	}
+	lines := r.cookieLines()
+	if len(lines) == 0 {
+		return nil, http.ErrNoCookie
+	}
+	return (&http.Request{Header: http.Header{"Cookie": lines}}).Cookie(name)
+}
+
+func (r *Request) cookieLines() []string {
+	var lines []string
 	for i := range r.Header.kv {
-		if !equalFoldStrLower(r.Header.kv[i].key, "cookie") {
-			continue
-		}
-		line := r.Header.kv[i].value
-		for part := range strings.SplitSeq(line, ";") {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				continue
-			}
-			parsed, err := http.ParseCookie(part)
-			if err != nil {
-				continue
-			}
-			for _, c := range parsed {
-				if c.Name == name {
-					c.Name = strings.Clone(c.Name)
-					c.Value = strings.Clone(c.Value)
-					return c, nil
-				}
-			}
+		if equalFoldStrLower(r.Header.kv[i].key, "cookie") {
+			lines = append(lines, strings.Clone(r.Header.kv[i].value))
 		}
 	}
-	return nil, http.ErrNoCookie
+	return lines
 }
 
 // Query parses r.URI.RawQuery and returns the corresponding values, silently
