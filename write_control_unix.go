@@ -158,10 +158,6 @@ func (conn *fdConn) CommitTurnWrite(n int) {
 	}
 }
 
-func (conn *fdConn) writeSideClosed() bool {
-	return conn.outputClosed()
-}
-
 func (conn *fdConn) closingOrDraining() bool {
 	return conn.close.phase.Load() >= closeDraining
 }

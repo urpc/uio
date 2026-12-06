@@ -23,16 +23,8 @@ func (conn *fdConn) closeDeferredReadEOF() {
 func (conn *fdConn) endedBehind() bool { return conn.readEOF() }
 
 // consumerStarts is the stdio backend's resume-turn bookkeeping; a native
-// turn clears it in consumerMayRun.
+// turn clears it in consumerMayRunControlled.
 func (*fdConn) consumerStarts() {}
-
-// consumerMayRun reports whether OnRead runs: a non-direct driver decides for
-// itself; a direct connection's Handler runs unpaused, and when it does,
-// it is the turn a released pause owed. A connection that never paused has
-// no wake state to look at: the inlined fast path.
-func (conn *fdConn) consumerMayRun() bool {
-	return conn.wake.Load() == nil || conn.consumerMayRunControlled()
-}
 
 //go:noinline
 func (conn *fdConn) consumerMayRunControlled() bool {

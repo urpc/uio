@@ -1071,4 +1071,18 @@ func TestCompositeBufferPopAndPrependOwned(t *testing.T) {
 		t.Fatalf("rest = %v, len = %d", rest, b.Len())
 	}
 	ReleaseBuffer(rest)
+
+	// Nil/empty AppendOwnedTailCoalesced, empty WriteTo, and Buffer.Discard full reset.
+	b.AppendOwnedTailCoalesced(nil, 4096)
+	b.AppendOwnedTailCoalesced(AcquireBuffer(16), 4096)
+	if n, err := b.WriteTo(io.Discard); n != 0 || err != nil {
+		t.Fatalf("empty WriteTo = (%d, %v)", n, err)
+	}
+	sb := AcquireBuffer(16)
+	_, _ = sb.WriteString("abcd")
+	sb.Discard(4)
+	if sb.Len() != 0 {
+		t.Fatalf("after full Discard, Len = %d", sb.Len())
+	}
+	ReleaseBuffer(sb)
 }

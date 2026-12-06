@@ -95,13 +95,6 @@ func (conn *fdConn) finishCallback() error {
 	return err
 }
 
-func (conn *fdConn) fireReadEvent() error {
-	if conn.isDatagram() {
-		return conn.onRecvUDP()
-	}
-	return conn.onRead()
-}
-
 func (conn *fdConn) fireWriteEvent() error {
 	if conn.isDatagram() {
 		return nil

@@ -60,13 +60,6 @@ func (s *Session) armNotLaterThan(when time.Time) {
 	_ = s.conn.SetWakeDeadline(when)
 }
 
-// queuePending puts a stream on the session's round-robin flush queue.
-func (s *Session) queuePending(id uint32) {
-	s.mu.Lock()
-	s.pending = append(s.pending, id)
-	s.mu.Unlock()
-}
-
 // onTimer fires due stream timers, open and half-close timeouts, and the
 // keepalive. It runs on the transport's turn.
 func (s *Session) onTimer(c uio.Conn) error {

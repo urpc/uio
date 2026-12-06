@@ -644,8 +644,6 @@ func (fc *fdConn) deliverWake() {
 	fc.signalReadResume()
 }
 
-func (fc *fdConn) flushOnLoop() (int, error) { return 0, nil }
-
 // writeLoop drains every coalesced notification to completion. writeSig is a
 // level signal for "output exists", not one acknowledgement per Write.
 // writeLoop drains every coalesced notification to completion until the

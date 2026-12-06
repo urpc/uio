@@ -326,3 +326,61 @@ func TestBridgeDialTimeout(t *testing.T) {
 		}
 	})
 }
+
+// TestBridgePeerResetDuringSpliceFlood blasts data through a spliced Bridge
+// while the upstream abruptly resets its TCP connection (SO_LINGER=0) mid-stream,
+// verifying clean pipe drain and pair teardown without leaks.
+func TestBridgePeerResetDuringSpliceFlood(t *testing.T) {
+	upLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upLn.Close()
+	go func() {
+		uc, err := upLn.Accept()
+		if err != nil {
+			return
+		}
+		// Read a small chunk, pause so the bridge fills pipe/socket, then RST.
+		var buf [4096]byte
+		_, _ = uc.Read(buf[:])
+		time.Sleep(15 * time.Millisecond)
+		if tc, ok := uc.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		_ = uc.Close()
+	}()
+
+	paired := make(chan struct{}, 1)
+	br := &Bridge{
+		Dial: func(ctx context.Context, _ uio.Conn, dial DialFunc) (uio.Conn, error) {
+			return dial(ctx, "tcp://"+upLn.Addr().String())
+		},
+		OnPair: func(uio.Conn, uio.Conn) {
+			select {
+			case paired <- struct{}{}:
+			default:
+			}
+		},
+	}
+	addr := bridgeServe(t, br.Events())
+	cli := bridgeDial(t, addr)
+	defer cli.Close()
+	_ = cli.SetDeadline(time.Now().Add(5 * time.Second))
+
+	chunk := bytes.Repeat([]byte("S"), 64<<10)
+	for i := 0; i < 128; i++ {
+		if _, err := cli.Write(chunk); err != nil {
+			break
+		}
+	}
+	<-paired
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if br.Stats().ActivePairs == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("bridge pair did not close after upstream RST during splice flood")
+}

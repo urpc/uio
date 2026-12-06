@@ -50,4 +50,7 @@ func TestDupIndependentOfOriginalClose(t *testing.T) {
 	if _, err := Dup(nil); err == nil {
 		t.Fatal("Dup(nil) succeeded")
 	}
+	if _, err := Dup(f); err == nil {
+		t.Fatal("Dup(closed file) succeeded")
+	}
 }

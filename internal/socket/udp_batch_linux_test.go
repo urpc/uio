@@ -319,11 +319,15 @@ func TestUDPBatchGSOCoalescingAndUnixgramFallback(t *testing.T) {
 		gotFB += n
 	}
 
-	// Trigger EINVAL fallback branch on an AF_UNIX datagram socket given an IPv4 remote.
+	// Trigger EINVAL fallback branch on an AF_UNIX datagram socket given an IPv4 remote,
+	// plus empty batch, empty Unix name, and abstract Linux namespace (@...) encoding.
 	ufds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
 	if err == nil {
 		defer unix.Close(ufds[0])
 		defer unix.Close(ufds[1])
+		_, _ = SendUDPBatch(ufds[0], nil, remote)
 		_, _ = SendUDPBatch(ufds[0], fbPkts, remote)
+		_, _ = SendUDPBatch(ufds[0], [][]byte{[]byte("x")}, &syscall.SockaddrUnix{Name: ""})
+		_, _ = SendUDPBatch(ufds[0], [][]byte{[]byte("x")}, &syscall.SockaddrUnix{Name: "@uio-nonexistent-abstract"})
 	}
 }

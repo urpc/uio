@@ -77,3 +77,51 @@ func TestSendFileOfAnUnreadableFileFailsTheCallOnly(t *testing.T) {
 		t.Fatalf("the peer got %d bytes, want only the write before the failed SendFiles", len(got))
 	}
 }
+
+// When sendfile(2) refuses the socket with EINVAL (O_APPEND on Linux), both
+// direct SendFile (empty queue) and queued SendFile (behind pending bytes)
+// transparently fall back to Pread+Send via sendFileReads and deliver the
+// complete file intact.
+func TestSendFileFallsBackToReadsWhenSendfileRefused(t *testing.T) {
+	const size = 256 << 10
+	path, data := writeTestFile(t, "fallback-reads", size)
+	prefix := bytes.Repeat([]byte{'P'}, 64<<10)
+
+	got := servePair(t, &Events{}, 16<<10, func(c Conn) {
+		awaitOpened(c)
+		appendOnly(c)
+
+		f1, err := os.Open(path)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f1.Close()
+		// 1. Empty queue -> sendFileDirect hits EINVAL -> queueRangeFirst(Reads=true) -> sendFileReads.
+		if n, err := SendFile(c, f1, 0, size); err != nil || n != size {
+			t.Errorf("direct fallback SendFile = (%d, %v)", n, err)
+			return
+		}
+		// 2. Behind queued bytes -> queueRange -> sendQueuedFiles hits EINVAL -> seg.reads=true -> sendFileReads.
+		if _, err := c.Write(prefix); err != nil {
+			t.Errorf("Write prefix: %v", err)
+			return
+		}
+		if n, err := SendFile(c, f1, 0, size); err != nil || n != size {
+			t.Errorf("queued fallback SendFile = (%d, %v)", n, err)
+			return
+		}
+		_ = c.Close()
+	}, func(cli net.Conn) []byte {
+		b, _ := io.ReadAll(cli)
+		return b
+	})
+
+	var want bytes.Buffer
+	want.Write(data)
+	want.Write(prefix)
+	want.Write(data)
+	if !bytes.Equal(got, want.Bytes()) {
+		t.Fatalf("got %d bytes, want %d bytes", len(got), want.Len())
+	}
+}
