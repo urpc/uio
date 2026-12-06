@@ -326,15 +326,6 @@ func (w *compressResponseWriter) WriteString(s string) (int, error) {
 func (w *compressResponseWriter) Flush() error {
 	switch w.state {
 	case compressPending:
-		if !w.shouldBypass() && len(w.buf) >= w.minSize {
-			if err := w.startGzip(); err != nil {
-				return err
-			}
-			if err := w.gz.Flush(); err != nil {
-				return err
-			}
-			return w.rw.Flush()
-		}
 		// Flushing before minSize switches to passthrough so streaming
 		// endpoints (SSE, progress chunks) are never held behind the threshold.
 		if err := w.switchPassthrough(); err != nil {

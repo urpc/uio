@@ -270,6 +270,204 @@ func TestRecoverWithCustomHookAndStack(t *testing.T) {
 	}
 }
 
+func TestRecoverRePanicsErrAbortHandler(t *testing.T) {
+	var onPanicCalled atomic.Int32
+	mux := uhttp.NewServeMux()
+	mux.HandleFunc("GET /abort-uhttp", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		panic(uhttp.ErrAbortHandler)
+	})
+	mux.HandleFunc("GET /abort-stdlib", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		panic(http.ErrAbortHandler)
+	})
+	mux.HandleFunc("GET /ok", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		_, _ = w.WriteString("alive")
+	})
+
+	h := middleware.Chain(mux, middleware.RecoverWith(middleware.RecoverConfig{
+		OnPanic: func(w uhttp.ResponseWriter, r *uhttp.Request, v any, stack []byte) {
+			onPanicCalled.Add(1)
+		},
+	}))
+	url, client := startServer(t, h)
+
+	for _, path := range []string{"/abort-uhttp", "/abort-stdlib"} {
+		c, br := dialRaw(t, url)
+		_, _ = fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path)
+		if _, err := http.ReadResponse(br, &http.Request{Method: "GET"}); err == nil {
+			t.Fatalf("%s: expected aborted connection, got HTTP response", path)
+		}
+	}
+	if n := onPanicCalled.Load(); n != 0 {
+		t.Fatalf("OnPanic called %d times for ErrAbortHandler, want 0", n)
+	}
+
+	resp, err := client.Get(url + "/ok")
+	if err != nil {
+		t.Fatalf("/ok after abort: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "alive" {
+		t.Fatalf("/ok = %d %q, want 200 alive", resp.StatusCode, body)
+	}
+}
+
+func TestCompressSwitchProtocolsPassthrough(t *testing.T) {
+	h := middleware.Chain(
+		uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
+			c, err := w.SwitchProtocols("demo")
+			if err != nil {
+				t.Errorf("SwitchProtocols: %v", err)
+				return
+			}
+			_, _ = c.Write([]byte("switched-ok"))
+			_ = c.Close()
+		}),
+		middleware.Compress(),
+	)
+	url, _ := startServer(t, h)
+	c, br := dialRaw(t, url)
+	_, _ = fmt.Fprintf(c, "GET /up HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: Upgrade\r\nUpgrade: demo\r\n\r\n")
+	resp, err := http.ReadResponse(br, &http.Request{Method: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	tail, err := io.ReadAll(br)
+	if err != nil || string(tail) != "switched-ok" {
+		t.Fatalf("switched tail = (%q, %v), want switched-ok", tail, err)
+	}
+}
+
+func TestCompressSendFileAndFlushModes(t *testing.T) {
+	smallData := []byte("short-file")
+	bigData := bytes.Repeat([]byte("compressible-sendfile-content-"), 128) // ~3.8 KiB
+	smallPath := t.TempDir() + "/small.txt"
+	bigPath := t.TempDir() + "/big.txt"
+	if err := os.WriteFile(smallPath, smallData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bigPath, bigData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := uhttp.NewServeMux()
+	mux.HandleFunc("GET /flush-small", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.WriteString("")
+		_, _ = w.WriteString("tiny-")
+		_ = w.Flush()
+		_, _ = w.WriteString("stream")
+	})
+	mux.HandleFunc("GET /flush-big", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write(bytes.Repeat([]byte("A"), 2048))
+		_ = w.Flush()
+		_, _ = w.WriteString("tail")
+	})
+	mux.HandleFunc("GET /sf-small", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		f, err := os.Open(smallPath)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(smallData)))
+		_, _ = w.SendFile(f, 0, int64(len(smallData)))
+	})
+	mux.HandleFunc("GET /sf-big-sized", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		f, err := os.Open(bigPath)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.SendFile(f, 0, int64(len(bigData)))
+	})
+	mux.HandleFunc("GET /sf-big-unsized", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		f, err := os.Open(bigPath)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.SendFile(f, 0, -1)
+	})
+
+	url, cli := startServer(t, middleware.Chain(mux, middleware.Compress()))
+
+	doGet := func(path string) (string, []byte) {
+		req, _ := http.NewRequest("GET", url+path, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		resp, err := cli.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		ce := resp.Header.Get("Content-Encoding")
+		if ce == "gzip" {
+			gz, err := gzip.NewReader(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("%s gzip.NewReader: %v", path, err)
+			}
+			dec, err := io.ReadAll(gz)
+			_ = gz.Close()
+			if err != nil {
+				t.Fatalf("%s gzip read: %v", path, err)
+			}
+			return ce, dec
+		}
+		return ce, raw
+	}
+
+	if ce, got := doGet("/flush-small"); ce != "" || string(got) != "tiny-stream" {
+		t.Fatalf("/flush-small = (ce=%q, %q)", ce, got)
+	}
+	if ce, got := doGet("/flush-big"); ce != "gzip" || string(got) != strings.Repeat("A", 2048)+"tail" {
+		t.Fatalf("/flush-big = (ce=%q, len=%d)", ce, len(got))
+	}
+	if ce, got := doGet("/sf-small"); ce != "" || !bytes.Equal(got, smallData) {
+		t.Fatalf("/sf-small = (ce=%q, %q)", ce, got)
+	}
+	if ce, got := doGet("/sf-big-sized"); ce != "gzip" || !bytes.Equal(got, bigData) {
+		t.Fatalf("/sf-big-sized = (ce=%q, len=%d)", ce, len(got))
+	}
+	if ce, got := doGet("/sf-big-unsized"); ce != "gzip" || !bytes.Equal(got, bigData) {
+		t.Fatalf("/sf-big-unsized = (ce=%q, len=%d)", ce, len(got))
+	}
+
+	// Interim 1xx, pre-set Content-Encoding bypass, and WriteShared passthrough.
+	mux2 := uhttp.NewServeMux()
+	mux2.HandleFunc("GET /bypass-and-1xx", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		w.Header().Set("Link", "</a.css>; rel=preload")
+		w.WriteHeader(103) // interim 1xx forwarded directly
+		w.Header().Set("Content-Encoding", "identity")
+		w.Header().Set("Content-Length", "4")
+		sb := uio.AcquireBuffer(4)
+		_, _ = sb.WriteString("abcd")
+		var shared uio.SharedBuffer
+		shared.InitOwned(sb)
+		defer shared.Release()
+		_, _ = w.WriteShared(&shared)
+	})
+	url2, cli2 := startServer(t, middleware.Chain(mux2, middleware.Compress()))
+	req, _ := http.NewRequest("GET", url2+"/bypass-and-1xx", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := cli2.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(got) != "abcd" {
+		t.Fatalf("/bypass-and-1xx = (%d, %q)", resp.StatusCode, got)
+	}
+}
+
 // ---------- RequestID ----------
 
 func TestRequestIDPropagationValidationAndGeneration(t *testing.T) {

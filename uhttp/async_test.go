@@ -1804,3 +1804,111 @@ func TestHijackDoesNotLeakWriteDeadline(t *testing.T) {
 	}
 	_ = raw.Close()
 }
+
+// Post-handler unread body drain matches net/http's 256 KiB budget: small
+// unread chunked, split-packet fixed-length, and partially read bodies with
+// <= 256 KiB remaining preserve HTTP/1.1 keep-alive, while > 256 KiB unread
+// bodies emit Connection: close and close cleanly.
+func TestPostHandlerUnreadBodyDrainKeepAlive(t *testing.T) {
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		switch string(r.URI.Path) {
+		case "/reject":
+			w.WriteHeader(StatusUnauthorized)
+			_, _ = w.WriteString("denied")
+		case "/partial":
+			// Read 300 KiB of a 512 KiB body, leaving 212 KiB (<= 256 KiB) unread.
+			_, _ = io.CopyN(io.Discard, r.Body, 300<<10)
+			w.WriteHeader(StatusForbidden)
+			_, _ = w.WriteString("partial")
+		case "/ping":
+			_, _ = w.WriteString("pong")
+		}
+	})
+	addr := startServer(t, h, Options{Executor: testExec})
+
+	t.Run("small unread chunked reuses keep-alive", func(t *testing.T) {
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "POST /reject HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+		writeChunkedBody(c, 4<<10)
+		resp := readResp(t, br, "POST")
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 401 || string(body) != "denied" || resp.Close {
+			t.Fatalf("status=%d body=%q close=%v", resp.StatusCode, body, resp.Close)
+		}
+		fmt.Fprintf(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp2 := readResp(t, br, "GET")
+		body2, _ := io.ReadAll(resp2.Body)
+		if resp2.StatusCode != 200 || string(body2) != "pong" {
+			t.Fatalf("reused conn: status=%d body=%q", resp2.StatusCode, body2)
+		}
+	})
+
+	t.Run("exact 256 KiB unread chunked reuses keep-alive", func(t *testing.T) {
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "POST /reject HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+		writeChunkedBody(c, maxPostHandlerReadBytes)
+		resp := readResp(t, br, "POST")
+		_, _ = io.ReadAll(resp.Body)
+		if resp.StatusCode != 401 || resp.Close {
+			t.Fatalf("status=%d close=%v, want 401 keep-alive", resp.StatusCode, resp.Close)
+		}
+		fmt.Fprintf(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp2 := readResp(t, br, "GET")
+		body2, _ := io.ReadAll(resp2.Body)
+		if resp2.StatusCode != 200 || string(body2) != "pong" {
+			t.Fatalf("reused conn: status=%d body=%q", resp2.StatusCode, body2)
+		}
+	})
+
+	t.Run("256 KiB + 1 unread chunked closes connection", func(t *testing.T) {
+		c, br := dial(t, addr)
+		fmt.Fprintf(c, "POST /reject HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+		go writeChunkedBody(c, maxPostHandlerReadBytes+1)
+		resp := readResp(t, br, "POST")
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 401 || string(body) != "denied" {
+			t.Fatalf("status=%d body=%q, want 401 denied", resp.StatusCode, body)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := br.ReadByte(); err != io.EOF {
+			t.Fatalf("after oversized unread chunked: %v, want io.EOF", err)
+		}
+	})
+
+	t.Run("split-packet fixed-length <= 256 KiB reuses keep-alive", func(t *testing.T) {
+		c, br := dial(t, addr)
+		const size = 16 << 10
+		fmt.Fprintf(c, "POST /reject HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", size)
+		time.Sleep(20 * time.Millisecond) // force dispatch via streamBody before body arrives
+		_, _ = c.Write(bytes.Repeat([]byte("z"), size))
+		resp := readResp(t, br, "POST")
+		_, _ = io.ReadAll(resp.Body)
+		if resp.StatusCode != 401 || resp.Close {
+			t.Fatalf("status=%d close=%v, want 401 keep-alive", resp.StatusCode, resp.Close)
+		}
+		fmt.Fprintf(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp2 := readResp(t, br, "GET")
+		body2, _ := io.ReadAll(resp2.Body)
+		if resp2.StatusCode != 200 || string(body2) != "pong" {
+			t.Fatalf("reused conn: status=%d body=%q", resp2.StatusCode, body2)
+		}
+	})
+
+	t.Run("large fixed-length with <= 256 KiB unread remainder reuses keep-alive", func(t *testing.T) {
+		c, br := dial(t, addr)
+		const size = 512 << 10
+		fmt.Fprintf(c, "POST /partial HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", size)
+		go func() { _ = writeBody(c, size) }()
+		resp := readResp(t, br, "POST")
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 403 || string(body) != "partial" || resp.Close {
+			t.Fatalf("status=%d body=%q close=%v", resp.StatusCode, body, resp.Close)
+		}
+		fmt.Fprintf(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp2 := readResp(t, br, "GET")
+		body2, _ := io.ReadAll(resp2.Body)
+		if resp2.StatusCode != 200 || string(body2) != "pong" {
+			t.Fatalf("reused conn: status=%d body=%q", resp2.StatusCode, body2)
+		}
+	})
+}

@@ -64,6 +64,11 @@ func RecoverWith(cfg RecoverConfig) Middleware {
 				if v == nil {
 					return
 				}
+				// Re-panic ErrAbortHandler so uhttp.Server aborts the connection
+				// silently instead of turning it into a 500 response (matching net/http).
+				if v == uhttp.ErrAbortHandler {
+					panic(v)
+				}
 				var stack []byte
 				if capture {
 					buf := make([]byte, stackSize)

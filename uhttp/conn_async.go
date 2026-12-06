@@ -19,6 +19,8 @@ package uhttp
 import (
 	"bytes"
 	"context"
+	"log"
+	"runtime"
 	"sync/atomic"
 	"time"
 
@@ -68,16 +70,46 @@ type asyncState struct {
 
 func (a *asyncState) requestContext() context.Context {
 	if rc := a.reqCtx.Load(); rc != nil {
+		if rc == closedReqCtx {
+			return a.closedBaseContext()
+		}
 		return rc
 	}
-	fresh := &reqContext{}
+	var parent context.Context
+	if fn := a.hc.srv.opts.BaseContext; fn != nil {
+		parent = fn()
+	}
+	fresh := &reqContext{parent: parent}
 	if a.reqCtx.CompareAndSwap(nil, fresh) {
+		fresh.attachParentCancel()
 		return fresh
 	}
 	if rc := a.reqCtx.Load(); rc != nil {
+		if rc == closedReqCtx {
+			return a.closedBaseContext()
+		}
 		return rc
 	}
-	return closedReqCtx
+	return a.closedBaseContext()
+}
+
+//go:noinline
+func (a *asyncState) closedBaseContext() context.Context {
+	fn := a.hc.srv.opts.BaseContext
+	if fn == nil {
+		return closedReqCtx
+	}
+	parent := fn()
+	if parent == nil {
+		return closedReqCtx
+	}
+	c := &reqContext{parent: parent, done: closedCtxChan}
+	cause := parent.Err()
+	if cause == nil {
+		cause = context.Canceled
+	}
+	c.err.Store(&cause)
+	return c
 }
 
 func (a *asyncState) cancelReqCtx() {
@@ -92,17 +124,26 @@ func (a *asyncState) RunTask()         { a.run() }
 func (a *asyncState) ShardKey() uint32 { return a.key }
 
 func (a *asyncState) recoverRun(finished *bool) {
-	if !*finished {
-		a.abortRun()
+	if *finished {
+		return
 	}
+	a.abortRun(recover())
 }
 
 //go:noinline
-func (a *asyncState) abortRun() {
-	// Abnormal exit (e.g. a custom Executor recovered a handler panic):
-	// cancel the request context, release pooled buffers and read holds,
-	// publish completion, and close the connection so it never stalls Shutdown.
+func (a *asyncState) abortRun(recovered any) {
+	// Per-request panic isolation (matching net/http): log stack trace unless
+	// ErrAbortHandler was used, cancel the request context, release pooled
+	// buffers and read holds, publish completion, and close the connection
+	// (unless already hijacked) so one panicking handler never crashes the
+	// process or stalls Shutdown.
 	hc := a.hc
+	if recovered != nil && recovered != ErrAbortHandler {
+		const size = 64 << 10
+		buf := make([]byte, size)
+		buf = buf[:runtime.Stack(buf, false)]
+		log.Printf("uhttp: panic serving %v: %v\n%s", hc.remote, recovered, buf)
+	}
 	a.cancelReqCtx()
 	a.rw.releaseOwned()
 	if b := a.bodyBuf; b != nil {
@@ -111,6 +152,8 @@ func (a *asyncState) abortRun() {
 		a.smallReader.Reset(nil)
 		uio.ReleaseBuffer(b)
 	}
+	conn := hc.conn
+	hijacked := a.rw.hijacked
 	body := a.body
 	a.broken = true
 	a.phase.Store(asyncDone)
@@ -119,15 +162,19 @@ func (a *asyncState) abortRun() {
 	}
 	hc.releaseReadAhead()
 	hc.workerActive.Add(-1)
-	_ = hc.conn.Close()
+	if hijacked {
+		_ = conn.Wake()
+		return
+	}
+	_ = conn.Close()
 }
 
 //go:noinline
-func (a *asyncState) setupBody(req *Request) {
+func (a *asyncState) setupBody(req *Request) *asyncBody {
 	if a.hasSmallBody {
 		a.smallReader.Reset(a.bodyView)
 		req.Body = &a.smallReader
-		return
+		return nil
 	}
 	ab := &asyncBody{src: a.body, remaining: req.ContentLength, consumed: &a.consumed}
 	if req.ExpectContinue {
@@ -141,6 +188,61 @@ func (a *asyncState) setupBody(req *Request) {
 		}
 	}
 	req.Body = ab
+	return ab
+}
+
+// maxPostHandlerReadBytes matches net/http's post-handler drain budget: up to
+// 256 KiB of an unread streamed body (chunked or split-packet fixed-length) is
+// drained after ServeHTTP returns so the HTTP/1.1 keep-alive connection can be
+// reused. Larger unread bodies close the connection instead of draining.
+const maxPostHandlerReadBytes = 256 << 10
+
+//go:noinline
+func (a *asyncState) drainUnreadBody(req *Request, ab *asyncBody) {
+	if ab == nil || a.consumed.Load() || a.rw.hijacked || req.Close || a.hc.srv.shuttingDown.Load() {
+		return
+	}
+	if req.ExpectContinue {
+		// Never send a speculative 100-continue or wait on an unconfirmed body
+		// after the handler already decided to finish (matches net/http).
+		req.Close = true
+		return
+	}
+	if ab.remaining > maxPostHandlerReadBytes {
+		req.Close = true
+		return
+	}
+	if ab.remaining == 0 {
+		a.consumed.Store(true)
+		return
+	}
+	var scratch [4 << 10]byte
+	left := int64(maxPostHandlerReadBytes)
+	if ab.remaining > 0 && ab.remaining < left {
+		left = ab.remaining
+	}
+	for {
+		buf := scratch[:]
+		if ab.remaining < 0 && left == 0 {
+			// Exact 256 KiB boundary on chunked: probe 1 byte for EOF vs overflow.
+			buf = scratch[:1]
+		} else if int64(len(buf)) > left {
+			buf = buf[:left]
+		}
+		n, err := ab.Read(buf)
+		if a.consumed.Load() {
+			return
+		}
+		if err != nil {
+			req.Close = true
+			return
+		}
+		left -= int64(n)
+		if left < 0 {
+			req.Close = true
+			return
+		}
+	}
 }
 
 //go:noinline
@@ -178,8 +280,9 @@ func (a *asyncState) run() {
 	var finished bool
 	defer a.recoverRun(&finished)
 
+	var ab *asyncBody
 	if a.hasSmallBody || req.hasBody() {
-		a.setupBody(req)
+		ab = a.setupBody(req)
 	} else {
 		req.Body = noBody
 	}
@@ -191,6 +294,9 @@ func (a *asyncState) run() {
 		a.handler.ServeHTTP(&a.rw, req)
 	}
 	a.cancelReqCtx()
+	if ab != nil {
+		a.drainUnreadBody(req, ab)
+	}
 	a.broken = a.rw.finish() != nil
 	if a.rw.ownedBuf != nil {
 		a.rw.releaseOwned()

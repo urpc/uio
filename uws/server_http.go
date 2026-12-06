@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/writecontrol"
 	"github.com/urpc/uio/uws/internal/compress"
 	"github.com/urpc/uio/uws/internal/extension"
 	"github.com/urpc/uio/uws/internal/handshake"
@@ -289,6 +290,13 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 		return nil, err
 	}
 	conn := s.newConnection(raw)
+	// An upgraded connection stays on the owning server's Events (e.g. uhttp),
+	// whose MaxOutboundBuffered may differ from uws's; enforce the tighter
+	// limit locally in uws so neither uws nor the host's cap is violated.
+	if config.maxOutbound > 0 || writecontrol.ControlOf(raw).OutboundLimit() > 0 {
+		conn.state.And(^stateFastSend)
+		conn.state.Or(stateEnforceOutbound)
+	}
 	conn.userData = userdata
 	state := &handshakeState{upgrade: upgrade}
 	conn.handshake.Store(state)

@@ -55,7 +55,7 @@ type Request struct {
 	extraParams []pathParam  // overflow when a route binds more than 8 parameters
 	nparams     uint8        // active entries in params (0..8)
 
-	bodyClaim bool // ReceiveFile/SpliceTo claim the body once (handler goroutine only)
+	bodyClaim bool // ReceiveFile/SpliceTo/MultipartStream claim the body once (handler goroutine only)
 }
 
 type pathParam struct {
@@ -200,16 +200,30 @@ var (
 	}()
 )
 
-// reqContext is a per-request context.Context canceled when either the client
-// connection closes or ServeHTTP returns.
+// reqContext is a per-request context.Context canceled when the client
+// connection closes, when ServeHTTP returns, or when the optional parent
+// BaseContext is canceled.
 type reqContext struct {
-	mu   sync.Mutex
-	done chan struct{}
-	err  atomic.Pointer[error]
+	parent    context.Context
+	mu        sync.Mutex
+	done      chan struct{}
+	stopAfter func() bool
+	err       atomic.Pointer[error]
 }
 
-func (*reqContext) Deadline() (time.Time, bool) { return time.Time{}, false }
-func (*reqContext) Value(any) any               { return nil }
+func (c *reqContext) Deadline() (time.Time, bool) {
+	if c.parent != nil {
+		return c.parent.Deadline()
+	}
+	return time.Time{}, false
+}
+
+func (c *reqContext) Value(key any) any {
+	if c.parent != nil {
+		return c.parent.Value(key)
+	}
+	return nil
+}
 
 func (c *reqContext) Err() error {
 	if p := c.err.Load(); p != nil {
@@ -236,18 +250,51 @@ func (c *reqContext) Done() <-chan struct{} {
 }
 
 func (c *reqContext) cancel() {
-	if c == closedReqCtx || c.err.Load() != nil {
+	c.cancelWith(context.Canceled)
+}
+
+func (c *reqContext) cancelWith(cause error) {
+	if c == closedReqCtx {
 		return
 	}
+	if cause == nil {
+		cause = context.Canceled
+	}
 	c.mu.Lock()
+	stop := c.stopAfter
+	c.stopAfter = nil
 	if c.err.Load() == nil {
-		c.err.Store(&errReqCanceled)
+		c.err.Store(&cause)
 		if c.done != nil {
 			close(c.done)
 		} else {
 			c.done = closedCtxChan
 		}
 	}
+	c.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
+func (c *reqContext) attachParentCancel() {
+	if c.parent == nil || c.parent.Done() == nil {
+		return
+	}
+	if cause := c.parent.Err(); cause != nil {
+		c.cancelWith(cause)
+		return
+	}
+	stop := context.AfterFunc(c.parent, func() {
+		c.cancelWith(c.parent.Err())
+	})
+	c.mu.Lock()
+	if c.err.Load() != nil {
+		c.mu.Unlock()
+		stop()
+		return
+	}
+	c.stopAfter = stop
 	c.mu.Unlock()
 }
 
@@ -340,6 +387,22 @@ func (r *Request) ReceiveFile(dst *os.File) (int64, error) {
 // draining the body stream; see ReceiveFile for the single-claim contract.
 func (r *Request) SpliceTo(dst io.Writer) (int64, error) {
 	return r.spliceTo(dst)
+}
+
+// MultipartStream validates the request's Content-Type header and returns a
+// lazy streaming multipart/form-data consumer over Request.Body without
+// buffering files to memory or temporary disk. Like ReceiveFile and SpliceTo,
+// it claims the body once on success.
+func (r *Request) MultipartStream(limits MultipartLimits) (*MultipartStream, error) {
+	if r.bodyClaim {
+		return nil, ErrUnsupported
+	}
+	ms, err := NewMultipartStream(r.Header.Get("Content-Type"), r.Body, limits)
+	if err != nil {
+		return nil, err
+	}
+	r.bodyClaim = true
+	return ms, nil
 }
 
 func (r *Request) spliceTo(dst io.Writer) (int64, error) {

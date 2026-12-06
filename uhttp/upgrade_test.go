@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"crypto/sha1"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -516,4 +517,175 @@ func TestUpgradeConnSlowOnOpenEarlyMessageAndEarlyClose(t *testing.T) {
 			t.Fatal("OnClose lost after peer closed during slow OnOpen")
 		}
 	})
+}
+
+type wsCaptureOpenHandler struct {
+	conns chan *uws.Conn
+}
+
+func (h *wsCaptureOpenHandler) OnOpen(c *uws.Conn)                  { h.conns <- c }
+func (*wsCaptureOpenHandler) OnMessage(*uws.Conn, uws.Message)      {}
+func (*wsCaptureOpenHandler) OnClose(*uws.Conn, uws.CloseEvent)     {}
+
+// TestUpgradeConnEnforcesMaxOutboundBuffered verifies that uws.Options.MaxOutboundBuffered
+// is enforced for UpgradeConn sockets even when the owning uhttp.Server Events has
+// MaxOutboundBuffered == 0 (unlimited) — across large Writev frames, small short sends,
+// and SendPrepared — and that a tighter host MaxOutboundBuffered is respected too.
+func TestUpgradeConnEnforcesMaxOutboundBuffered(t *testing.T) {
+	const limit = 128 << 10
+	h := &wsCaptureOpenHandler{conns: make(chan *uws.Conn, 1)}
+	ws := uws.NewServer(uws.Options{
+		Handler:             h,
+		MaxOutboundBuffered: limit,
+	})
+	t.Cleanup(func() { _ = ws.Close(nil) })
+	addr := startServer(t, wsHandoffHandler(ws), Options{})
+
+	// Raw TCP client with tightened SO_RCVBUF that stops reading after 101 so
+	// TCP backpressure genuinely stalls the loopback kernel window.
+	c, br := dial(t, addr)
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096)
+	}
+	resp := wsUpgrade(t, c, br, "dGhlIHNhbXBsZSBub25jZQ==")
+	if resp.StatusCode != 101 {
+		t.Fatalf("status = %d, want 101", resp.StatusCode)
+	}
+	var srvConn *uws.Conn
+	select {
+	case srvConn = <-h.conns:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server OnOpen did not fire")
+	}
+
+	// 1. Oversized frame (> limit) is rejected immediately without queueing.
+	oversized := make([]byte, limit+1024)
+	if err := srvConn.SendBinary(oversized); !errors.Is(err, uws.ErrBackpressure) {
+		t.Fatalf("oversized SendBinary error = %v, want ErrBackpressure", err)
+	}
+	pmOversized, err := uws.NewPreparedMessage(uws.BinaryMessage, oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pmOversized.Release()
+	if err := srvConn.SendPrepared(pmOversized); !errors.Is(err, uws.ErrBackpressure) {
+		t.Fatalf("oversized SendPrepared error = %v, want ErrBackpressure", err)
+	}
+
+	// 2. Saturate both the kernel TCP send/receive buffers and userspace outbound
+	// queue with large unmasked frames (Writev path) until the loopback TCP
+	// window is genuinely stalled (OutboundBuffered stays near limit across a
+	// brief pause, so the async writer is blocked on the full kernel socket).
+	large := make([]byte, 32<<10)
+	stalled := false
+	stallDeadline := time.Now().Add(2 * time.Second)
+	for !stalled && time.Now().Before(stallDeadline) {
+		hitLarge := false
+		for range 2048 {
+			err := srvConn.SendBinary(large)
+			if errors.Is(err, uws.ErrBackpressure) {
+				hitLarge = true
+				break
+			}
+			if err != nil {
+				t.Fatalf("unexpected error while filling outbound queue: %v", err)
+			}
+		}
+		if !hitLarge {
+			t.Fatal("large Writev sends on UpgradeConn did not hit uws.ErrBackpressure")
+		}
+		time.Sleep(5 * time.Millisecond)
+		if srvConn.OutboundBuffered() > limit/2 {
+			stalled = true
+		}
+	}
+	if !stalled {
+		t.Fatalf("loopback socket did not stall; OutboundBuffered = %d", srvConn.OutboundBuffered())
+	}
+
+	// 3. Small frames (< 4 KiB, sendShortLocked path) must also hit ErrBackpressure.
+	small := make([]byte, 1024)
+	hitSmall := false
+	for range 2048 {
+		err := srvConn.SendBinary(small)
+		if errors.Is(err, uws.ErrBackpressure) {
+			hitSmall = true
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected error on small send: %v", err)
+		}
+	}
+	if !hitSmall {
+		t.Fatal("small sends (< 4 KiB) on UpgradeConn did not hit uws.ErrBackpressure")
+	}
+
+	// 4. SendPrepared (both small and large) must also hit ErrBackpressure.
+	pmSmall, err := uws.NewPreparedMessage(uws.BinaryMessage, small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pmSmall.Release()
+	hitPreparedSmall := false
+	for range 2048 {
+		err := srvConn.SendPrepared(pmSmall)
+		if errors.Is(err, uws.ErrBackpressure) {
+			hitPreparedSmall = true
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected small SendPrepared error: %v", err)
+		}
+	}
+	if !hitPreparedSmall {
+		t.Fatal("small SendPrepared did not hit ErrBackpressure")
+	}
+
+	pmLarge, err := uws.NewPreparedMessage(uws.BinaryMessage, large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pmLarge.Release()
+	hitPreparedLarge := false
+	for range 2048 {
+		err := srvConn.SendPrepared(pmLarge)
+		if errors.Is(err, uws.ErrBackpressure) {
+			hitPreparedLarge = true
+			break
+		}
+		if err != nil {
+			t.Fatalf("unexpected large SendPrepared error: %v", err)
+		}
+	}
+	if !hitPreparedLarge {
+		t.Fatal("large SendPrepared did not hit ErrBackpressure")
+	}
+
+	// Verify OutboundBuffered stayed bounded within limit.
+	if buffered := srvConn.OutboundBuffered(); buffered > limit {
+		t.Fatalf("OutboundBuffered = %d, exceeds MaxOutboundBuffered %d", buffered, limit)
+	}
+
+	// 5. Tighter host uhttp.Options.MaxOutboundBuffered is also enforced when uws is 0.
+	h2 := &wsCaptureOpenHandler{conns: make(chan *uws.Conn, 1)}
+	ws2 := uws.NewServer(uws.Options{Handler: h2})
+	t.Cleanup(func() { _ = ws2.Close(nil) })
+	const hostLimit = 64 << 10
+	addr2 := startServer(t, wsHandoffHandler(ws2), Options{MaxOutboundBuffered: hostLimit})
+	c2, br2 := dial(t, addr2)
+	if tc, ok := c2.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096)
+	}
+	if resp2 := wsUpgrade(t, c2, br2, "dGhlIHNhbXBsZSBub25jZQ=="); resp2.StatusCode != 101 {
+		t.Fatalf("status = %d, want 101", resp2.StatusCode)
+	}
+	var srvConn2 *uws.Conn
+	select {
+	case srvConn2 = <-h2.conns:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server2 OnOpen did not fire")
+	}
+	if err := srvConn2.SendBinary(make([]byte, hostLimit+1024)); !errors.Is(err, uws.ErrBackpressure) {
+		t.Fatalf("host-capped SendBinary error = %v, want ErrBackpressure", err)
+	}
 }

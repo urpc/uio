@@ -612,8 +612,6 @@ func validTokenStr(s string) bool {
 	return true
 }
 
-func isTokenChar(c byte) bool { return invalidToken[c] == 0 }
-
 // scanOriginTarget validates an origin-form request-target (same rule as
 // validTarget) and returns the index of the first '?' (or -1) in one pass.
 func scanOriginTarget(b []byte) (int, bool) {

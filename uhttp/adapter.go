@@ -17,9 +17,11 @@
 package uhttp
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // httpAdapter runs a net/http.Handler on the native engine. This is the
@@ -46,10 +48,14 @@ func AdaptHandler(h http.Handler) Handler {
 }
 
 func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
+	proto := Version11
+	if r.ProtoMajor == 1 && r.ProtoMinor == 0 {
+		proto = Version10
+	}
 	hr := (&http.Request{
 		Method:        r.Method,
 		URL:           adapterURL(r),
-		Proto:         "HTTP/1.1",
+		Proto:         proto,
 		ProtoMajor:    r.ProtoMajor,
 		ProtoMinor:    r.ProtoMinor,
 		Header:        make(http.Header),
@@ -72,9 +78,18 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 }
 
 func adapterURL(r *Request) *url.URL {
+	rawPath := string(r.URI.Path)
 	u := &url.URL{
-		Path:     string(r.URI.Path),
+		Path:     rawPath,
 		RawQuery: string(r.URI.RawQuery),
+	}
+	if bytes.IndexByte(r.URI.Path, '%') >= 0 {
+		if decoded, err := url.PathUnescape(rawPath); err == nil {
+			u.Path = decoded
+			if u.EscapedPath() != rawPath {
+				u.RawPath = rawPath
+			}
+		}
 	}
 	if len(r.URI.Scheme) > 0 {
 		u.Scheme = string(r.URI.Scheme)
@@ -90,22 +105,26 @@ func adapterHost(r *Request) string {
 		return string(r.URI.Host)
 	}
 	if h := r.Header.Get("Host"); h != "" {
-		return h
+		return strings.Clone(h)
 	}
 	return string(r.URI.Host)
 }
 
 // httpRWAdapter adapts the native ResponseWriter to http.ResponseWriter.
 type httpRWAdapter struct {
-	w           ResponseWriter
-	header      http.Header
-	wroteHeader bool
-	status      int
+	w              ResponseWriter
+	header         http.Header
+	wroteHeader    bool
+	headersFlushed bool
+	status         int
 }
 
 func (a *httpRWAdapter) Header() http.Header { return a.header }
 
 func (a *httpRWAdapter) WriteHeader(code int) {
+	if a.wroteHeader {
+		return
+	}
 	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
 		// An interim 1xx: snapshot the current headers, send it, then clear the
 		// native header so the final response starts fresh. The adapter stays
@@ -113,9 +132,6 @@ func (a *httpRWAdapter) WriteHeader(code int) {
 		a.copyHeaders()
 		a.w.WriteHeader(code)
 		a.w.Header().reset()
-		return
-	}
-	if a.wroteHeader {
 		return
 	}
 	a.wroteHeader = true
@@ -163,10 +179,12 @@ func (a *httpRWAdapter) copyHeaders() {
 }
 
 // flushHeader copies the accumulated http.Header into the native writer once.
+// a.header stays non-nil so post-commit Header() writes remain harmless no-ops,
+// matching net/http.ResponseWriter instead of panicking on a nil map.
 func (a *httpRWAdapter) flushHeader() {
-	if a.header == nil {
+	if a.headersFlushed {
 		return
 	}
+	a.headersFlushed = true
 	a.copyHeaders()
-	a.header = nil
 }

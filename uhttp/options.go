@@ -81,6 +81,14 @@ type Options struct {
 	ReadBufferSize      int  // socket read buffer; 0 = uio default
 	MaxOutboundBuffered int  // per-connection outbound queue cap; 0 = unlimited
 
+	// BaseContext optionally specifies a function that returns the base context
+	// for incoming requests on this server. When nil, Request.Context derives
+	// from context.Background() lazily with zero overhead. When non-nil,
+	// Request.Context inherits values, deadlines, and cancellation from the
+	// returned context in addition to canceling on client disconnect or handler
+	// return.
+	BaseContext func() context.Context
+
 	// ConnectDial enables CONNECT tunneling (RFC 9110 §9.3.6): it dials the
 	// requested authority, and uhttp answers 200 then relays the two legs
 	// bidirectionally. nil disables CONNECT (answered 501).

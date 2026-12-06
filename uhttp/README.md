@@ -94,11 +94,13 @@ finished. The zero `Options` is a usable server with safe defaults; with no
    body is framed by `Content-Length`, chunked, or close-delimited as
    appropriate, and small replies coalesce head, body, and chunk terminator into
    a single zero-copy write. `HEAD` and 1xx/204/304 suppress the body.
-5. **Keep-alive or close.** Once the handler completes, the buffers are reused
-   and the connection waits for the next request under the idle timeout — or
-   closes (including when a streamed body was left unread). An error reply
-   half-closes and lingers so the peer reads it whole. A closed connection's
-   state, buffers included, serves the next connection.
+5. **Keep-alive or close.** Once the handler completes, up to 256 KiB of any
+   unread streamed request body is drained automatically (matching `net/http`)
+   so keep-alive connections stay reusable; larger unread bodies close the
+   connection instead. The buffers are reused and the connection waits for the
+   next request under the idle timeout. An error reply half-closes and lingers
+   so the peer reads it whole. A closed connection's state, buffers included,
+   serves the next connection.
 
 ## Configuration
 
@@ -109,6 +111,7 @@ read when the server starts.
 | --- | --- | --- |
 | `Handler` | nil | The request handler. nil answers 404. Convert a `net/http.Handler` with `AdaptHandler`. |
 | `Executor` | shared `uio.NewExecutor(0)` | Runs each handler as a task off the turn: large/chunked bodies stream with backpressure, and writes wait while the client lags. Override with a custom `uio.Executor` if desired. |
+| `BaseContext` | nil (`context.Background()`) | Optional base context for incoming requests; values, deadlines, and cancellation propagate into `Request.Context()` without allocating per connection when nil. |
 | `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers), and the cap on a chunked body's trailer section; larger is answered 431. |
 | `MaxHeaderCount` | 100 | Header field count cap; more is answered 431. |
 | `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared body is answered 413, and an oversize chunked body fails `Body.Read` with `ErrBodyTooLarge`. Streamed bodies hold only the 256 KiB window in memory. |
@@ -166,6 +169,8 @@ srv := uhttp.NewServer(uhttp.Options{Handler: mux})
   `307` for other methods, preserving query strings). Unmatched routes invoke
   `NotFound` (default `404`) or `MethodNotAllowed` after setting `Allow`
   (default `405`).
+- **Helpers**: `StripPrefix`, `Error`, and `Redirect` mirror the `net/http`
+  convenience helpers without allocating when stripping a path prefix.
 
 ## Behind `net/http`
 
@@ -297,6 +302,49 @@ cannot be chunk-framed — set `Content-Length` for a file. A write past the
 declared `Content-Length` is refused, so excess bytes never desync an
 intermediary.
 
+## Streaming multipart uploads
+
+`Request.MultipartStream` (and the transport-agnostic `NewMultipartStream`)
+consumes `multipart/form-data` / `multipart/mixed` uploads in a single pass
+over `iter.Seq2` without buffering files to memory or temporary disk (raise
+`Options.MaxBodyBytes` above its 8 MiB default for large uploads):
+
+```go
+ms, err := r.MultipartStream(uhttp.MultipartLimits{
+	MaxFiles:     10,
+	MaxFileBytes: 100 << 20,
+})
+if err != nil {
+	w.WriteHeader(uhttp.StatusBadRequest)
+	return
+}
+for file, err := range ms.Files() {
+	if err != nil {
+		switch {
+		case errors.Is(err, uhttp.ErrBodyTooLarge), errors.Is(err, uhttp.ErrFileTooLarge):
+			w.WriteHeader(uhttp.StatusContentTooLarge)
+		case errors.Is(err, uhttp.ErrBodyTimeout):
+			w.WriteHeader(uhttp.StatusRequestTimeout)
+		default:
+			w.WriteHeader(uhttp.StatusBadRequest)
+		}
+		return
+	}
+	// file streams straight from Request.Body; ms.Fields() holds every text
+	// field seen before it.
+	if err := uploadToStorage(r.Context(), ms.Fields().Get("dir"), file); err != nil {
+		w.WriteHeader(uhttp.StatusInternalError)
+		return
+	}
+}
+// After Files completes without error, ms.Fields() also includes trailing fields.
+```
+
+Each yielded `*FilePart` is valid only for its loop iteration; continuing to
+the next iteration drains any unread remainder under `MaxFileBytes`, while an
+early `break`, `return`, panic, or limit error stops immediately without
+draining unread bytes from the wire.
+
 ## WebSocket and protocol handoff
 
 `Hijack` takes the raw `uio.Conn` and the server stops driving it;
@@ -420,7 +468,10 @@ inject a field.
   handler call.
 - **Handlers may block freely.** Every handler runs off the connection turn on
   the server's `Executor`, so database queries, upstream RPCs, and slow body
-  streaming never block the event loop.
+  streaming never block the event loop. An unrecovered panic inside a handler
+  is caught per request, logged with a stack trace, and closes that connection
+  without crashing the process; panicking with `ErrAbortHandler` (identical to
+  `net/http.ErrAbortHandler`) aborts the connection silently.
 - **Accepted is not delivered.** A nil error from `Write` / `WriteString` means
   the bytes were queued in order, not that the peer has them.
 - **Connection userdata belongs to uhttp.** Do not call `Conn.SetUserdata` from

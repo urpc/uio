@@ -451,3 +451,67 @@ func TestAdaptHandlerPropagatesContextCancel(t *testing.T) {
 	}
 	waitConns(t, srv, 0)
 }
+
+func TestAdaptHandlerHeaderMutationAfterCommitDoesNotPanic(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Before", "1")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		// Post-commit Header mutation (e.g. middleware or recovery after flush)
+		// must be a harmless no-op, matching net/http, never a nil-map panic.
+		w.Header().Set("X-After", "ignored")
+	})
+	addr := startServer(t, AdaptHandler(h), Options{})
+	resp, err := http.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" || resp.Header.Get("X-Before") != "1" {
+		t.Fatalf("status=%d body=%q X-Before=%q", resp.StatusCode, body, resp.Header.Get("X-Before"))
+	}
+	if got := resp.Header.Get("X-After"); got != "" {
+		t.Fatalf("post-commit header leaked onto wire: X-After=%q", got)
+	}
+}
+
+func TestAdaptHandlerPercentDecodesURLPath(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "path=%s|raw=%s|escaped=%s", r.URL.Path, r.URL.RawPath, r.URL.EscapedPath())
+	})
+	addr := startServer(t, AdaptHandler(h), Options{})
+	resp, err := http.Get("http://" + addr + "/a%20b/c%2Fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	want := "path=/a b/c/d|raw=/a%20b/c%2Fd|escaped=/a%20b/c%2Fd"
+	if string(body) != want {
+		t.Fatalf("got %q, want %q", body, want)
+	}
+}
+
+func TestAdaptHandlerPostCommit1xxDoesNotWipeHeaders(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Keep", "yes")
+		w.WriteHeader(http.StatusOK)
+		// Stray 1xx after final WriteHeader must be ignored without wiping X-Keep.
+		w.WriteHeader(http.StatusEarlyHints)
+		_, _ = w.Write([]byte("ok"))
+	})
+	addr := startServer(t, AdaptHandler(h), Options{})
+	resp, err := http.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "ok" || resp.Header.Get("X-Keep") != "yes" {
+		t.Fatalf("status=%d body=%q X-Keep=%q", resp.StatusCode, body, resp.Header.Get("X-Keep"))
+	}
+}

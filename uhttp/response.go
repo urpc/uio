@@ -187,26 +187,6 @@ func (w *responseWriter) flushHead() error {
 	return err
 }
 
-func (w *responseWriter) reset(conn uio.Conn, req *Request, buf []byte) {
-	w.releaseOwned()
-	w.conn = conn
-	w.req = req
-	w.header.reset()
-	w.status = 0
-	w.wroteHeader = false
-	w.chunked = false
-	w.hasCL = false
-	w.contentLen = 0
-	w.wrote = 0
-	w.noBody = false
-	w.hijacked = false
-	w.interimSent = false
-	w.headPending = false
-	w.gate = nil
-	w.baseBuf = buf[:0]
-	w.buf = buf[:0]
-}
-
 // resetAsync resets per-request fields for a reused connection whose
 // connection-scoped fields (hc, conn, req, direct, layered, useOwned) were
 // bound once in newHTTPConn.
@@ -1054,7 +1034,6 @@ var dateCache atomic.Pointer[cachedDateValue]
 
 type cachedDateValue struct {
 	sec      int64
-	text     string
 	dateLine string
 	okDate   string
 }
@@ -1070,19 +1049,11 @@ func loadCachedDate() *cachedDateValue {
 	dateLine := "Date: " + text + "\r\n"
 	v := &cachedDateValue{
 		sec:      sec,
-		text:     text,
 		dateLine: dateLine,
 		okDate:   "HTTP/1.1 200 OK\r\n" + dateLine,
 	}
 	dateCache.Store(v)
 	return v
-}
-
-func cachedDate() string {
-	if s := coarseState.Load(); s != nil {
-		return s.date
-	}
-	return loadCachedDate().text
 }
 
 func cachedDateLine() string {

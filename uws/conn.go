@@ -214,8 +214,9 @@ const (
 	stateClosed                           // transport closed
 	stateReadPaused                       // application read pause active
 	stateBatching                         // read round batching active
-	stateDeferredClose                    // Close frame waiting for outbound room
-	stateFastSend                         // plain server connection eligible for fast send
+	stateDeferredClose                      // Close frame waiting for outbound room
+	stateFastSend                           // plain server connection eligible for fast send
+	stateEnforceOutbound                    // conn enforces MaxOutboundBuffered locally (UpgradeConn)
 )
 
 // stateSendMask ignores read pause when checking fast-send eligibility: a
@@ -522,10 +523,16 @@ func (c *Conn) maxMessageSize() uint64 {
 }
 
 func (c *Conn) maxOutbound() int {
-	if c.config == nil {
-		return 0
+	limit := 0
+	if c.config != nil {
+		limit = c.config.maxOutbound
 	}
-	return c.config.maxOutbound
+	if c.state.Load()&stateEnforceOutbound != 0 && c.raw != nil {
+		if rawLimit := writecontrol.ControlOf(c.raw).OutboundLimit(); rawLimit > 0 && (limit <= 0 || rawLimit < limit) {
+			limit = rawLimit
+		}
+	}
+	return limit
 }
 
 func (c *Conn) writeBufferedThreshold() int {

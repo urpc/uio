@@ -437,7 +437,7 @@ func (c *Conn) sendDeferredClose() {
 		state.restoreDeferredClose(payload)
 		// A retirement between the refusal and the restore found nothing to
 		// send, so the room it made must be noticed here.
-		if limit := c.maxOutbound(); limit <= 0 || c.raw.OutboundBuffered()+wireSize > limit {
+		if limit := c.maxOutbound(); limit <= 0 || wireSize > limit || c.raw.OutboundBuffered() > limit-wireSize {
 			return
 		}
 	}
@@ -668,6 +668,9 @@ func (c *Conn) queueFrameLocked(f frame.Frame) (wireSize int, batched bool, err 
 	if f.Masked || small {
 		return wireSize, false, c.writeFrameOwned(f, maskKey, wireSize)
 	}
+	if limit := c.maxOutbound(); limit > 0 && c.outboundRefusesWithin(limit, wireSize) {
+		return wireSize, false, c.finishFrameWrite(f.Opcode, 0, wireSize, uio.ErrOutboundOverflow)
+	}
 	scratch := acquireServerFrameScratch()
 	header := frame.AppendHeader(scratch.header[:0], f, maskKey)
 	scratch.vec[0] = header
@@ -697,29 +700,42 @@ func (c *Conn) writeFrameOwned(f frame.Frame, maskKey [4]byte, wireSize int) err
 	return c.finishFrameWrite(f.Opcode, n, wireSize, err)
 }
 
-// refuseBeforeBuild is the frame size from which outboundRefuses looks
-// before the frame is built. A smaller frame costs little to build and is left
-// to the transport to refuse: a Close frame's refusal there is what its
-// deferral watches for room.
+// refuseBeforeBuild is the frame size from which standalone servers check
+// outboundRefuses before building a frame. Smaller frames on standalone servers
+// are cheap to build and left to the transport's own MaxOutboundBuffered check
+// (while UpgradeConn sockets marked stateEnforceOutbound enforce all sizes here
+// because the owning server's Events may have a different cap).
 const refuseBeforeBuild = 4 << 10
 
-// outboundRefuses reports a large frame MaxOutboundBuffered turns away: one
+// outboundRefuses reports whether MaxOutboundBuffered turns wireSize away: one
 // larger than the limit, which no queue holds, or one the queue has no room
-// for once a flush sent what it could — the transport flushes before it
-// refuses too. It requires writes.mu.
+// for once a flush sent what it could. Callers may invoke this either under
+// writes.mu or from sendDeferredClose (serialized by takeDeferredClose after
+// stateClosing flushed any batch), so this helper must not touch c.batch.
 func (c *Conn) outboundRefuses(wireSize int) bool {
 	limit := c.maxOutbound()
-	if limit <= 0 || wireSize < refuseBeforeBuild {
+	if limit <= 0 {
+		return false
+	}
+	return c.outboundRefusesWithin(limit, wireSize)
+}
+
+func (c *Conn) outboundRefusesWithin(limit, wireSize int) bool {
+	if wireSize < refuseBeforeBuild && c.state.Load()&stateEnforceOutbound == 0 {
 		return false
 	}
 	if wireSize > limit {
 		return true
 	}
-	if c.raw.OutboundBuffered()+wireSize <= limit {
+	if c.raw.OutboundBuffered() <= limit-wireSize {
 		return false
 	}
-	_ = c.raw.Flush()
-	return c.raw.OutboundBuffered()+wireSize > limit
+	if c.raw.Flush() != nil {
+		// Let the write path report the fatal transport error / ErrClosed
+		// rather than masking it as ErrBackpressure.
+		return false
+	}
+	return c.raw.OutboundBuffered() > limit-wireSize
 }
 
 // batchMessageLocked is send for the common message of a batching read round:
@@ -786,12 +802,19 @@ func (c *Conn) batchMessageLocked(opcode frame.OpCode, payload []byte) (bool, er
 func (c *Conn) sendShortLocked(opcode frame.OpCode, payload []byte) (bool, error) {
 	size := len(payload)
 	if c.config == nil || size > c.config.shortSendDirect || c.heartbeat != nil || c.compression != nil || c.batch != nil ||
-		c.writes.close.flags.Load() != 0 || c.state.Load()&(stateOpened|stateClosed|stateClosing) != stateOpened {
+		c.writes.close.flags.Load() != 0 {
+		return false, nil
+	}
+	st := c.state.Load()
+	if st&(stateOpened|stateClosed|stateClosing) != stateOpened {
 		return false, nil
 	}
 	wireSize, head := size+2, 2
 	if size > 125 {
 		wireSize, head = size+4, 4
+	}
+	if st&stateEnforceOutbound != 0 && c.outboundRefuses(wireSize) {
+		return true, c.finishFrameWrite(opcode, 0, wireSize, uio.ErrOutboundOverflow)
 	}
 	if c.reserver != nil {
 		if dst, reserved, err := c.reserver.ReserveTurnWrite(wireSize); reserved {
@@ -836,10 +859,14 @@ func (c *Conn) batchBlockSize() int {
 // writes.mu: the queue only shrinks while it is held, so bytes admitted here
 // are still admitted when they reach the transport.
 func (c *Conn) outboundHasRoom(wireSize int) bool {
-	return c.config == nil || c.config.maxOutbound <= 0 || c.outboundHasRoomWithin(c.config.maxOutbound, wireSize)
+	limit := c.maxOutbound()
+	return limit <= 0 || c.outboundHasRoomWithin(limit, wireSize)
 }
 
 func (c *Conn) outboundHasRoomWithin(limit, wireSize int) bool {
+	if wireSize > limit {
+		return false
+	}
 	batched := 0
 	if c.batch != nil {
 		batched = c.batch.Len()
@@ -847,7 +874,10 @@ func (c *Conn) outboundHasRoomWithin(limit, wireSize int) bool {
 			batched -= int(basePlusOne - 1)
 		}
 	}
-	return c.raw.OutboundBuffered()+batched+wireSize <= limit
+	if batched > limit-wireSize {
+		return false
+	}
+	return c.raw.OutboundBuffered() <= limit-wireSize-batched
 }
 
 // batchFrame encodes a small frame into the write batch, which carries a read
@@ -931,14 +961,6 @@ func (c *Conn) flushLocked() error {
 		return err
 	}
 	return c.flush()
-}
-
-// flushAll hands any batched frames to the transport and flushes the transport.
-func (c *Conn) flushAll() error {
-	c.writes.mu.Lock()
-	err := c.flushLocked()
-	c.unlockWrite()
-	return err
 }
 
 // beginWriteBatch makes the small frames sent from now on join the write
@@ -1061,7 +1083,7 @@ func (c *Conn) transportSent(n int) {
 		c.heartbeat.noteSendProgress(n, queued)
 	}
 	if c.writes.close.closeIsDeferred() {
-		if _, asLayer := c.handler.(layerSink); asLayer {
+		if _, asLayer := c.handler.(layerSink); asLayer || (c.raw != nil && uio.LayerOf(c.raw) != nil) {
 			_ = c.raw.Wake()
 		} else {
 			c.sendDeferredClose()

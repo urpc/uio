@@ -26,7 +26,10 @@
 // engine for later phases.
 package uhttp
 
-import "errors"
+import (
+	"errors"
+	"net/http"
+)
 
 // HTTP version.
 const (
@@ -55,8 +58,11 @@ const (
 	StatusOK                 = 200
 	StatusNoContent          = 204
 	StatusMovedPermanently   = 301
+	StatusFound              = 302
+	StatusSeeOther           = 303
 	StatusNotModified        = 304
 	StatusTemporaryRedirect  = 307
+	StatusPermanentRedirect  = 308
 	StatusBadRequest         = 400
 	StatusUnauthorized       = 401
 	StatusForbidden          = 403
@@ -94,6 +100,12 @@ var (
 	ErrUnsupported             = errors.New("uhttp: unsupported")
 	ErrHTTPVersionNotSupported = errors.New("uhttp: HTTP version not supported")
 	ErrContentLength           = errors.New("uhttp: wrote more than the declared Content-Length")
+
+	// ErrAbortHandler is a sentinel panic value to abort a handler silently
+	// (closing the connection without logging a stack trace). It aliases
+	// net/http.ErrAbortHandler so native handlers, AdaptHandler, and
+	// middleware.Recover share the same sentinel.
+	ErrAbortHandler = http.ErrAbortHandler
 )
 
 // statusText maps the common codes to their reason phrases without allocation.
@@ -111,10 +123,16 @@ func statusText(code int) string {
 		return "No Content"
 	case 301:
 		return "Moved Permanently"
+	case 302:
+		return "Found"
+	case 303:
+		return "See Other"
 	case 304:
 		return "Not Modified"
 	case 307:
 		return "Temporary Redirect"
+	case 308:
+		return "Permanent Redirect"
 	case 400:
 		return "Bad Request"
 	case 401:
