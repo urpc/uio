@@ -42,7 +42,7 @@ type Request struct {
 	ProtoMajor      int            // 1
 	ProtoMinor      int            // 0 or 1
 	Header          Header         // request headers (aliased, zero-copy)
-	Body            io.Reader      // streaming body; http.NoBody when none
+	Body            io.Reader      // streaming body; empty reader when none
 	Trailer         Header         // chunked trailers, valid after Body is drained
 	RemoteAddr      netip.AddrPort // client address
 	ContentLength   int64          // declared length, -1 when unknown

@@ -121,8 +121,11 @@ func (conn *fdConn) WriteOwned(owned *Buffer) (int, error) {
 	}
 	if conn.directOwner() {
 		if conn.isDatagram() {
-			defer bytebuf.ReleaseBuffer(owned)
-			return conn.sendUDPOnLoop(owned.Bytes())
+			n, err := conn.sendUDPOnLoop(owned.Bytes())
+			if !errors.Is(err, ErrOutboundOverflow) {
+				bytebuf.ReleaseBuffer(owned)
+			}
+			return n, err
 		}
 		return conn.writeOwnedOnLoop(owned, size)
 	}

@@ -117,9 +117,6 @@ type Config struct {
 	KeepAlive time.Duration
 	// KeepAliveMax bounds the wait for a ping's answer (default 60s).
 	KeepAliveMax time.Duration
-	// Executor is reserved for per-stream turn scheduling; nil keeps the
-	// synchronous demultiplexing of the transport's turn.
-	Executor uio.Executor
 }
 
 const (

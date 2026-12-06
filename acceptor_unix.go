@@ -455,7 +455,7 @@ func (ld *acceptor) closeGroup(group []*listener) {
 		server.releaseSocketNow()
 	}
 	for _, path := range unlinkPaths {
-		_ = os.RemoveAll(path)
+		_ = os.Remove(path)
 	}
 }
 
@@ -496,8 +496,8 @@ func (ld *acceptor) closeListener(l *listener) {
 		_ = syscall.Close(l.fd)
 	}
 	if l.ln != nil {
-		if _, ok := l.ln.(*net.UnixListener); ok {
-			_ = os.RemoveAll(l.addr)
+		if _, ok := l.ln.(*net.UnixListener); ok && l.addr != "" && l.addr[0] != '@' {
+			_ = os.Remove(l.addr)
 		}
 
 		_ = l.ln.Close()
@@ -506,7 +506,7 @@ func (ld *acceptor) closeListener(l *listener) {
 	if l.udp != nil {
 		_ = l.udp.Close()
 		if _, ok := l.udp.(*net.UnixConn); ok && l.addr != "" && l.addr[0] != '@' {
-			_ = os.RemoveAll(l.addr)
+			_ = os.Remove(l.addr)
 		}
 	}
 }
@@ -557,14 +557,28 @@ func (ld *acceptor) listen(addr string, reusePort bool, control SocketControl) (
 		l.addr = u.Host
 		l.udp, err = lnConfig.ListenPacket(context.Background(), u.Scheme, u.Host)
 	case "unix", "unixpacket":
-		if err = os.RemoveAll(u.Path); nil == err || os.IsNotExist(err) {
-			l.addr = u.Path
-			l.ln, err = lnConfig.Listen(context.Background(), u.Scheme, u.Path)
+		path := strings.TrimPrefix(addr, u.Scheme+"://")
+		if path != "" && path[0] != '@' {
+			err = os.Remove(path)
+			if os.IsNotExist(err) {
+				err = nil
+			}
+		}
+		if err == nil {
+			l.addr = path
+			l.ln, err = lnConfig.Listen(context.Background(), u.Scheme, path)
 		}
 	case "unixgram":
-		if err = os.RemoveAll(u.Path); nil == err || os.IsNotExist(err) {
-			l.addr = u.Path
-			l.udp, err = lnConfig.ListenPacket(context.Background(), u.Scheme, u.Path)
+		path := strings.TrimPrefix(addr, u.Scheme+"://")
+		if path != "" && path[0] != '@' {
+			err = os.Remove(path)
+			if os.IsNotExist(err) {
+				err = nil
+			}
+		}
+		if err == nil {
+			l.addr = path
+			l.udp, err = lnConfig.ListenPacket(context.Background(), u.Scheme, path)
 		}
 	default:
 		return nil, fmt.Errorf("unsupported protocol: %s", u.Scheme)

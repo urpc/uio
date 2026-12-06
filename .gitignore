@@ -18,8 +18,13 @@
 # Dependency directories (remove the comment below to include it)
 # vendor/
 
-# Go workspace file
+# Go workspace files
 go.work
+go.work.sum
+
+# Go profile outputs
+*.prof
+*.pprof
 
 */bin
 # OS / IDE

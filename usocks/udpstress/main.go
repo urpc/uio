@@ -155,17 +155,25 @@ func udpSession(proxyAddr, target string, msgSize int, stop <-chan struct{}, ops
 	if head[1] != 0 {
 		return fmt.Errorf("rep %d", head[1])
 	}
-	ip := net.IP(readN(tcp, 4))
-	port := binary.BigEndian.Uint16(readN(tcp, 2))
+	ipBytes, err := readN(tcp, 4)
+	if err != nil {
+		return err
+	}
+	portBytes, err := readN(tcp, 2)
+	if err != nil {
+		return err
+	}
+	ip := net.IP(ipBytes)
+	port := binary.BigEndian.Uint16(portBytes)
 	bnd := &net.UDPAddr{IP: ip, Port: int(port)}
 	_ = tcp.SetDeadline(time.Time{})
-	setupDone.Add(1) // association established; traffic begins
 
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
 		return err
 	}
 	defer udp.Close()
+	setupDone.Add(1) // association established; traffic begins
 
 	tip := net.ParseIP(strings.Split(target, ":")[0]).To4()
 	tport, _ := strconv.Atoi(strings.Split(target, ":")[1])
@@ -193,12 +201,12 @@ func udpSession(proxyAddr, target string, msgSize int, stop <-chan struct{}, ops
 	}
 }
 
-func readN(c net.Conn, n int) []byte {
+func readN(c net.Conn, n int) ([]byte, error) {
 	b := make([]byte, n)
 	if _, err := io.ReadFull(c, b); err != nil {
-		panic(err)
+		return nil, err
 	}
-	return b
+	return b, nil
 }
 
 func fdCount() int {

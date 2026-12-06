@@ -40,8 +40,7 @@ var ErrInvalidOptions = errors.New("uws: invalid options")
 type Options struct {
 	// Handler receives the connection callbacks of every connection the
 	// server or dialer makes. It may be nil, which leaves the protocol
-	// running without application callbacks; a Dialer whose Handler is set
-	// refuses DialClient, which installs its own.
+	// running without application callbacks.
 	Handler Handler
 	// Subprotocols lists supported protocols in server preference order,
 	// offered in the same order by a Dialer.
@@ -121,9 +120,8 @@ type Options struct {
 	// HandshakeTimeout, and a dial that fails it reports its cause.
 	TLSConfig *tls.Config
 	// MaxInboundBuffered bounds unread input buffered in the transport, which
-	// lets an explicit Conn.PauseRead apply TCP backpressure to the peer. Zero
-	// uses DefaultMaxInboundBuffered (64 KiB); a negative value disables the
-	// explicit bound beyond UIO's pause floor.
+	// lets an explicit Conn.PauseRead apply TCP backpressure to the peer.
+	// Zero or negative values use DefaultMaxInboundBuffered (64 KiB).
 	MaxInboundBuffered int
 	// MaxOutboundBuffered bounds the bytes queued for one connection from any
 	// sender: a send that would pass it returns ErrBackpressure and queues

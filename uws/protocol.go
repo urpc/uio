@@ -855,12 +855,7 @@ func (c *Conn) consumeHandshake(data []byte) (int, error) {
 		if err != nil {
 			return len(data), err
 		}
-		if request.RemoteAddr == "" {
-			request.RemoteAddr = c.raw.RemoteAddr().String()
-		}
-		if state, ok := c.TLSState(); ok {
-			request.TLS = &state
-		}
+		populateHTTPRequest(c.raw, request)
 		req.HTTP = request
 		userdata, err := authorize(request)
 		if err != nil {

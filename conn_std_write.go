@@ -58,6 +58,9 @@ func (fc *fdConn) Write(p []byte) (n int, err error) {
 	}
 
 	if fc.udp != nil {
+		if limit := fc.payloadLimit(); limit > 0 && len(p) > limit {
+			return 0, fc.errOutboundOverflow()
+		}
 
 		if fc.udp.svr == nil {
 			// connected datagram client.
@@ -174,6 +177,13 @@ func (fc *fdConn) Writev(vec [][]byte) (n int, err error) {
 	}
 
 	if fc.udp != nil {
+		if limit := fc.payloadLimit(); limit > 0 {
+			for _, segment := range vec {
+				if len(segment) > limit {
+					return 0, fc.errOutboundOverflow()
+				}
+			}
+		}
 		// Each buffer is one datagram; the standard library exposes no
 		// batched datagram send.
 		written := 0
@@ -274,8 +284,11 @@ func (fc *fdConn) WriteOwned(owned *Buffer) (n int, err error) {
 		return 0, net.ErrClosed
 	}
 	if fc.udp != nil {
-		defer bytebuf.ReleaseBuffer(owned)
-		return fc.Write(owned.Bytes())
+		n, err := fc.Write(owned.Bytes())
+		if !errors.Is(err, ErrOutboundOverflow) {
+			bytebuf.ReleaseBuffer(owned)
+		}
+		return n, err
 	}
 
 	fc.mux.Lock()

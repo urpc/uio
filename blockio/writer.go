@@ -49,7 +49,7 @@ func NewWriter(raw uio.Conn) (*Writer, error) {
 	if !w.gate.bind(raw) {
 		return nil, uio.ErrUnsupported
 	}
-	if raw.State()&uio.StateClosed != 0 {
+	if rawClosed(raw) {
 		w.gate.close(net.ErrClosed)
 	}
 	return w, nil

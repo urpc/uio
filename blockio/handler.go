@@ -39,7 +39,8 @@ func (d *driver) OnClose(_ uio.Conn, err error) { (*Conn)(d).onClose(err) }
 // Connections dialed via [Dial] are returned to Dial's caller; accepted or
 // adopted connections are dispatched to Accept on a new goroutine when Accept
 // is non-nil. Connections whose userdata already holds another [uio.Handler]
-// (such as a ubridge relay leg) are forwarded unchanged.
+// (such as a ubridge relay leg) skip wrapping in OnOpen and have their
+// subsequent OnRead, OnTimer, and OnClose callbacks forwarded unchanged.
 type Handler struct {
 	Accept func(*Conn)
 }
@@ -72,11 +73,11 @@ func Wrap(raw uio.Conn) (*Conn, error) {
 		return nil, err
 	}
 	raw.SetUserdata((*driver)(c))
-	if raw.State()&uio.StateClosed != 0 {
+	if rawClosed(raw) {
 		c.onClose(net.ErrClosed)
 		return c, nil
 	}
-	if err := raw.Wake(); errors.Is(err, net.ErrClosed) && raw.State()&uio.StateClosed != 0 {
+	if err := raw.Wake(); errors.Is(err, net.ErrClosed) && rawClosed(raw) {
 		c.onClose(net.ErrClosed)
 	}
 	return c, nil

@@ -1,6 +1,32 @@
+/*
+ * Copyright 2024 the urpc project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package writecontrol
 
 import "sync/atomic"
+
+// StateBits reports off-turn-safe write and lifecycle flags without touching
+// turn-owned inbound buffers.
+type StateBits uint8
+
+const (
+	StateWriteEnded StateBits = 1 << iota
+	StateClosing
+	StateClosed
+)
 
 // Control notifies watchers when an output boundary retires wire bytes
 // (sent > 0) or opens queue/window capacity without a socket send (sent == 0).
@@ -10,6 +36,7 @@ import "sync/atomic"
 // or close the connection synchronously.
 type Control struct {
 	watchers      atomic.Pointer[[]func(int)]
+	stateFn       func() StateBits
 	inexact       bool
 	outboundLimit int // configured static MaxOutboundBuffered (0 when unlimited or dynamic)
 }
@@ -41,6 +68,30 @@ func (c *Control) OutboundLimit() int {
 		return 0
 	}
 	return c.outboundLimit
+}
+
+// SetStateFunc installs an off-turn-safe lifecycle/write-half query on c.
+// Call before publishing c for concurrent use.
+func (c *Control) SetStateFunc(fn func() StateBits) {
+	if c != nil {
+		c.stateFn = fn
+	}
+}
+
+// HasState reports whether c provides an off-turn-safe state query.
+func (c *Control) HasState() bool {
+	return c != nil && c.stateFn != nil
+}
+
+// WriteClosed reports whether the connection's write half has ended or the
+// connection is closing/closed.
+func (c *Control) WriteClosed() bool {
+	return c != nil && c.stateFn != nil && c.stateFn()&(StateWriteEnded|StateClosing|StateClosed) != 0
+}
+
+// Closed reports whether the connection has finished closing.
+func (c *Control) Closed() bool {
+	return c != nil && c.stateFn != nil && c.stateFn()&StateClosed != 0
 }
 
 // Watch registers fn to receive future outbound progress notifications.

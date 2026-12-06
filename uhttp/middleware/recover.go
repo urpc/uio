@@ -39,8 +39,9 @@ type RecoverConfig struct {
 
 // Recover returns a middleware that catches panics from downstream handlers
 // and replies with 500 Internal Server Error when no status has been committed
-// yet. It does not wrap ResponseWriter and allocates nothing on the non-panic
-// path.
+// yet. Like net/http, panics with [uhttp.ErrAbortHandler] are re-panicked so
+// the server aborts the connection silently. It does not wrap ResponseWriter
+// and allocates nothing on the non-panic path.
 func Recover() Middleware {
 	return RecoverWith(RecoverConfig{})
 }

@@ -24,14 +24,24 @@ import (
 
 // Stats is a point-in-time, zero-allocation snapshot of a Server.
 type Stats struct {
-	ActiveConns    int64
-	TotalRequests  uint64
+	// ActiveConns is the current number of open connections on the server,
+	// including hijacked connections and CONNECT tunnel legs.
+	ActiveConns int64
+	// TotalRequests is the cumulative number of parsed HTTP requests.
+	TotalRequests uint64
+	// TotalResponses is the cumulative number of dispatched responses.
 	TotalResponses uint64
-	BytesRead      uint64
-	BytesWritten   uint64
+	// BytesRead is the cumulative transport bytes read across all connections.
+	BytesRead uint64
+	// BytesWritten is the cumulative transport bytes written across all connections.
+	BytesWritten uint64
+	// ProtocolErrors is the cumulative number of malformed/smuggled requests rejected.
 	ProtocolErrors uint64
-	Rejected       uint64
-	Timeouts       uint64
+	// Rejected is the cumulative number of connections/requests refused for limits
+	// (MaxConns, MaxHeaderBytes/431, MaxBodyBytes/413).
+	Rejected uint64
+	// Timeouts is the cumulative number of header, body, write, or idle timeouts.
+	Timeouts uint64
 }
 
 // statsStripes sizes the counter table for wide hosts (up to 128 threads):

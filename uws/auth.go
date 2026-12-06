@@ -63,8 +63,8 @@ func asRejectError(err error) *RejectError {
 }
 
 // HandshakeError reports a server that refused the upgrade: it answered with
-// a status other than 101. A Dialer's OnClose gets it as CloseEvent.Err, and
-// DialClient returns it, wrapped in a CloseError, so errors.As finds it.
+// a status other than 101. A Dialer's OnClose gets it as CloseEvent.Err, so
+// errors.As finds it.
 type HandshakeError struct {
 	StatusCode int
 	Header     http.Header

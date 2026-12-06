@@ -91,6 +91,7 @@ type responseWriter struct {
 	baseBuf     []byte      // fallback reusable buffer when ownedBuf is transferred or absent
 	ownedBuf    *uio.Buffer // pooled outbound buffer backing w.buf on off-turn async writes
 	vec         [4][]byte   // chunk write vector (header, body, CRLF), reused
+	writeErr    error       // first sticky transport write error; aborts further writes/finish
 }
 
 // asyncCoalesceCap bounds the response bytes coalesced into w.buf before
@@ -135,14 +136,29 @@ func (w *responseWriter) ensureOwnedCap(need int) {
 	w.buf = dst
 }
 
+func (w *responseWriter) recordWriteErr(err error) error {
+	if err != nil && w.writeErr == nil {
+		w.writeErr = err
+	}
+	return err
+}
+
+func (w *responseWriter) connClosing() bool {
+	if s, ok := writecontrol.StateOf(w.conn); ok {
+		return s&(writecontrol.StateClosing|writecontrol.StateClosed) != 0
+	}
+	return w.conn.State()&(uio.StateClosing|uio.StateClosed) != 0
+}
+
 // writeBuf sends w.buf, using DirectSender on plain native sockets (zero pool
 // churn, zero write-turn hop) or transferring ownedBuf zero-copy via WriteOwned.
 func (w *responseWriter) writeBuf() (int, error) {
 	if w.direct != nil {
 		if n, ok, err := w.direct.WriteDirect(w.buf); ok {
-			return n, err
+			return n, w.recordWriteErr(err)
 		}
-		return w.conn.Write(w.buf)
+		n, err := w.conn.Write(w.buf)
+		return n, w.recordWriteErr(err)
 	}
 	if ob := w.ownedBuf; ob != nil {
 		w.ownedBuf = nil
@@ -154,42 +170,49 @@ func (w *responseWriter) writeBuf() (int, error) {
 			if errors.Is(err, uio.ErrOutboundOverflow) {
 				uio.ReleaseBuffer(ob)
 			}
-			return n, err
+			return n, w.recordWriteErr(err)
 		}
 		uio.ReleaseBuffer(ob)
-		return w.conn.Write(b)
+		n, err := w.conn.Write(b)
+		return n, w.recordWriteErr(err)
 	}
-	return w.conn.Write(w.buf)
+	n, err := w.conn.Write(w.buf)
+	return n, w.recordWriteErr(err)
 }
 
 func (w *responseWriter) writeSlice(p []byte) (int, error) {
 	if w.direct != nil {
 		if n, ok, err := w.direct.WriteDirect(p); ok {
-			return n, err
+			return n, w.recordWriteErr(err)
 		}
 	}
-	return w.conn.Write(p)
+	n, err := w.conn.Write(p)
+	return n, w.recordWriteErr(err)
 }
 
 func (w *responseWriter) writeVec(vec [][]byte) (int, error) {
 	if w.direct != nil {
 		if n, ok, err := w.direct.WritevDirect(vec); ok {
-			return n, err
+			return n, w.recordWriteErr(err)
 		}
 	}
-	return w.conn.Writev(vec)
+	n, err := w.conn.Writev(vec)
+	return n, w.recordWriteErr(err)
 }
 
 // flushHead sends the serialized head (and any coalesced body bytes) if still
 // pending, respecting the async write gate when present.
 func (w *responseWriter) flushHead() error {
+	if w.writeErr != nil {
+		return w.writeErr
+	}
 	if !w.headPending {
 		return nil
 	}
 	if w.gate != nil {
 		if err := w.gate.wait(w.conn, len(w.buf)); err != nil {
 			w.releaseOwned()
-			return err
+			return w.recordWriteErr(err)
 		}
 	}
 	w.headPending = false
@@ -219,6 +242,7 @@ func (w *responseWriter) resetAsync(buf []byte, gate *writeGate) {
 	w.customReadDL = false
 	w.customWriteDL = false
 	w.autoHeadEnd = 0
+	w.writeErr = nil
 	w.gate = gate
 	w.baseBuf = buf[:0]
 	w.buf = buf[:0]
@@ -264,6 +288,9 @@ func (w *responseWriter) WriteString(s string) (int, error) {
 }
 
 func (w *responseWriter) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
 	if !w.wroteHeader {
 		if w.tryBeginAutoCL(p) {
 			return len(p), nil
@@ -275,7 +302,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		bodyLen := len(w.buf) - (w.autoHeadEnd + autoCLGap)
 		if bodyLen+len(p) <= autoCLMax &&
 			(w.gate == nil || len(w.buf)+len(p) <= w.gate.window) &&
-			w.conn.State()&(uio.StateClosing|uio.StateClosed) == 0 {
+			!w.connClosing() {
 			w.ensureOwnedCap(len(w.buf) + len(p))
 			w.buf = append(w.buf, p...)
 			w.wrote += int64(len(p))
@@ -305,7 +332,7 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if w.headPending && w.conn.State()&(uio.StateClosing|uio.StateClosed) == 0 {
+	if w.headPending && !w.connClosing() {
 		limit := w.coalesceCap()
 		if need := len(w.buf) + len(p); need <= limit {
 			w.ensureOwnedCap(need)
@@ -326,7 +353,7 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 				continue
 			}
 			if err := w.gate.wait(w.conn, head+len(piece)); err != nil {
-				return written, err
+				return written, w.recordWriteErr(err)
 			}
 			w.headPending = false
 			if len(piece) <= 384 {
@@ -355,7 +382,7 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 			continue
 		}
 		if err := w.gate.wait(w.conn, len(piece)); err != nil {
-			return written, err
+			return written, w.recordWriteErr(err)
 		}
 		n, err := w.writeSlice(piece)
 		written += n
@@ -369,10 +396,13 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 }
 
 func (w *responseWriter) Flush() error {
+	if w.writeErr != nil {
+		return w.writeErr
+	}
 	if w.interimSent && !w.wroteHeader && w.status == 0 {
 		// Only an interim 1xx has been sent: flush it without committing a
 		// final response.
-		return w.conn.Flush()
+		return w.recordWriteErr(w.conn.Flush())
 	}
 	if w.autoCL {
 		if err := w.commitAutoChunked(); err != nil {
@@ -387,6 +417,9 @@ func (w *responseWriter) Flush() error {
 }
 
 func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
 	if w.autoCL {
 		if err := w.commitAutoChunked(); err != nil {
 			return 0, err
@@ -396,10 +429,30 @@ func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, er
 		return 0, err
 	}
 	if w.noBody {
-		return count, nil
+		return max(count, 0), nil
 	}
 	if w.chunked {
 		return 0, ErrUnsupported // zero-copy sendfile cannot chunk-frame; set Content-Length
+	}
+	if w.hasCL {
+		rem := w.contentLen - w.wrote
+		if count >= 0 {
+			if count > rem {
+				return 0, ErrContentLength
+			}
+		} else if file != nil {
+			if fi, err := file.Stat(); err == nil && fi.Mode().IsRegular() {
+				off := offset
+				if off < 0 {
+					if cur, serr := file.Seek(0, io.SeekCurrent); serr == nil {
+						off = cur
+					}
+				}
+				if off >= 0 && fi.Size()-off > rem {
+					return 0, ErrContentLength
+				}
+			}
+		}
 	}
 	if err := w.flushHead(); err != nil {
 		return 0, err
@@ -413,7 +466,7 @@ func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, er
 			room = int(count)
 		}
 		if err := w.gate.wait(w.conn, room); err != nil {
-			return 0, err
+			return 0, w.recordWriteErr(err)
 		}
 	}
 	n, err := uio.SendFile(w.conn, file, offset, count)
@@ -424,7 +477,7 @@ func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, er
 		return w.sendFileStreamPieces(file, offset)
 	}
 	w.wrote += n
-	return n, err
+	return n, w.recordWriteErr(err)
 }
 
 // ReadFrom implements io.ReaderFrom on the concrete responseWriter (without
@@ -544,6 +597,12 @@ func (w *responseWriter) sendFileStreamPieces(file *os.File, offset int64) (sent
 }
 
 func (w *responseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	if sb == nil {
+		return 0, nil
+	}
 	if w.autoCL {
 		if err := w.commitAutoChunked(); err != nil {
 			return 0, err
@@ -558,17 +617,20 @@ func (w *responseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
 	if w.chunked {
 		return 0, ErrUnsupported // zero-copy shared write cannot chunk-frame; set Content-Length
 	}
+	if w.hasCL && w.wrote+int64(sb.Len()) > w.contentLen {
+		return 0, ErrContentLength
+	}
 	if err := w.flushHead(); err != nil {
 		return 0, err
 	}
 	if w.gate != nil {
 		if err := w.gate.wait(w.conn, sb.Len()); err != nil {
-			return 0, err
+			return 0, w.recordWriteErr(err)
 		}
 	}
 	n, err := uio.WriteShared(w.conn, sb)
 	w.wrote += int64(n)
-	return n, err
+	return n, w.recordWriteErr(err)
 }
 
 func (w *responseWriter) Hijack() (uio.Conn, error) {
@@ -733,6 +795,10 @@ func appendFastHeaderOther(b []byte, k, v string) ([]byte, bool) {
 		if equalFoldStrLower(k, "trailer") {
 			return b, false
 		}
+	case 10:
+		if equalFoldStrLower(k, "connection") {
+			return b, false
+		}
 	case 14:
 		if equalFoldStrLower(k, "content-length") {
 			return b, false
@@ -754,13 +820,14 @@ func (w *responseWriter) ensureHeaderSlow() error {
 
 	// Framing and header presence decision in a single pass over w.header.kv.
 	var (
-		clVal      string
-		teVal      string
-		hasCL      bool
-		hasTE      bool
-		hasDate    bool
-		hasConn    bool
-		hasTrailer bool
+		clVal        string
+		teVal        string
+		hasCL        bool
+		hasTE        bool
+		hasDate      bool
+		hasConn      bool
+		hasConnClose bool
+		hasTrailer   bool
 	)
 	for i := range w.header.kv {
 		k := w.header.kv[i].key
@@ -774,8 +841,12 @@ func (w *responseWriter) ensureHeaderSlow() error {
 				hasTrailer = true
 			}
 		case 10:
-			if !hasConn && equalFoldStrLower(k, "connection") {
+			if equalFoldStrLower(k, "connection") {
 				hasConn = true
+				if containsToken(s2b(w.header.kv[i].value), "close") {
+					w.req.Close = true
+					hasConnClose = true
+				}
 			}
 		case 14:
 			if !hasCL && equalFoldStrLower(k, "content-length") {
@@ -833,7 +904,8 @@ func (w *responseWriter) ensureHeaderSlow() error {
 		w.header.Del("Transfer-Encoding")
 	}
 
-	w.serializeHead(hasDate, hasConn, hasTrailer)
+	activeTrailer := hasTrailer && w.chunked && !w.noBody
+	w.serializeHead(hasDate, hasConn, hasConnClose, hasTrailer, activeTrailer)
 	w.headPending = true // sent with the first body write (or Flush/finish)
 	return nil
 }
@@ -853,13 +925,13 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 	if status < 200 || status == StatusNoContent || status == StatusNotModified {
 		return false
 	}
-	if w.conn.State()&(uio.StateClosing|uio.StateClosed) != 0 {
+	if w.connClosing() {
 		return false
 	}
 	if w.gate != nil && len(p)+autoCLGap+128 > w.gate.window {
 		return false
 	}
-	var hasDate, hasConn bool
+	var hasDate, hasConn, hasConnClose bool
 	for i := range w.header.kv {
 		k := w.header.kv[i].key
 		switch len(k) {
@@ -872,8 +944,12 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 				return false
 			}
 		case 10:
-			if !hasConn && equalFoldStrLower(k, "connection") {
+			if equalFoldStrLower(k, "connection") {
 				hasConn = true
+				if containsToken(s2b(w.header.kv[i].value), "close") {
+					w.req.Close = true
+					hasConnClose = true
+				}
 			}
 		case 14:
 			if equalFoldStrLower(k, "content-length") {
@@ -897,7 +973,7 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 	} else {
 		w.buf = w.buf[:0]
 	}
-	w.serializeHeadLines(hasDate, hasConn, false)
+	w.serializeHeadLines(hasDate, hasConn, hasConnClose, false, false)
 	headEnd := len(w.buf)
 	need := headEnd + autoCLGap + len(p)
 	if w.gate != nil && need > w.gate.window {
@@ -1009,12 +1085,12 @@ func hasTrailerPrefix(h *Header) bool {
 
 // serializeHead builds the status line and headers into w.buf (zero-alloc
 // beyond the pooled buffer's growth).
-func (w *responseWriter) serializeHead(hasDate, hasConn, hasTrailer bool) {
-	w.serializeHeadLines(hasDate, hasConn, hasTrailer)
+func (w *responseWriter) serializeHead(hasDate, hasConn, hasConnClose, hasTrailer, activeTrailer bool) {
+	w.serializeHeadLines(hasDate, hasConn, hasConnClose, hasTrailer, activeTrailer)
 	w.buf = append(w.buf, crlf...)
 }
 
-func (w *responseWriter) serializeHeadLines(hasDate, hasConn, hasTrailer bool) {
+func (w *responseWriter) serializeHeadLines(hasDate, hasConn, hasConnClose, hasTrailer, activeTrailer bool) {
 	b := w.buf[:0]
 	if w.status == StatusOK && !w.req.Close && w.req.ProtoMinor == 1 && !hasDate {
 		b = append(b, cachedDateOK()...)
@@ -1033,9 +1109,9 @@ func (w *responseWriter) serializeHeadLines(hasDate, hasConn, hasTrailer bool) {
 
 		// Connection: close when the request or framing requires it; an HTTP/1.0
 		// keep-alive response must advertise keep-alive (1.0 closes by default).
-		if w.req.Close {
+		if w.req.Close && !hasConnClose {
 			b = append(b, "Connection: close\r\n"...)
-		} else if w.req.ProtoMinor == 0 && !hasConn {
+		} else if !w.req.Close && w.req.ProtoMinor == 0 && !hasConn {
 			b = append(b, "Connection: keep-alive\r\n"...)
 		}
 		// Date (cached per second).
@@ -1044,17 +1120,24 @@ func (w *responseWriter) serializeHeadLines(hasDate, hasConn, hasTrailer bool) {
 		}
 	}
 	// Handler headers in order, sanitized against CRLF injection. When trailers
-	// are declared, skip TrailerPrefix entries and pre-declared trailer keys so
-	// they appear only in the chunked trailer section, and strip forbidden/invalid
-	// names from Trailer header values so clients do not reject the response.
+	// are active (HTTP/1.1 chunked with body), skip TrailerPrefix entries and
+	// pre-declared trailer keys so they appear only in the chunked trailer
+	// section, and strip forbidden/invalid names from Trailer header values.
+	// On non-chunked HTTP/1.0 or bodyless responses, omit Trailer declarations
+	// and TrailerPrefix entries altogether (RFC 9110 §6.5 / RFC 9112 §7.1.2).
 	for i := range w.header.kv {
 		k := w.header.kv[i].key
 		if hasTrailer {
 			if equalFoldStrLower(k, "trailer") {
-				b = appendSanitizedTrailerHeader(b, w.header.kv[i].value)
+				if activeTrailer {
+					b = appendSanitizedTrailerHeader(b, w.header.kv[i].value)
+				}
 				continue
 			}
-			if isResponseTrailerKey(&w.header, k) {
+			if activeTrailer && isResponseTrailerKey(&w.header, k) {
+				continue
+			}
+			if !activeTrailer && len(k) > len(TrailerPrefix) && k[0] == 'T' && k[:len(TrailerPrefix)] == TrailerPrefix {
 				continue
 			}
 		}
@@ -1205,7 +1288,7 @@ func (w *responseWriter) writeChunk(p []byte) (int, error) {
 	}
 	// Coalesce small chunked writes into w.buf while headPending so the
 	// headers, chunk(s), and final "0\r\n\r\n" flush in a single write.
-	if w.headPending && w.conn.State()&(uio.StateClosing|uio.StateClosed) == 0 {
+	if w.headPending && !w.connClosing() {
 		limit := w.coalesceCap()
 		if need := len(w.buf) + len(p) + chunkFraming + 5; need <= limit {
 			w.ensureOwnedCap(need)
@@ -1378,6 +1461,10 @@ func (w *responseWriter) finish() error {
 	if w.customReadDL || w.customWriteDL {
 		defer w.clearCustomDeadlines()
 	}
+	if w.writeErr != nil {
+		w.releaseOwned()
+		return w.writeErr
+	}
 	if w.autoCL {
 		if w.req.ProtoMinor == 1 && hasTrailerPrefix(&w.header) {
 			if err := w.commitAutoChunked(); err != nil {
@@ -1432,7 +1519,7 @@ func (w *responseWriter) finish() error {
 		tail := w.appendChunkTail(w.buf[:0])
 		if w.gate != nil {
 			if err := w.gate.wait(w.conn, len(tail)); err != nil {
-				return err
+				return w.recordWriteErr(err)
 			}
 		}
 		_, err := w.writeSlice(tail)

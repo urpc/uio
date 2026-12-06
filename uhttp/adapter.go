@@ -53,6 +53,10 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 	if r.ProtoMajor == 1 && r.ProtoMinor == 0 {
 		proto = Version10
 	}
+	var remoteAddr string
+	if r.RemoteAddr.IsValid() {
+		remoteAddr = r.RemoteAddr.String()
+	}
 	hr := (&http.Request{
 		Method:        r.Method,
 		URL:           adapterURL(r),
@@ -64,7 +68,7 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 		ContentLength: r.ContentLength,
 		Host:          adapterHost(r),
 		RequestURI:    string(r.URI.Raw),
-		RemoteAddr:    r.RemoteAddr.String(),
+		RemoteAddr:    remoteAddr,
 		TLS:           r.TLS(),
 	}).WithContext(r.Context())
 	r.Header.Range(func(key, value []byte) bool {
@@ -170,12 +174,13 @@ func (a *httpRWAdapter) WriteHeader(code int) {
 		return
 	}
 	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
-		// An interim 1xx: snapshot the current headers, send it, then clear the
-		// native header so the final response starts fresh. The adapter stays
-		// open for the final status.
+		// An interim 1xx: snapshot the current headers, send it, then drop only
+		// the headers added by this interim copy so any outer middleware headers
+		// remain intact for the final response.
+		baseLen := len(a.w.Header().kv)
 		a.copyHeaders()
 		a.w.WriteHeader(code)
-		a.w.Header().reset()
+		a.w.Header().kv = a.w.Header().kv[:baseLen]
 		return
 	}
 	a.wroteHeader = true
@@ -230,8 +235,15 @@ func (a *httpRWAdapter) SetReadDeadline(deadline time.Time) error {
 }
 
 func responseWriterOf(w ResponseWriter) *responseWriter {
-	if rw, ok := w.(*responseWriter); ok {
-		return rw
+	for w != nil {
+		if rw, ok := w.(*responseWriter); ok {
+			return rw
+		}
+		u, ok := w.(interface{ Unwrap() ResponseWriter })
+		if !ok {
+			return nil
+		}
+		w = u.Unwrap()
 	}
 	return nil
 }

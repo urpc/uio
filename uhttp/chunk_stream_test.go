@@ -151,6 +151,9 @@ func chunkOracle(buf []byte, maxTrailer int) (end int, ok bool) {
 		}
 		line := buf[off : off+i]
 		if ext := bytes.IndexByte(line, ';'); ext >= 0 {
+			if !validChunkExt(line[ext+1:]) {
+				return 0, false
+			}
 			line = line[:ext]
 		}
 		size, valid := parseHex(line)

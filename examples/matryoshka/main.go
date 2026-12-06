@@ -106,9 +106,12 @@ func answer(c uio.Conn) error {
 	if c.InboundBuffered() < len("hello") {
 		return nil // a piece of the request still on its way up
 	}
-	request := append([]byte(nil), c.PeekChunk()[:len("hello")]...)
-	_, _ = c.Discard(len("hello"))
-	_, err := c.Write(append(request, " world!"...))
+	var buf [len("hello")]byte
+	n, err := c.Read(buf[:])
+	if err != nil {
+		return err
+	}
+	_, err = c.Write(append(buf[:n], " world!"...))
 	return err
 }
 
@@ -116,11 +119,15 @@ func answer(c uio.Conn) error {
 // comes back, so one buffered send needs no non-blocking dance.
 func collect(reply chan<- string) func(c uio.Conn) error {
 	return func(c uio.Conn) error {
-		received := append([]byte(nil), c.PeekChunk()...)
-		_, _ = c.Discard(len(received))
-		if len(received) >= len("hello world!") {
-			reply <- string(received)
+		if c.InboundBuffered() < len("hello world!") {
+			return nil
 		}
+		var buf [len("hello world!")]byte
+		n, err := c.Read(buf[:])
+		if err != nil {
+			return err
+		}
+		reply <- string(buf[:n])
 		return nil
 	}
 }

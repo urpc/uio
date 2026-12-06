@@ -104,7 +104,12 @@ func runRelay() {
 			sess.Store(s)
 		}
 	}()
-	go func() { _ = users.Serve("tcp://" + *listen) }()
+	go func() {
+		if err := users.Serve("tcp://" + *listen); err != nil {
+			fmt.Println("relay user listener exited:", err)
+			_ = srv.Close(err)
+		}
+	}()
 
 	fmt.Printf("umux-tunnel relay: users on %s, transports on %s\n", *listen, *transport)
 	// Serve the transport listener on the main goroutine: the relay runs

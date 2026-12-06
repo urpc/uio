@@ -59,6 +59,7 @@ type ownedWaiter struct {
 
 type writeGate struct {
 	raw           uio.Conn
+	ctrl          *writecontrol.Control
 	outboundLimit int // transport's static MaxOutboundBuffered (0 = unlimited/dynamic)
 	wmu           sync.Mutex
 	waiters       atomic.Int32
@@ -89,9 +90,29 @@ func (g *writeGate) bind(raw uio.Conn) bool {
 		return false
 	}
 	g.raw = raw
+	g.ctrl = ctrl
 	g.outboundLimit = ctrl.OutboundLimit()
 	ctrl.Watch(func(int) { g.signal() })
 	return true
+}
+
+// writeEnding reports whether raw's write half has ended or raw is closing/closed,
+// using writecontrol's off-turn-safe query so callers never race with turn-owned
+// inbound state read by Conn.State().
+func (g *writeGate) writeEnding() bool {
+	if g.ctrl.HasState() {
+		return g.ctrl.WriteClosed()
+	}
+	return g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0
+}
+
+// rawClosed reports whether raw has finished closing without reading turn-owned
+// inbound state on built-in connections.
+func rawClosed(raw uio.Conn) bool {
+	if ctrl := writecontrol.ControlOf(raw); ctrl.HasState() {
+		return ctrl.Closed()
+	}
+	return raw.State()&uio.StateClosed != 0
 }
 
 func (g *writeGate) signal() {
@@ -220,7 +241,7 @@ func (g *writeGate) writeLocked(p []byte) (int, error) {
 		if !errors.Is(err, uio.ErrOutboundOverflow) {
 			return written, err
 		}
-		if g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0 {
+		if g.writeEnding() {
 			return written, err
 		}
 		if n > 0 {
@@ -287,7 +308,7 @@ func (g *writeGate) waitRoom(n int, mustWait bool, waitSeq uint64) error {
 			return nil
 		case !mustWait && g.raw.OutboundBuffered()+n <= writeWindow:
 			return nil
-		case g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0:
+		case g.writeEnding():
 			return nil
 		}
 		if !waiting {
@@ -455,7 +476,7 @@ func (g *writeGate) writeOwnedContext(ctx context.Context, buf *uio.Buffer) (int
 			// parked writers with the transport's close error even if buffered
 			// bytes remain ahead of a stalled peer.
 			buffered := g.raw.OutboundBuffered()
-			writeEnding := g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0
+			writeEnding := g.writeEnding()
 			if buffered == 0 || buffered+n <= limit || writeEnding {
 				written, err := g.raw.WriteOwned(buf)
 				if err == nil {
@@ -465,7 +486,7 @@ func (g *writeGate) writeOwnedContext(ctx context.Context, buf *uio.Buffer) (int
 					// raw.WriteOwned already consumed buf on non-overflow errors.
 					return written, err
 				}
-				if writeEnding || g.raw.State()&(uio.StateWriteEnded|uio.StateClosing|uio.StateClosed) != 0 {
+				if writeEnding || g.writeEnding() {
 					// Defensive: e.g. a stream aborted with ErrOutboundOverflow.
 					uio.ReleaseBuffer(buf)
 					return 0, err

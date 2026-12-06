@@ -155,10 +155,12 @@ type Events struct {
 	// treat overflow as overload — defer, drop, or close — and bound the
 	// receive side with MaxInboundBuffered. Zero disables the limit.
 	//
-	// A file range SendFile queues on a native connection holds no memory: it
-	// is admitted whole while the queue is under the limit, and counts toward
-	// it until sent. A range of 16 KiB or less, and every SendFile on the
-	// backends without sendfile(2), is read into memory instead.
+	// A regular file range SendFile queues holds O(1) memory across native,
+	// layered, and stdio connections: it is admitted whole while the queue is
+	// under the limit and counts toward it until sent (via sendfile(2) on plain
+	// native sockets, or streamed in pooled 32 KiB chunks otherwise). Only
+	// short ranges (<= 16 KiB) and unsized non-regular files are read into
+	// memory up front.
 	//
 	// With layers installed it bounds what the Handler writes: a write is
 	// refused before it enters the top layer when the queue below has no room

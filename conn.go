@@ -54,20 +54,20 @@ type Lower interface {
 	SetUserdata(value any)
 
 	// SetDeadline sets deadline for both read and write.
-	// If it is time.Zero, SetDeadline will clear the deadlines.
+	// A zero time.Time clears both deadlines.
 	SetDeadline(t time.Time) error
 
 	// SetReadDeadline sets the deadline for future Read calls.
 	// When the user doesn't update the deadline and the deadline exceeds,
 	// the connection will be closed.
-	// If it is time.Zero, SetReadDeadline will clear the deadline.
+	// A zero time.Time clears the read deadline.
 	SetReadDeadline(t time.Time) error
 
 	// SetWriteDeadline sets the deadline for future data writing; a deadline
 	// that passes closes the connection, as SetReadDeadline's does, whether
 	// or not a write is in flight: a callback cannot be interrupted, so the
 	// bound is the connection's on every backend.
-	// If it is time.Zero, SetWriteDeadline will clear the deadline.
+	// A zero time.Time clears the write deadline.
 	SetWriteDeadline(t time.Time) error
 
 	// Peek returns the next len(b) bytes without advancing the inbound buffer.
@@ -347,10 +347,18 @@ func SocketOf(c Lower) (SocketConn, bool) {
 var ErrUnsupported = readcontrol.ErrUnsupported
 
 var (
+	// ErrOutboundOverflow reports a write refused because it would push
+	// accepted but unsent bytes past Events.MaxOutboundBuffered.
 	ErrOutboundOverflow = errors.New("uio: outbound buffer limit exceeded")
-	ErrInboundOverflow  = errors.New("uio: inbound buffer limit exceeded")
-	ErrUnflushedData    = errors.New("uio: connection closed with unflushed data")
-	ErrDialOnEventLoop  = errors.New("uio: Dial cannot run on an event loop")
+	// ErrInboundOverflow reports an inbound buffer that exceeded its configured
+	// limit without a read-pause fallback.
+	ErrInboundOverflow = errors.New("uio: inbound buffer limit exceeded")
+	// ErrUnflushedData reports that a connection closed with accepted outbound
+	// bytes still unsent; unwrap via UnflushedError for the remaining byte count.
+	ErrUnflushedData = errors.New("uio: connection closed with unflushed data")
+	// ErrDialOnEventLoop reports Dial, DialPeer, or layered Adopt called from
+	// an event loop or connection turn goroutine.
+	ErrDialOnEventLoop = errors.New("uio: Dial cannot run on an event loop")
 	// ErrFirstTurnRefused reports an Executor that declined to run a dialed
 	// or adopted connection's first turn, so the connection closed without
 	// ever calling back.

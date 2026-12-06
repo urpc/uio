@@ -1,3 +1,19 @@
+/*
+ * Copyright 2024 the urpc project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 // Package utls runs TLS as a protocol layer over a UIO transport, with
 // crypto/tls doing the cryptography.
 //
@@ -21,12 +37,10 @@
 // bytes the round read; a record that arrives across several rounds stays
 // cut in crypto/tls's buffer until it is whole.
 //
-// A record carries up to 16 KiB, so a transport whose reads are smaller
-// carries every record through several rounds: set Events.ReadBufferSize to
-// at least a record. 16 KiB reads — the cadence crypto/tls runs at — move a
-// bulk transfer about 1.4× the 4 KiB default's, ahead of crypto/tls on the
-// same wire; 64 KiB reads measured 1.4–1.8× the default and fastest on both
-// hosts we ran.
+// Size the transport's reads to the record: a TLS record carries up to 16 KiB,
+// so a socket read smaller than that splits one record across several rounds,
+// each costing a syscall. Set [uio.Events.ReadBufferSize] to at least 16 KiB
+// (or 64 KiB for bulk transfers) instead of the 4 KiB default.
 //
 // The handshake is bounded by the layer's own timer, whose expiry closes the
 // connection. A connection opens
@@ -51,13 +65,8 @@
 // their own do not — the client falls back to a full handshake, which is
 // slower, not an error. Share one Config across every Events a process serves
 // through, and install the same ticket keys with
-// [tls.Config.SetSessionTicketKeys] on every process that shares an address.
-//
-// Size the transport's reads to the record: a TLS record carries up to 16 KiB,
-// and a socket read smaller than that splits one record across several rounds,
-// each costing a syscall. On UIO that is [uio.Events.ReadBufferSize], whose
-// default of 4 KiB turns one 16 KiB record into four reads; a transfer reads
-// about twice as fast with 16 KiB and about half again as fast with 64 KiB.
+// [crypto/tls.Config.SetSessionTicketKeys] on every process that shares an
+// address.
 package utls
 
 import (
@@ -190,9 +199,9 @@ func ServerLayer(opts LayerOptions) uio.Layer {
 }
 
 // ClientLayer runs the client side of TLS as a [uio.Layer], for a dial: it
-// needs ServerName, or InsecureSkipVerify, as crypto/tls.Client does. One
-// layer dials one connection at a time; its options are shared by every
-// connection through it.
+// needs ServerName, or InsecureSkipVerify, as crypto/tls.Client does. The
+// returned layer is immutable and its options are shared safely across
+// concurrent dials.
 func ClientLayer(opts LayerOptions) uio.Layer {
 	return newLayer(opts, true)
 }

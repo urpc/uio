@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-// Package middleware provides composable HTTP/1.1 middleware for [uhttp].
+// Package middleware provides composable HTTP/1.1 middleware for
+// [github.com/urpc/uio/uhttp].
 //
 // Every middleware is built strictly over the public [uhttp.Handler],
 // [uhttp.Request], and [uhttp.ResponseWriter] interfaces, with precompiled

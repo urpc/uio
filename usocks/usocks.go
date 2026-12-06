@@ -99,8 +99,8 @@ type Limiter interface {
 	Admit(ctx context.Context, req *Request) (release func(), err error)
 }
 
-// Options configures a Server and its handshake layer. The zero value is a
-// no-auth, allow-all, unlimited CONNECT proxy with default timeouts.
+// Options configures a Server. The zero value is a no-auth, allow-all,
+// unlimited SOCKS5 proxy (CONNECT and UDP ASSOCIATE) with default timeouts.
 type Options struct {
 	Authenticator        Authenticator
 	Policy               Policy
@@ -185,8 +185,6 @@ var (
 	errAuthVersion       = errors.New("usocks: bad auth subnegotiation version")
 	errAuthUsername      = errors.New("usocks: empty auth username")
 	errHandshakeTooLarge = errors.New("usocks: handshake too large")
-	errHandshakeTimeout  = errors.New("usocks: handshake timed out")
-	errAuthFailed        = errors.New("usocks: authentication failed")
 )
 
 // selectMethod picks the method the client offers. With an Authenticator

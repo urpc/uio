@@ -101,6 +101,9 @@ func (conn *fdConn) writevUDP(vec [][]byte) (int, error) {
 // other goroutines share the socket and its destination address, so every
 // send holds the descriptor owner's submitMu.
 func (conn *fdConn) sendUDPOnLoop(data []byte) (written int, err error) {
+	if limit := conn.payloadLimit(); limit > 0 && len(data) > limit {
+		return 0, conn.errOutboundOverflow()
+	}
 	owner := conn.descriptorOwner()
 	owner.submitMu.Lock()
 	gate, open := conn.enterDescriptor()

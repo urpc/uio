@@ -46,6 +46,8 @@ type LogEntry struct {
 }
 
 // LoggerConfig configures the [LoggerWith] middleware.
+// Place [RequestID] before [Logger] in [Chain] so LogEntry.RequestID is
+// populated; unhandled downstream panics skip Output.
 type LoggerConfig struct {
 	// Output receives one LogEntry after each non-skipped request completes.
 	// When nil, entries are emitted via slog.Default().Info.
@@ -86,20 +88,23 @@ func LoggerWith(cfg LoggerConfig) Middleware {
 			start := time.Now()
 			completed := false
 			defer func() {
-				status := lw.rw.Status()
-				if status == 0 && !lw.hijacked && completed {
-					status = uhttp.StatusOK
-				}
-				entry := LogEntry{
-					Method:       r.Method,
-					Path:         bytesToString(r.URI.Path),
-					RawQuery:     bytesToString(r.URI.RawQuery),
-					RemoteAddr:   r.RemoteAddr,
-					RequestID:    GetRequestID(r.Context()),
-					Status:       status,
-					BytesWritten: lw.written,
-					Duration:     time.Since(start),
-					Hijacked:     lw.hijacked,
+				var entry LogEntry
+				if completed {
+					status := lw.rw.Status()
+					if status == 0 && !lw.hijacked {
+						status = uhttp.StatusOK
+					}
+					entry = LogEntry{
+						Method:       r.Method,
+						Path:         bytesToString(r.URI.Path),
+						RawQuery:     bytesToString(r.URI.RawQuery),
+						RemoteAddr:   r.RemoteAddr,
+						RequestID:    GetRequestID(r.Context()),
+						Status:       status,
+						BytesWritten: lw.written,
+						Duration:     time.Since(start),
+						Hijacked:     lw.hijacked,
+					}
 				}
 				lw.rw = nil
 				logWriterPool.Put(lw)
@@ -114,13 +119,17 @@ func LoggerWith(cfg LoggerConfig) Middleware {
 }
 
 func defaultLogOutput(e LogEntry) {
+	var remote string
+	if e.RemoteAddr.IsValid() {
+		remote = e.RemoteAddr.String()
+	}
 	slog.Default().Info("http request",
 		"method", e.Method,
 		"path", e.Path,
 		"status", e.Status,
 		"bytes", e.BytesWritten,
 		"duration", e.Duration,
-		"remote", e.RemoteAddr.String(),
+		"remote", remote,
 		"request_id", e.RequestID,
 	)
 }

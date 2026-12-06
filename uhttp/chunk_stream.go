@@ -57,13 +57,15 @@ func (d *chunkStream) feed(conn uio.Conn, body *streamBody) (progressed, full bo
 				return
 			}
 			name := raw
+			extValid := true
 			if ext := bytes.IndexByte(name, ';'); ext >= 0 {
+				extValid = validChunkExt(raw[ext+1:])
 				name = name[:ext]
 			}
 			size, valid := parseHex(name)
 			_, _ = conn.Discard(len(raw) + 2)
 			progressed = true
-			if !valid {
+			if !extValid || !valid {
 				d.err = ErrChunked
 				return
 			}
@@ -162,6 +164,18 @@ func (d *chunkStream) feed(conn uio.Conn, body *streamBody) (progressed, full bo
 		}
 	}
 	return
+}
+
+// validChunkExt rejects bare CR/LF and control characters in chunk extensions
+// (RFC 9112 §7.1.1) to prevent request smuggling via proxies that split chunk
+// lines on bare LF.
+func validChunkExt(ext []byte) bool {
+	for _, b := range ext {
+		if (b < 0x20 && b != '\t') || b == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // line returns the next CRLF-terminated line without its terminator, gathering

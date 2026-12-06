@@ -79,7 +79,9 @@ func main() {
 	// Sample peak resource usage while the load runs.
 	peak := newPeak()
 	sampleStop := make(chan struct{})
+	sampleDone := make(chan struct{})
 	go func() {
+		defer close(sampleDone)
 		t := time.NewTicker(200 * time.Millisecond)
 		defer t.Stop()
 		for {
@@ -96,9 +98,10 @@ func main() {
 	if *n > 0 && *ramp > 0 {
 		perConnDelay = *ramp / time.Duration(*n)
 	}
+	srcIPs := max(*srcips, 1)
 	for i := 0; i < *n; i++ {
 		wg.Add(1)
-		localIP := fmt.Sprintf("127.0.0.%d", 1+i%*srcips)
+		localIP := fmt.Sprintf("127.0.0.%d", 1+i%srcIPs)
 		go func() {
 			defer wg.Done()
 			if err := runSession(proxyAddr, targetAddr, localIP, *msgSize, *deadline, *plain, stop, &ops, &setupDone, &dialFail, &handshakeFail, &trafficFail, &portExhausted, lat); err != nil {
@@ -129,14 +132,16 @@ func main() {
 	close(stop)
 	wg.Wait()
 	close(sampleStop)
+	<-sampleDone
 	peak.sample()
 
 	elapsed := *duration
 	totalOps := ops.Load() - opsBaseline
 	p50, p99 := lat.percentiles()
+	peakRSS, peakFD, peakGoroutines := peak.snapshot()
 	fmt.Printf("steady traffic: %d ops in %s = %.0f ops/s, traffic-errors=%d\n", totalOps, elapsed, float64(totalOps)/elapsed.Seconds(), trafficFail.Load())
 	fmt.Printf("latency: p50=%s p99=%s\n", p50.Round(time.Microsecond), p99.Round(time.Microsecond))
-	fmt.Printf("peak: rss=%s fd=%d goroutines=%d\n", peak.rss(), peak.fd, peak.goroutines)
+	fmt.Printf("peak: rss=%s fd=%d goroutines=%d\n", peakRSS, peakFD, peakGoroutines)
 	fmt.Printf("proxy stats: %s\n", srv.stats())
 
 	// Leak check: after every session closed and both servers stopped,
@@ -373,10 +378,10 @@ func (p *peak) sample() {
 	p.mu.Unlock()
 }
 
-func (p *peak) rss() string {
+func (p *peak) snapshot() (string, int, int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return humanBytes(p.rssBytes)
+	return humanBytes(p.rssBytes), p.fd, p.goroutines
 }
 
 func fdCount() int {

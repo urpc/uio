@@ -173,8 +173,6 @@ func (c *conn) establish(conv uint32) {
 	c.arm(0)
 }
 
-// output stages encoded segments and coalesces adjacent pieces that fit inside
-// one MTU datagram so control frames (ACK, WINS) and small writes share a
 // maxStagedDatagrams bounds one UDP flush batch to 40 datagrams (~56 KiB at
 // 1400B MTU) so each batch fits within one 64 KiB Linux UDP_SEGMENT (GSO)
 // super-datagram and within one pooled 64 KiB staging buffer.
@@ -246,7 +244,7 @@ func (c *conn) sendBatch() {
 	}
 	_, err := c.ctx.Lower().Writev(c.outVec)
 	c.releaseStaging()
-	if err != nil && !(!errors.Is(err, net.ErrClosed) && !errors.Is(err, io.ErrClosedPipe)) {
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
 		c.fatal(err)
 	}
 }

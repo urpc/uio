@@ -136,9 +136,9 @@ var errSegmentTooLarge = errors.New("ukcp: segment larger than the engine can ho
 // The zero value runs the Fast profile {false, 30ms, 2, 1}.
 type Options struct {
 	// MTU is the largest segment, header included. The engine's buffers hold
-	// 1500, so 24..1500; the default is 1400. It must not exceed the Events'
-	// ReadBufferSize (4 KiB by default) — on both ends: a segment from the
-	// peer must fit this end's read buffer too.
+	// 1500 and the header takes 24 bytes, so 25..1500; the default is 1400. It
+	// must not exceed the Events' ReadBufferSize (4 KiB by default) — on both
+	// ends: a segment from the peer must fit this end's read buffer too.
 	MTU int
 
 	// SendWindow and RecvWindow are the windows, in segments: how much a
@@ -154,8 +154,9 @@ type Options struct {
 
 	// Interval is the flush cadence: the engine's clock for retransmissions
 	// and window probes. Data never waits for it — a write and every read
-	// flush at once — so it only paces the engine's background work. The
-	// engine clamps it to 10ms..5s; zero takes the Fast profile's 30ms.
+	// flush at once — so it only paces the engine's background work. Values
+	// outside 10ms..5s are rejected with ErrInvalidOptions; zero takes the
+	// Fast profile's 30ms.
 	Interval time.Duration
 
 	// Resend is the fast-retransmit threshold: how many later segments must
@@ -284,5 +285,5 @@ func ServerLayer(opts LayerOptions) uio.Layer { return newLayer(opts, false) }
 // ClientLayer runs the client side of KCP as a [uio.Layer]: it opens the
 // layers above at once with a conversation id of its own, and the dial does
 // not wait for the peer — the first segments retransmit until it answers.
-// One layer dials one peer.
+// The returned layer is immutable and safe to share across concurrent dials.
 func ClientLayer(opts LayerOptions) uio.Layer { return newLayer(opts, true) }

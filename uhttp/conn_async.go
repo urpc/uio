@@ -338,18 +338,20 @@ func (a *asyncState) run() {
 			// Shutdown raced with idle.Store(true): force Wake so finalizeAsync
 			// closes the connection even if Shutdown already scanned registry.
 			hc.idle.Store(false)
-		} else if a.phase.CompareAndSwap(asyncRunning, asyncDone) {
-			// After publishing asyncDone, touch only locals (hc): the turn may
-			// immediately finalize and reuse a. Dekker check against onTimer
-			// clearing wakeArmedDue (and against a standing timer later than
-			// our idle deadline, e.g. IdleTimeout < HeaderTimeout).
+		} else if conn := hc.conn; a.phase.CompareAndSwap(asyncRunning, asyncDone) {
+			// After publishing asyncDone, touch only locals (hc, conn): the turn
+			// may immediately finalize and reuse a, and once workerActive drops
+			// to 0 a concurrent onClose may recycle hc into connPool. Dekker
+			// check against onTimer clearing wakeArmedDue (and against a
+			// standing timer later than our idle deadline, e.g. IdleTimeout <
+			// HeaderTimeout).
 			needTimerWake := due != 0 && (hc.wakeArmedDue.Load() == 0 || hc.wakeArmedDue.Load() > due)
 			// Release workerActive before any Wake so onClose sees 0 and can
 			// recycle hc into connPool without leaving it to GC.
 			finished = true
 			hc.workerActive.Add(-1)
 			if needTimerWake {
-				_ = hc.conn.Wake()
+				_ = conn.Wake()
 			}
 			return
 		} else {

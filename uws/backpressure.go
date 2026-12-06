@@ -24,10 +24,8 @@ import (
 	"github.com/urpc/uio/internal/readcontrol"
 )
 
-const readPauseExternal uint32 = 1
-
 // connReadPauses holds this connection's application read pause on the
-// transport. The mutex orders transitions and its mirror bit in Conn.readPaused
+// transport. The mutex orders transitions and its mirror bit in stateReadPaused
 // against a local Close; it covers no protocol callback and no socket I/O.
 type connReadPauses struct {
 	mu       sync.Mutex
@@ -127,16 +125,6 @@ func readControlError(err error) error {
 	return err
 }
 
-// OutboundBuffered returns accepted bytes still waiting in this connection's
-// WebSocket write batch and the transport below it. It includes frame headers
-// and, over TLS or other layers, what those layers hold and add. Bytes already
-// written to the socket's kernel buffer are not included.
-//
-// This is a concurrent observation, not a write reservation: a handoff can
-// briefly count bytes in both the batch and transport. MaxOutboundBuffered
-// remains the hard admission limit. The method takes no write lock and is
-// safe from any goroutine, including TrafficObserver.OnBytesWritten. An unattached
-// connection reports zero.
 func (c *Conn) batchHandoffActive() bool {
 	if metadata := c.metadata.Load(); metadata != nil {
 		return metadata.batchHandoff.Load() < 0
@@ -144,6 +132,16 @@ func (c *Conn) batchHandoffActive() bool {
 	return false
 }
 
+// OutboundBuffered returns accepted bytes still waiting in this connection's
+// WebSocket write batch and the transport below it. It includes frame headers
+// and, over TLS or other layers, what those layers hold and add. Bytes already
+// written to the socket's kernel buffer are not included.
+//
+// This is a concurrent observation, not a write reservation: a handoff can
+// briefly count bytes in both the batch and transport. MaxOutboundBuffered
+// remains the hard admission limit. The method never blocks on the write lock
+// and is safe from any goroutine, including TrafficObserver.OnBytesWritten. An
+// unattached connection reports zero.
 func (c *Conn) OutboundBuffered() int {
 	if c == nil || c.raw == nil {
 		return 0

@@ -273,9 +273,7 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 			upgradeReject(raw, err)
 			return nil, err
 		}
-		if request.RemoteAddr == "" {
-			request.RemoteAddr = raw.RemoteAddr().String()
-		}
+		populateHTTPRequest(raw, request)
 		parsed.HTTP = request
 		if userdata, err = authorize(request); err != nil {
 			config.stats.noteRejectedUpgrade()
@@ -306,7 +304,13 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 		return nil, err
 	}
 	raw.SetUserdata(&upgradeDriver{s: s, c: conn})
-	if raw.State()&uio.StateClosed != 0 {
+	rawClosed := false
+	if st, ok := writecontrol.StateOf(raw); ok {
+		rawClosed = st&writecontrol.StateClosed != 0
+	} else {
+		rawClosed = raw.State()&uio.StateClosed != 0
+	}
+	if rawClosed {
 		// Peer closed between Flush(101)/OnOpen and driver handoff: the owning
 		// server's OnClose saw the previous userdata instead of upgradeDriver.
 		s.closeConn(conn, net.ErrClosed)

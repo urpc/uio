@@ -179,8 +179,10 @@ func (s *Session) Closed() bool {
 }
 
 // Close sends a GoAway, then closes the transport; every stream closes with
-// cause. It is idempotent.
+// cause. A nil cause closes the transport gracefully so the queued GoAway
+// drains; a non-nil cause aborts with cause. It is idempotent.
 func (s *Session) Close(cause error) error {
+	graceful := cause == nil
 	if cause == nil {
 		cause = ErrClosed
 	}
@@ -202,7 +204,7 @@ func (s *Session) Close(cause error) error {
 		_ = s.conn.Abort(err)
 		return nil
 	}
-	if cause == nil {
+	if graceful {
 		return s.conn.Close()
 	}
 	return s.conn.Abort(cause)

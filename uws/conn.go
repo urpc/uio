@@ -328,16 +328,21 @@ func (state *handshakeState) requestSlot() *handshake.Request {
 	return new(handshake.Request)
 }
 
-// recycle returns a pooled handshake its connection no longer publishes. A
-// goroutine that loaded it before then — a handshake deadline, or a
-// Conn.Request racing OnOpen's return — takes mu and finds its connection's
-// handshake gone, and reads nothing else; mu itself is never reset.
+// recycle retires a handshake its connection no longer publishes. A goroutine
+// that loaded it before then — a handshake deadline, or a Conn.Request racing
+// OnOpen's return — takes mu and finds its connection's handshake gone, and
+// reads nothing else; mu itself is never reset. Acquiring mu even for
+// non-pooled UpgradeConn states forms a barrier so borrowed head bytes stay
+// alive until any concurrent BuildHTTP finishes.
 func (state *handshakeState) recycle() {
+	state.mu.Lock()
 	if !state.pooled {
+		state.upgrade = nil
+		state.request = nil
+		state.mu.Unlock()
 		return
 	}
 	h := (*serverHandshake)(unsafe.Pointer(state))
-	state.mu.Lock()
 	data := state.data[:0]
 	if cap(data) > maxPooledHandshakeData {
 		data = nil
@@ -412,6 +417,23 @@ func (c *Conn) Request() *http.Request {
 	return c.handshakeHTTPRequest(c.handshake.Load())
 }
 
+func populateHTTPRequest(raw uio.Lower, request *http.Request) {
+	if raw == nil || request == nil {
+		return
+	}
+	if request.RemoteAddr == "" {
+		if addr := raw.RemoteAddr(); addr != nil {
+			request.RemoteAddr = addr.String()
+		}
+	}
+	if request.TLS == nil {
+		if layer, ok := uio.FindLayer[interface{ State() tls.ConnectionState }](raw); ok {
+			state := layer.State()
+			request.TLS = &state
+		}
+	}
+}
+
 func (c *Conn) handshakeHTTPRequest(state *handshakeState) *http.Request {
 	if state == nil {
 		return nil
@@ -427,9 +449,7 @@ func (c *Conn) handshakeHTTPRequest(state *handshakeState) *http.Request {
 			// unset; build it lazily only if OnOpen asks for Request(), and
 			// notifyOpen still releases state immediately when OnOpen returns.
 			if request, err := state.upgrade.request.BuildHTTP(); err == nil {
-				if request.RemoteAddr == "" && c.raw != nil && c.raw.RemoteAddr() != nil {
-					request.RemoteAddr = c.raw.RemoteAddr().String()
-				}
+				populateHTTPRequest(c.raw, request)
 				state.upgrade.request.HTTP = request
 			}
 		}
@@ -442,6 +462,7 @@ func (c *Conn) handshakeHTTPRequest(state *handshakeState) *http.Request {
 		// The native path parsed the request without net/http; build it from
 		// the retained header block only when a handler asks for it.
 		if request, err := state.request.BuildHTTP(); err == nil {
+			populateHTTPRequest(c.raw, request)
 			state.request.HTTP = request
 		}
 	}

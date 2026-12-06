@@ -69,7 +69,14 @@ func main() {
 			Read: func(c uio.Conn) error { _, err := c.WriteTo(c); return err },
 		},
 	}
-	log.Fatal(ev.Serve("udp://:9000", uio.WithLayers(ukcp.ServerLayer(ukcp.Options{}))))
+	ev.Hooks = uio.FuncHandler{
+		Start: func(e *uio.Events) {
+			if _, err := e.Listen("udp://:9000", uio.WithLayers(ukcp.ServerLayer(ukcp.Options{}))); err != nil {
+				log.Fatal(err)
+			}
+		},
+	}
+	log.Fatal(ev.Serve())
 }
 ```
 
@@ -88,7 +95,7 @@ _, _ = conn.Write([]byte("hello"))
 ```
 
 A dial returns once the session exists; its stream reaches you through
-`Events.Handler`'s `OnRead` (or through `uio.NewBlockingConn(conn)`), and the
+`Events.Handler`'s `OnRead` (or through [`blockio.Wrap`](../blockio/README.md)), and the
 returned `uio.Conn` is for writing, closing, deadlines and addressing. A client
 needs no acknowledgement to open: the first segments retransmit until the peer
 answers.
@@ -119,7 +126,7 @@ what a session would refuse.
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `MTU` | 1400 | Largest segment, header included (24..1500). Must not exceed the Events' `ReadBufferSize` — on both ends, since the peer's segments arrive into this end's read buffer. |
+| `MTU` | 1400 | Largest segment, header included (25..1500). Must not exceed the Events' `ReadBufferSize` — on both ends, since the peer's segments arrive into this end's read buffer. |
 | `SendWindow` / `RecvWindow` | 1024 | Windows in segments, each at most 65535 — the header's window field is a `uint16`. A window times the MTU bounds what a session holds, about 1.4 MiB each way. |
 | `NoDelay` | off | The engine's low-latency RTO mode: a 30 ms floor instead of 100 ms. |
 | `Interval` | 30 ms | The engine's flush cadence, 10 ms to 5 s. Data never waits for it. |
@@ -165,9 +172,10 @@ uio.WithLayers(ukcp.ServerLayer(opts), utls.ServerLayer(utls.LayerOptions{TLSCon
 uio.WithLayers(ukcp.ServerLayer(opts), ukcp.ServerLayer(opts))
 ```
 
-A layered UDP listener refuses `DialPeer` with `uio.ErrUnsupported`: the peer's
-connection belongs to the stack, which only the stack opens, and a socket-level
-connection would bypass every layer.
+A layered UDP listener supports `PacketListener.DialPeer` and `DialPeerContext`
+from off-turn goroutines (such as hole punching): it attaches the configured
+layer chain on the peer's turn and returns the stack's top `uio.Conn` (calling
+it from an event loop or turn returns `uio.ErrDialOnEventLoop`).
 
 ## Session state
 

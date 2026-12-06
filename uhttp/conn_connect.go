@@ -17,7 +17,6 @@
 package uhttp
 
 import (
-	"bytes"
 	"context"
 	"net"
 	"sync/atomic"
@@ -43,7 +42,7 @@ func (hc *httpConn) handleConnect() error {
 	}
 	conn := hc.conn
 	timeout := hc.srv.opts.ConnectTimeout
-	hc.handOver() // the tunnel goroutines own the connection
+	hc.handOver() // the tunnel setup goroutine hands the connection to connectDriver
 	hc.srv.stats.local().totalResponses.Add(1)
 	go func() {
 		ctx := context.Background()
@@ -60,11 +59,6 @@ func (hc *httpConn) handleConnect() error {
 			_ = conn.Close()
 			return
 		}
-		if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
-			_ = targetConn.Close()
-			_ = conn.Close()
-			return
-		}
 		// The relay bridge drives both legs through the userdata handler the
 		// hijacked connection delegates to: native splice where the platform
 		// allows, end-to-end backpressure otherwise. Idle expiry uses each
@@ -78,15 +72,23 @@ func (hc *httpConn) handleConnect() error {
 		}
 		driver.touch()
 
+		// Adopt targetConn before replying 200 Connection Established so an
+		// adoption failure still answers 502 Bad Gateway. Bytes arriving on
+		// targetLeg before Pair wait in Bridge.OnRead until Pair wakes the leg.
 		targetLeg, err := hc.srv.ev.AdoptContext(context.Background(), targetConn, uio.WithUserdata(driver))
 		if err != nil {
 			_ = targetConn.Close()
+			_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 			_ = conn.Close()
 			return
 		}
 		driver.closeBoth = func() {
 			_ = targetLeg.Close()
 			_ = conn.Close()
+		}
+		if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+			driver.closeBoth()
+			return
 		}
 		conn.SetUserdata(driver)
 		if err := driver.Pair(conn, targetLeg); err != nil {
@@ -150,19 +152,28 @@ func (d *connectDriver) OnTimer(c uio.Conn) error {
 }
 
 // validConnectAuthority reports a CONNECT authority-form target: host:port with
-// a numeric port and no userinfo (RFC 9112 §3.2.1).
+// a valid TCP port (1..65535) and no userinfo, path, query, fragment, or
+// control/whitespace characters (RFC 9112 §3.2.1).
 func validConnectAuthority(target string) bool {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil || host == "" || port == "" {
 		return false
 	}
-	if bytes.IndexByte(s2b(host), '@') >= 0 {
-		return false
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f || c == '@' || c == '/' || c == '?' || c == '#' || c == '\\' {
+			return false
+		}
 	}
+	p := 0
 	for i := 0; i < len(port); i++ {
 		if port[i] < '0' || port[i] > '9' {
 			return false
 		}
+		p = p*10 + int(port[i]-'0')
+		if p > 65535 {
+			return false
+		}
 	}
-	return true
+	return p >= 1
 }

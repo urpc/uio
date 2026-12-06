@@ -802,6 +802,13 @@ func (hc *httpConn) awaitNext() {
 	}
 	hc.scheduleWake()
 	hc.idle.Store(true)
+	if hc.srv.shuttingDown.Load() {
+		// Dekker check paired with Shutdown's registry.idle() scan: if Shutdown
+		// ran before idle became true, close immediately rather than stalling
+		// until IdleTimeout.
+		hc.idle.Store(false)
+		_ = hc.conn.Close()
+	}
 }
 
 // replyError writes a minimal Content-Length error response in a single write

@@ -42,7 +42,7 @@ without a goroutine per connection.
 go get github.com/urpc/uio
 ```
 
-uio needs Go 1.25 or newer.
+uio needs Go 1.26 or newer.
 
 ## Quick start
 
@@ -78,7 +78,7 @@ func main() {
 ```
 
 `Serve` accepts several addresses at once, with an optional scheme:
-`":9527"`, `"tcp6://[::1]:9527"`, `"udp://:5353"`, `"unix:///tmp/app.sock"`.
+`":9527"`, `"tcp6://[::1]:9527"`, `"udp://:5353"`, `"unix:///tmp/app.sock"`, `"unixgram:///tmp/dgram.sock"`.
 Once `Serve` is running (`Serve()` with no address for a dial-only client),
 the same `Events` can dial out with `Dial` or `DialContext`, take over an
 established stream `net.Conn` with `Adopt`, or add an address with
@@ -566,16 +566,21 @@ if _, err := c.WriteOwned(buf); err == uio.ErrOutboundOverflow {
 }
 ```
 
+**Zero-copy fan-out (`SharedBuffer`).** Encode a broadcast payload once into an
+immutable `uio.SharedBuffer` (`uio.NewSharedBuffer` or `uio.FreezeBuffer`) and
+send it to every subscriber with `uio.WriteShared(c, sb)` without copying per
+connection.
+
 **Send files with sendfile(2).** `uio.SendFile(c, f, offset, count)` sends a
 file range in order with the connection's other output, on the native
-backend with `sendfile(2)` (Linux, macOS, FreeBSD, DragonFly). A range the
-socket does not take at once is queued as a duplicate descriptor, not as
-memory, so `f` may be closed as soon as the call returns; ranges of 16 KiB or
-less are read into memory instead. A range is admitted whole while the queue
-is under `MaxOutboundBuffered`. Through protocol layers, on the stdio backend
-and on platforms without `sendfile(2)` the range is read into memory, within
-the queue's room or 4 MiB without a limit; a longer range is refused with
-`ErrOutboundOverflow` before anything is queued.
+backend with `sendfile(2)` (Linux, macOS, FreeBSD, DragonFly). A regular file
+range the socket does not take at once is queued as a duplicate descriptor, not
+as memory, so `f` may be closed as soon as the call returns and memory stays
+O(1) — both on plain native sockets and through protocol layers, `stdio`, or
+platforms without `sendfile(2)` (which stream the range lazily in pooled 32 KiB
+chunks). Only short ranges (16 KiB or less) and unsized non-regular files are
+read into memory up front; a range is admitted whole while the queue is under
+`MaxOutboundBuffered`.
 
 ```go
 func onRead(c uio.Conn) error {
@@ -601,6 +606,9 @@ standalone [`blockio`](blockio/README.md) subpackage adapts any stream
 [`Conn.ReadFrom`](blockio/README.md) fast-paths files through `uio.SendFile`,
 and `Conn.Detach` hands a connection back to `ubridge.Bridge` after a blocking
 handshake; see [`examples/blocking`](examples/blocking).
+
+**Runtime telemetry.** `events.Stats()` returns a point-in-time, zero-allocation
+snapshot of active connections, accepted/closed totals, and transport traffic.
 
 ## Rules of the road
 

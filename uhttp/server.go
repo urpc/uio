@@ -234,6 +234,10 @@ func (s *Server) onOpen(c uio.Conn) {
 		s.stats.local().activeConns.Add(1)
 		return
 	}
+	if s.shuttingDown.Load() {
+		_ = c.Close()
+		return
+	}
 	if s.opts.MaxConns > 0 && s.stats.activeCount() >= int64(s.opts.MaxConns) {
 		s.stats.local().rejected.Add(1)
 		_ = c.Close()
@@ -245,6 +249,12 @@ func (s *Server) onOpen(c uio.Conn) {
 	}
 	s.registry.add(hc)
 	s.stats.local().activeConns.Add(1)
+	if s.shuttingDown.Load() {
+		// Dekker check paired with Shutdown's registry.idle() scan so a
+		// connection accepted concurrently with listener close does not stall
+		// Shutdown until HeaderTimeout.
+		_ = c.Close()
+	}
 }
 
 func (s *Server) onRead(c uio.Conn) error {

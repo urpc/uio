@@ -19,8 +19,10 @@ frame reaches you straight from the read buffer.
 - **Standards first.** RFC 6455 framing and close handshake, RFC 7692
   permessage-deflate, and a clean run of the
   [Autobahn test suite](autobahn/README.md).
-- **Three ways in.** A native server that parses the upgrade itself, an
-  `http.Handler` for existing `net/http` servers, and a client.
+- **Four ways in.** A native server that parses the upgrade itself,
+  `Server.UpgradeConn` for handoff from `uhttp` or custom `uio` servers, an
+  `http.Handler` for existing `net/http` servers, and a callback-driven client
+  `Dialer`.
 - **Zero-copy reads.** Frames are unmasked in place, and an unfragmented,
   uncompressed message is handed to `OnMessage` straight from the read buffer.
 - **Send from anywhere.** `SendText`, `SendBinary`, `Send` and `Ping` are safe
@@ -105,47 +107,16 @@ let `Serve` take wss itself with `TLSConfig`.
 A request that arrives before `Serve` has started gets HTTP 500; `Server.Ready`
 closes a channel once the transport is up, so anything that mounts the handler
 programmatically — a proxy that builds it at start-up — can wait on it first.
+To upgrade connections already accepted on `uhttp` (or another `uio` server)
+without hopping loops, hand the hijacked `uio.Conn` and raw head bytes to
+`Server.UpgradeConn(raw, head)`. During `OnOpen` on server connections,
+`Conn.Request()` returns the parsed `*http.Request` (lazily built on native and
+`UpgradeConn` paths, returning `nil` after `OnOpen`).
 
 ## Client
 
-The callback form above suits one handler serving many connections. For a
-single connection used from one place, the pull form returns a ready client
-after the handshake:
-
-```go
-client, err := uws.Dial(ctx, "ws://127.0.0.1:8080/")
-if err != nil {
-	log.Fatal(err)
-}
-defer client.Close(1000, "")
-
-_ = client.SendText("hello")
-for {
-	message, err := client.ReadMessage(ctx)
-	if err != nil {
-		break // a *uws.CloseError once the queued messages ran out
-	}
-	log.Printf("%s", message.Bytes())
-}
-```
-
-`uws.Dial` uses `uws.DefaultDialer`, a default-options dialer that lives as
-long as the process. `Dialer.DialClient` is the same with a configured
-dialer, whose `Options.Handler` must be nil because the client owns the
-callbacks (`uws.NewBlockingConn(conn)` upgrades an open server or client
-`*Conn` inside `OnOpen` or `OnMessage` into the same `*BlockingConn` / `*Client`
-synchronous endpoint, offering `ReadMessage`, zero-alloc `ReadMessageInto`, and
-backpressured `WriteText`/`WriteBinary`/`WriteMessage`/`Flush`). A full message
-queue pauses the connection's reads via `Conn.PauseRead` without blocking event
-turns — TCP flow control then slows the peer — so a client must either keep
-reading or be closed; `Client.Close` stops further intake immediately and
-completes the close handshake, while `ReadMessage` drains messages queued before
-the close and then reports `*uws.CloseError`. With a heartbeat configured, a
-paused client keeps pinging on its non-blocking turns and closes if a Ping goes
-unanswered. Calling blocking methods on an event-loop turn returns
-`ErrBlockingOnTurn`.
-
-The callback form, for one handler serving every connection a dialer makes:
+`Dialer` drives outbound WebSocket connections with the same callback `Handler`
+interface as `Server`:
 
 ```go
 type client struct{}
@@ -200,6 +171,7 @@ are read when `Serve` or `Dial` first starts the transport and never again.
 | `WriteCoalesce` | 4 KiB | Writes smaller than this join the connection's outbound batch instead of taking a send of their own; a negative value turns size-based buffering off. |
 | `ReusePort` | off | Sets `SO_REUSEPORT` on listeners. |
 | `Executor` | uio default | Runs connection and write turns on the native backend; the `stdio` backend does not use it. |
+| `TLSConfig` | nil | Enables `wss://` on a `Server` (server certificates) or `Dialer` (client verification; empty config uses system roots). |
 | `MaxInboundBuffered` | 64 KiB | Transport receive bound, allowing `Conn.PauseRead` to stop socket reads and apply TCP backpressure. |
 | `MaxOutboundBuffered` | off | Hard limit on one connection's queued output from any sender: a send past it returns `ErrBackpressure` and queues nothing. Size it to fit the largest message you send. |
 
@@ -218,6 +190,11 @@ queue nothing, so the caller decides to drop, retry later or close.
 For a relay or an application work queue, `Conn.PauseRead()`,
 `Conn.ResumeRead()` and `Conn.ReadPaused()` provide a concurrency-safe read
 switch across plain TCP, TLS (`wss://`) and layer stacks alike.
+
+**Broadcast & telemetry.** `NewPreparedMessage(msgType, data)` encodes a
+broadcast message once into a shared zero-copy buffer (with lazy one-time
+compression when needed) for fan-out via `Conn.SendPrepared(pm)`. `Server.Stats()`
+and `Dialer.Stats()` return zero-allocation runtime snapshots.
 Pause from `OnMessage` stops before the next frame, including frames in the
 same socket read; an already running callback may finish. The frames wait in
 the transport, which stops reading the socket once `MaxInboundBuffered` is
@@ -302,9 +279,9 @@ Transfer-Encoding, Expect, and `Sec-WebSocket-Key`, `-Version`, `-Protocol`,
 `Authorize` runs after the request passed validation and `CheckOrigin`, on the
 native path and behind `net/http` alike. A `*RejectError` answers with its
 status, header and reason; any other error with 403. The answer is sent before
-the connection closes, and the client gets it as a `*HandshakeError` — in
-`CloseEvent.Err`, or from `DialClient` through `errors.As` — carrying the
-status, the header and the reason. Without TLS the credentials travel in clear
+the connection closes, and the client gets it as a `*HandshakeError` in
+`CloseEvent.Err` (via `errors.As`) — carrying the status, the header and the
+reason. Without TLS the credentials travel in clear
 text: serve wss with `TLSConfig`, whose state `Authorize` sees on `r.TLS` —
 the server name asked for, a client certificate.
 
@@ -375,9 +352,8 @@ For messages, keep to `Server` and `Dialer`.
   and `SendBinary` frame the payload synchronously without copying.
 - **Accepted is not delivered.** A nil error from `SendText`, `SendBinary` or
   `Ping` means the message was queued in order, not that the peer has it.
-  Outbound queues are bounded by `MaxOutboundBuffered`, past which non-blocking
-  sends return `ErrBackpressure` (while `BlockingConn.Write*` suspends off-turn
-  callers until space drains).
+  Outbound queues are bounded by `MaxOutboundBuffered`, past which sends return
+  `ErrBackpressure` without queuing.
 - **State without locks.** The `Handler` callbacks of one connection never
   overlap, so state kept with `SetUserdata` needs no locking from them;
   `TrafficObserver.OnBytesWritten` is the exception, and it must only observe —

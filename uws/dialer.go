@@ -46,9 +46,8 @@ type Dialer struct {
 	// the first Dial returns ErrInvalidOptions.
 	Header http.Header
 	// RequestHeader, when set, returns headers for one dial, given its
-	// userdata — nil for a DialClient, which dials without one; they replace
-	// Header's values of the same name. A header the handshake sets itself
-	// fails that Dial with ErrInvalidOptions.
+	// userdata; they replace Header's values of the same name. A header the
+	// handshake sets itself fails that Dial with ErrInvalidOptions.
 	RequestHeader func(userdata any) http.Header
 
 	startOnce       sync.Once
@@ -86,28 +85,6 @@ func NewDialer(opts Options) *Dialer {
 // is the connection's Userdata in every callback. ctx bounds the TCP
 // connection and the handshake, not the connection after OnOpen.
 func (d *Dialer) Dial(ctx context.Context, addr string, userdata any) error {
-	return d.dialWithHandler(ctx, addr, userdata, nil)
-}
-
-// dialHost is the authority a dial reaches: the URL's host and port, with
-// the scheme's default port — 80 for ws, 443 for wss — when the URL names
-// none. The request's Host header keeps the URL's own authority, where an
-// omitted default port stays omitted.
-func dialHost(target *url.URL) string {
-	if target.Port() != "" {
-		return target.Host
-	}
-	port := "80"
-	if target.Scheme == "wss" {
-		port = "443"
-	}
-	return net.JoinHostPort(target.Hostname(), port)
-}
-
-// dialWithHandler runs Dial's setup; a non-nil handler replaces the dialer's
-// frozen one on this connection only, which is how DialClient installs its
-// internal callbacks.
-func (d *Dialer) dialWithHandler(ctx context.Context, addr string, userdata any, handler Handler) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -155,7 +132,6 @@ func (d *Dialer) dialWithHandler(ctx context.Context, addr string, userdata any,
 		Context:  attemptCtx,
 		cleanup:  cleanupAttempt,
 		userdata: userdata,
-		handler:  handler,
 		key:      key,
 	}
 	setup.conn = d.newClientConn(nil, setup)
@@ -438,13 +414,9 @@ func (d *Dialer) newClientConn(raw uio.Conn, setup *dialSetup) *Conn {
 		opts, _ := d.Options.resolve()
 		config = newDialerConnConfig(opts)
 	}
-	handler := config.handler
-	if setup.handler != nil {
-		handler = setup.handler
-	}
 	conn := &Conn{
 		config:   config,
-		handler:  handler,
+		handler:  config.handler,
 		userData: setup.userdata,
 	}
 	conn.selfBox = conn
@@ -514,12 +486,12 @@ func (d *Dialer) onClose(raw uio.Conn, err error) {
 		}
 		raw.SetUserdata(conn)
 	}
-	conn.releaseReadState()
 	if !conn.isOpened() {
 		conn.stopHandshakeTimer()
 		if !conn.claimClosed() {
 			return
 		}
+		conn.releaseReadState()
 		if conn.config != nil {
 			conn.config.stats.noteHandshakeFailed(conn, false)
 		}
@@ -537,6 +509,7 @@ func (d *Dialer) onClose(raw uio.Conn, err error) {
 	if !conn.claimClosed() {
 		return
 	}
+	conn.releaseReadState()
 	if conn.config != nil {
 		conn.config.stats.noteClosed(conn)
 	}
@@ -551,13 +524,27 @@ func (d *Dialer) onClose(raw uio.Conn, err error) {
 	conn.notifyClose(info)
 }
 
+// dialHost is the authority a dial reaches: the URL's host and port, with
+// the scheme's default port — 80 for ws, 443 for wss — when the URL names
+// none. The request's Host header keeps the URL's own authority, where an
+// omitted default port stays omitted.
+func dialHost(target *url.URL) string {
+	if target.Port() != "" {
+		return target.Host
+	}
+	port := "80"
+	if target.Scheme == "wss" {
+		port = "443"
+	}
+	return net.JoinHostPort(target.Hostname(), port)
+}
+
 // dialSetup bridges synchronous TCP setup and asynchronous WebSocket handshake
 // callbacks. attachOnce prevents Dial and OnOpen races from replacing raw.
 type dialSetup struct {
 	context.Context
 	cleanup    func()
 	userdata   any
-	handler    Handler // overrides the dialer's Handler when non-nil
 	key        string
 	conn       *Conn
 	attachOnce sync.Once

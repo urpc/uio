@@ -35,11 +35,15 @@ func (echoHandler) OnClose(*uws.Conn, uws.CloseEvent) {}
 
 func main() {
 	server := uws.NewServer(uws.Options{Handler: echoHandler{}})
+	serveErr := make(chan error, 1)
 	go func() {
-		if err := server.Serve(); err != nil {
-			log.Fatal(err)
-		}
+		serveErr <- server.Serve()
 	}()
+	select {
+	case <-server.Ready():
+	case err := <-serveErr:
+		log.Fatal(err)
+	}
 
 	http.Handle("/ws", server)
 	log.Fatal(http.ListenAndServe(":8080", nil))

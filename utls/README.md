@@ -100,15 +100,20 @@ back is the top layer's, for writing, closing and addressing, and the
 Handler above reads what arrived:
 
 ```go
-client := &uio.Events{Handler: uio.FuncHandler{
-	Read: func(c uio.Conn) error {
-		chunk := c.PeekChunk()
-		log.Printf("from the peer: %q", chunk)
-		_, err := c.Discard(len(chunk))
-		return err
+started := make(chan struct{})
+client := &uio.Events{
+	Hooks: uio.FuncHandler{Start: func(*uio.Events) { close(started) }},
+	Handler: uio.FuncHandler{
+		Read: func(c uio.Conn) error {
+			chunk := c.PeekChunk()
+			log.Printf("from the peer: %q", chunk)
+			_, err := c.Discard(len(chunk))
+			return err
+		},
 	},
-}}
+}
 go client.Serve()
+<-started
 defer client.Close(nil)
 
 ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -173,9 +178,10 @@ utls.ServerLayer(utls.LayerOptions{
 ```
 
 `LayerOptions.Validate` reports up front what the layer would refuse — a
-missing `TLSConfig`, today; options it refuses fail every connection through
-the layer with `ErrInvalidOptions`. The layer form is the only form: a
-`utls` layer is built only for `uio.WithLayers`.
+missing `TLSConfig`, TLS renegotiation (`Renegotiation != tls.RenegotiateNever`),
+or `MinVersion`/`MaxVersion` below TLS 1.2; options it refuses fail every
+connection through the layer with `ErrInvalidOptions`. The layer form is the
+only form: a `utls` layer is built only for `uio.WithLayers`.
 
 **Size the transport's reads to the record.** A TLS record carries up to
 16 KiB, and a socket read smaller than that splits one record across several
@@ -195,7 +201,7 @@ off the connection from any goroutine:
 state, ok := uio.FindLayer[interface{ State() utls.ConnectionState }](conn)
 if ok {
 	s := state.State()
-	log.Printf("TLS %x, cipher %s, ALPN %q", s.Version, s.CipherSuite, s.NegotiatedProtocol)
+	log.Printf("TLS %x, cipher %s, ALPN %q", s.Version, tls.CipherSuiteName(s.CipherSuite), s.NegotiatedProtocol)
 }
 ```
 

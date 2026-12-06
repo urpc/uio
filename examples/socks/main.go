@@ -15,8 +15,8 @@
  */
 
 // Command socks runs a SOCKS5 proxy server (RFC 1928, RFC 1929) built on uio
-// and ubridge: the usocks handshake layer negotiates and authenticates each
-// client, then ubridge relays it to the requested target with backpressure and
+// and ubridge: usocks.Server negotiates and authenticates each client in its
+// handler, then ubridge relays it to the requested target with backpressure and
 // half-close passthrough.
 //
 // Run it from the examples directory:
@@ -29,7 +29,7 @@
 //	curl --socks5-hostname 127.0.0.1:1080 https://example.com
 //	ssh -D 1080 ...   # or a browser's SOCKS proxy setting
 //
-//	client ── SOCKS5 handshake ──► usocks layer ── CONNECT(target) ──► dial
+//	client ── SOCKS5 handshake ──► usocks handler ── CONNECT(target) ──► dial
 //	client ◄══════════════ ubridge relay (backpressure) ══════════════► target
 //
 // Governance is pluggable: -auth wires a static username/password Authenticator

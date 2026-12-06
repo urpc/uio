@@ -22,7 +22,6 @@ jobs:
           - macos-latest
           - windows-latest
         go:
-          - 1.25.x
           - 1.26.x
           - 1.27.x
 
@@ -59,3 +58,15 @@ jobs:
       - name: Race test stdio transport
         if: runner.os != 'Windows'
         run: go test -race -tags stdio ./...
+
+      - name: Build and vet examples
+        working-directory: examples
+        run: |
+          go mod verify
+          go vet ./...
+          go build ./...
+
+      - name: Build examples stdio transport
+        if: runner.os != 'Windows'
+        working-directory: examples
+        run: go build -tags stdio ./...

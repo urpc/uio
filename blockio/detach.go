@@ -23,7 +23,7 @@ import (
 )
 
 // Detach hands the underlying [uio.Conn] back to a non-blocking consumer — for
-// example [ubridge.Bridge] for a spliced relay after a blocking handshake.
+// example ubridge.Bridge for a spliced relay after a blocking handshake.
 //
 // Detach waits for any in-flight turn copy/Discard or unlocked reader copy to
 // finish, then returns raw together with every unread byte already pulled into

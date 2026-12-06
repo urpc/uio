@@ -78,7 +78,7 @@ func BenchmarkResponseSerialize(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		w.buf = w.buf[:0]
-		w.serializeHead(false, false, false)
+		w.serializeHead(false, false, false, false, false)
 	}
 }
 

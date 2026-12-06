@@ -1,3 +1,19 @@
+/*
+ * Copyright 2024 the urpc project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 // Package writecontrol shares outbound-progress notifications between the
 // transport and protocol packages without adding public factory methods.
 package writecontrol
@@ -64,6 +80,13 @@ type DirectGetter interface {
 	GetDirectSender(source any) DirectSender
 }
 
+// StateGetter is optionally implemented by an Access getter to report
+// off-turn-safe write and lifecycle flags without allocating Control or
+// touching turn-owned inbound buffers.
+type StateGetter interface {
+	GetWriteState(source any) (StateBits, bool)
+}
+
 // Access exposes only a package-private capability. Embedding this zero-sized
 // value first in a connection preserves its layout and lets sibling packages
 // subscribe to outbound progress without adding public methods. The original
@@ -84,6 +107,14 @@ func (Access[T]) directSenderBoundary(source any) DirectSender {
 	return nil
 }
 
+func (Access[T]) writeStateBoundary(source any) (StateBits, bool) {
+	var getter T
+	if sg, ok := any(getter).(StateGetter); ok {
+		return sg.GetWriteState(source)
+	}
+	return 0, false
+}
+
 // ControlOf resolves source's shared write control, or nil if unsupported.
 func ControlOf(source any) *Control {
 	if access, ok := source.(interface{ writeControlBoundary(any) *Control }); ok {
@@ -99,6 +130,15 @@ func DirectSenderOf(source any) DirectSender {
 		return access.directSenderBoundary(source)
 	}
 	return nil
+}
+
+// StateOf reports off-turn-safe write/lifecycle flags for source without
+// allocating a Control or reading turn-owned inbound buffers.
+func StateOf(source any) (StateBits, bool) {
+	if access, ok := source.(interface{ writeStateBoundary(any) (StateBits, bool) }); ok {
+		return access.writeStateBoundary(source)
+	}
+	return 0, false
 }
 
 // Watch registers fn on source's write control and reports whether source

@@ -14,16 +14,13 @@
  * limitations under the License.
  */
 
-// Package uhttp is a production-grade HTTP/1.1 server (RFC 9110/9112) built as
-// a uio.Handler: connections stay plain sockets, requests are parsed and
-// responses serialized on the connection's own turns with no goroutine per
-// request, and the hot path is zero-allocation with zero-copy body paths
-// (SendFile, SharedBuffer).
-//
-// This is the P0 skeleton: a self-contained zero-alloc parser, response
-// framing, keep-alive with in-order pipelining, request-smuggling defenses,
-// limits and timeouts. Client and Layer forms are reserved on the shared
-// engine for later phases.
+// Package uhttp is a high-performance HTTP/1.1 server (RFC 9110/9112) built as
+// a uio.Handler: connections stay plain sockets (with optional utls layering),
+// requests are parsed on the connection's turn and handlers execute
+// asynchronously on Options.Executor with zero-copy body paths (SendFile,
+// SharedBuffer), in-order keep-alive pipelining, request-smuggling defenses,
+// streaming bodies/trailers, protocol upgrades, CONNECT tunneling, and
+// net/http handler adaptation.
 package uhttp
 
 import (
@@ -93,10 +90,8 @@ var (
 	ErrSmuggling         = errors.New("uhttp: ambiguous message framing (possible smuggling)")
 	ErrBodyTooLarge      = errors.New("uhttp: body too large")
 	ErrChunked           = errors.New("uhttp: malformed chunked encoding")
-	ErrExpectationFailed = errors.New("uhttp: unsupported expectation")
-	ErrHeaderTimeout     = errors.New("uhttp: header timeout")
-	ErrBodyTimeout       = errors.New("uhttp: body timeout")
-	ErrIdleTimeout       = errors.New("uhttp: idle timeout")
+	ErrExpectationFailed       = errors.New("uhttp: unsupported expectation")
+	ErrBodyTimeout             = errors.New("uhttp: body timeout")
 	ErrUnsupported             = errors.New("uhttp: unsupported")
 	ErrHTTPVersionNotSupported = errors.New("uhttp: HTTP version not supported")
 	ErrContentLength           = errors.New("uhttp: wrote more than the declared Content-Length")

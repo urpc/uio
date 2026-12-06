@@ -19,6 +19,7 @@ package middleware
 import (
 	"bytes"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -60,9 +61,9 @@ type CompressConfig struct {
 	// ExcludedContentTypes lists Content-Type prefixes (ending in "/") or exact
 	// media types that should not be compressed. When nil, a default set of
 	// already-compressed and streaming types (image/, video/, audio/, font/,
-	// application/gzip, application/zip, application/zstd, application/br,
-	// application/octet-stream, text/event-stream) is used. Pass an empty
-	// non-nil slice ([]string{}) to disable all Content-Type exclusions.
+	// application/gzip, application/x-gzip, application/zip, application/zstd,
+	// application/br, application/octet-stream, text/event-stream) is used. Pass
+	// an empty non-nil slice ([]string{}) to disable all Content-Type exclusions.
 	ExcludedContentTypes []string
 }
 
@@ -303,6 +304,9 @@ func (w *compressResponseWriter) Write(p []byte) (int, error) {
 			return w.rw.Write(p)
 		}
 		if len(w.buf)+len(p) < w.minSize {
+			if w.status == 0 {
+				w.status = uhttp.StatusOK
+			}
 			w.buf = append(w.buf, p...)
 			return len(p), nil
 		}
@@ -357,14 +361,19 @@ func (w *compressResponseWriter) SendFile(file *os.File, offset, count int64) (i
 			return 0, err
 		}
 	}
-	// Stream file range through gzip writer.
+	// Stream file range through gzip writer, matching uio.SendFile semantics:
+	// offset < 0 reads from and advances the current seek position; offset >= 0
+	// reads at that offset without modifying the file's seek offset.
+	if offset < 0 {
+		if count >= 0 {
+			return io.Copy(w.gz, io.LimitReader(file, count))
+		}
+		return io.Copy(w.gz, file)
+	}
 	if count >= 0 {
 		return io.Copy(w.gz, io.NewSectionReader(file, offset, count))
 	}
-	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return 0, err
-	}
-	return io.Copy(w.gz, file)
+	return io.Copy(w.gz, io.NewSectionReader(file, offset, math.MaxInt64-offset))
 }
 
 func (w *compressResponseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
@@ -374,15 +383,13 @@ func (w *compressResponseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) 
 	if w.state == compressPassthrough {
 		return w.rw.WriteShared(sb)
 	}
-	if w.state == compressPending && (w.shouldBypass() || len(w.buf)+sb.Len() < w.minSize) {
+	if w.state == compressPending && w.shouldBypass() {
 		// Preserve zero-copy WriteShared when bypassed; for small pending bodies
 		// fall through to Write so subsequent writes can still reach minSize.
-		if w.shouldBypass() {
-			if err := w.switchPassthrough(); err != nil {
-				return 0, err
-			}
-			return w.rw.WriteShared(sb)
+		if err := w.switchPassthrough(); err != nil {
+			return 0, err
 		}
+		return w.rw.WriteShared(sb)
 	}
 	return w.Write(sb.Bytes())
 }

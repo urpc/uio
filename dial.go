@@ -301,9 +301,11 @@ func (ev *Events) AdoptContext(ctx context.Context, conn net.Conn, opts ...Adopt
 		_ = conn.Close()
 		return nil, ErrDialOnEventLoop
 	}
-	if err := refuseLayerPacket(conn.LocalAddr().Network(), cfg.layers, cfg.hasLayers); err != nil {
-		_ = conn.Close()
-		return nil, err
+	if localAddr := conn.LocalAddr(); localAddr != nil {
+		if err := refuseLayerPacket(localAddr.Network(), cfg.layers, cfg.hasLayers); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
 	}
 	entry, err := ev.entryFor(cfg.layers, cfg.hasLayers)
 	if err != nil {
@@ -393,7 +395,7 @@ func (d *Dialer) DialContext(dialCtx context.Context, addr string, opts ...DialO
 	}
 	address := u.Host
 	if strings.HasPrefix(u.Scheme, "unix") {
-		address = u.Path
+		address = strings.TrimPrefix(addr, u.Scheme+"://")
 	}
 	dialer, err := netDialerFor(u.Scheme, config)
 	if err != nil {

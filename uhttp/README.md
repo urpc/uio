@@ -24,9 +24,9 @@ straight from the connection's pooled head buffer without a copy.
   head and response buffers are pooled and reused across keep-alive requests;
   the `Date` header is cached per second; the response head and the first body
   write leave as one `writev`.
-- **Zero-copy I/O.** `SendFile` (`sendfile(2)` on a plain socket), `WriteShared`
-  and `Writev` on the way out; a `CONNECT` tunnel relays with `splice(2)` where
-  both legs allow it.
+- **Zero-copy I/O.** `SendFile` (`sendfile(2)` on a plain socket) and `WriteShared`
+  on the way out, with internal `writev` framing; a `CONNECT` tunnel relays with
+  `splice(2)` where both legs allow it.
 - **Two handler forms.** A native zero-allocation `Handler` for the fast path;
   `AdaptHandler` converts a `net/http.Handler` to reuse the existing ecosystem.
 - **Async by default.** Every handler runs off the connection turn on an
@@ -112,7 +112,7 @@ read when the server starts.
 | --- | --- | --- |
 | `Handler` | nil | The request handler. nil answers 404. Convert a `net/http.Handler` with `AdaptHandler`. |
 | `Executor` | shared `uio.NewExecutor(0)` | Runs each handler as a task off the turn: large/chunked bodies stream with backpressure, and writes wait while the client lags. Override with a custom `uio.Executor` if desired. |
-| `BaseContext` | nil (`context.Background()`) | Optional base context for incoming requests; values, deadlines, and cancellation propagate into `Request.Context()` without allocating per connection when nil. |
+| `BaseContext` | nil (`context.Background()`) | Optional hook `func() context.Context` providing the base context for incoming requests; values, deadlines, and cancellation propagate into `Request.Context()` without allocating per connection when nil. |
 | `ConnContext` | nil | Optional hook `func(ctx context.Context, c uio.Conn) context.Context` that derives a per-connection base context from `BaseContext` (matching `net/http.Server.ConnContext`). |
 | `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers), and the cap on a chunked body's trailer section; larger is answered 431. |
 | `MaxHeaderCount` | 100 | Header field count cap; more is answered 431. |
@@ -171,8 +171,16 @@ srv := uhttp.NewServer(uhttp.Options{Handler: mux})
   `307` for other methods, preserving query strings). Unmatched routes invoke
   `NotFound` (default `404`) or `MethodNotAllowed` after setting `Allow`
   (default `405`).
-- **Helpers**: `StripPrefix`, `Error`, and `Redirect` mirror the `net/http`
-  convenience helpers without allocating when stripping a path prefix.
+- **Helpers & request accessors**: `StripPrefix`, `Error`, `NotFound`,
+  `Redirect`, and `SetCookie` mirror `net/http`'s convenience helpers. On
+  `Request`, `Query` / `QueryValue`, `Cookies` / `Cookie`, `BasicAuth`, `TLS`,
+  and `Context` / `WithContext` / `SetContext` provide stdlib-compatible
+  accessors without forcing per-request map allocations on the hot path.
+- **Response trailers & automatic Content-Length**: Small unflushed responses
+  (≤ 4 KiB) automatically infer `Content-Length` instead of chunking (matching
+  `net/http`). For HTTP/1.1 chunked responses, pre-declare trailers with
+  `w.Header().Set("Trailer", ...)` or add dynamic trailers via
+  `w.Header().Set(uhttp.TrailerPrefix+"X-Key", val)`.
 
 ## Behind `net/http`
 
@@ -189,10 +197,14 @@ srv := uhttp.NewServer(uhttp.Options{Handler: uhttp.AdaptHandler(mux)})
 log.Fatal(srv.Serve("tcp://:8080"))
 ```
 
-The adapter rebuilds a `net/http.Request` and adapts the `ResponseWriter`, so it
-allocates per request (header map, URL, string copies). It is the compatibility
-path; prefer a native `Handler` for hot routes. For an absolute-form target
-the request authority comes from the URI, not the `Host` field (RFC 9112 §3.3).
+The adapter rebuilds a `net/http.Request` (including `r.TLS` and chunked
+`r.Trailer`) and adapts the `ResponseWriter`, supporting `http.Flusher`,
+`http.ResponseController` (`Flush`, `SetReadDeadline`, `SetWriteDeadline` with
+automatic reset across keep-alive), and `io.ReaderFrom` → `SendFile` fast paths
+(`http.FileServer` / `http.ServeContent`). Because it allocates per request
+(header map, URL, string copies), prefer a native `Handler` for hot routes. For
+an absolute-form target the request authority comes from the URI, not the `Host`
+field (RFC 9112 §3.3).
 
 ## Async handlers & streaming
 
@@ -479,9 +491,10 @@ inject a field.
 - **Connection userdata belongs to uhttp.** Do not call `Conn.SetUserdata` from
   an HTTP handler; it belongs to `uhttp` until `Hijack` or `SwitchProtocols`
   hands the connection over to another driver.
-- **Closing.** `Server.Close` stops at once; `Server.Shutdown(ctx)` stops
-  accepting, closes idle connections, lets in-flight requests finish, and
-  force-closes the rest when ctx is done. A server cannot be restarted.
+- **Closing.** `Server.Close` stops at once; `Server.Shutdown(ctx)` invokes any
+  hooks registered via `Server.RegisterOnShutdown`, stops accepting, closes idle
+  connections, lets in-flight requests finish, and force-closes the rest when
+  ctx is done. A server cannot be restarted.
 
 `Server.Stats()` returns a zero-allocation snapshot — active connections,
 request and response totals, bytes read and written, protocol errors, rejections

@@ -115,8 +115,8 @@ func NewServer(opts Options) *Server {
 func (s *Server) Serve(addrs ...string) error { return s.ev.Serve(addrs...) }
 
 // Events is the server's underlying Events, an escape hatch for advanced
-// configuration the Server does not wrap: tuning Pollers/Executor, adding
-// listeners that share the worker pool, or reading transport-level uio.Stats.
+// configuration the Server does not wrap: tuning Executor, adding listeners
+// that share the worker pool, or reading transport-level uio.Stats.
 // Ordinary serving needs only Serve/Listen/Close/Wait.
 func (s *Server) Events() *uio.Events { return s.ev }
 
@@ -142,8 +142,8 @@ func (s *Server) Wait() error {
 
 // Stats is a point-in-time, zero-allocation snapshot of the server.
 type Stats struct {
-	Transport    ubridge.Stats // the relay bridge's snapshot (pairs, legs, bytes)
-	Handshakes   uint64        // CONNECT requests that completed the handshake
+	Transport    ubridge.Stats // the relay bridge's snapshot (pairs, legs, paused)
+	Handshakes   uint64        // SOCKS5 requests (CONNECT and UDP ASSOCIATE) that completed the handshake
 	Connects     uint64        // relays successfully established
 	DialFailures uint64        // target dials that failed (or were refused for capacity)
 	AuthFailures uint64        // authentication attempts that failed
@@ -224,7 +224,10 @@ func (s *Server) OnRead(c uio.Conn) error {
 	// the target, then let the bridge take over the (now splice-eligible) plain
 	// socket.
 	if len(st.buf) > 0 && st.target != nil {
-		_, _ = st.target.Write(st.buf)
+		if _, err := st.target.Write(st.buf); err != nil {
+			st.buf = nil
+			return err
+		}
 	}
 	st.buf = nil
 	return s.bridge.OnRead(c)

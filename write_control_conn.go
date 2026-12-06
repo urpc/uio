@@ -1,3 +1,19 @@
+/*
+ * Copyright 2024 the urpc project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package uio
 
 import "github.com/urpc/uio/internal/writecontrol"
@@ -20,6 +36,13 @@ func (writeControlGetter) GetDirectSender(source any) writecontrol.DirectSender 
 		return boundary.connDirectSender()
 	}
 	return nil
+}
+
+func (writeControlGetter) GetWriteState(source any) (writecontrol.StateBits, bool) {
+	if boundary, ok := source.(interface{ offTurnWriteState() writecontrol.StateBits }); ok {
+		return boundary.offTurnWriteState(), true
+	}
+	return 0, false
 }
 
 func (conn *fdConn) connWriteControl() *writecontrol.Control {
@@ -50,11 +73,26 @@ func (l *layerNode) ensureWriteControl() *writecontrol.Control {
 		limit = l.stack.limit
 	}
 	c := writecontrol.NewWithLimit(inexact, limit)
+	c.SetStateFunc(l.offTurnWriteState)
 	if !l.writeControl.CompareAndSwap(nil, c) {
 		c = l.writeControl.Load()
 	}
 	l.stack.enableWriteWatch()
 	return c
+}
+
+func (l *layerNode) offTurnWriteState() writecontrol.StateBits {
+	var s writecontrol.StateBits
+	if l.gate.Load()&gateWriteShut != 0 {
+		s |= writecontrol.StateWriteEnded
+	}
+	switch l.stack.state.Load() & stackPhaseMask {
+	case stackDraining, stackAborting, stackEnding:
+		s |= writecontrol.StateClosing
+	case stackClosed:
+		s |= writecontrol.StateClosing | writecontrol.StateClosed
+	}
+	return s
 }
 
 func (s socketLower) connWriteControl() *writecontrol.Control {

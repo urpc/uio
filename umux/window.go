@@ -113,7 +113,7 @@ func (w *recvWindow) onData(n int64) error {
 }
 
 // consume accounts n bytes read by the application and reports the grant to
-// send now: at least half a window of consumption earns a WindowUpdate, and
+// send now: at least a quarter of the window earns a WindowUpdate, and
 // returning the whole accumulated amount keeps the peer's credit aligned with
 // this window.
 func (w *recvWindow) consume(n int64) (grant int64) {

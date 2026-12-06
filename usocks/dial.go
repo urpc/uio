@@ -67,9 +67,9 @@ const defaultClientHandshakeTimeout = 10 * time.Second
 // socks5ClientHandshake negotiates a CONNECT to target over nc, bounded by ctx.
 func socks5ClientHandshake(ctx context.Context, nc net.Conn, target string, auth *SOCKS5Auth) error {
 	// Bound the handshake by the ctx deadline, or a default when ctx has none.
-	deadline := time.Now().Add(defaultClientHandshakeTimeout)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(defaultClientHandshakeTimeout)
 	}
 	_ = nc.SetDeadline(deadline)
 	defer nc.SetDeadline(time.Time{})
