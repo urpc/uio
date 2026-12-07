@@ -1160,12 +1160,12 @@ func (kcp *KCP) SetMtu(mtu int) int {
 	}
 
 	bufferSize := mtu + IKCP_OVERHEAD
-	for segment := range kcp.snd_buf.ForEach {
+	for segment := range kcp.snd_buf.All() {
 		if size := IKCP_OVERHEAD + len(segment.data); size > bufferSize {
 			bufferSize = size
 		}
 	}
-	for segment := range kcp.snd_queue.ForEach {
+	for segment := range kcp.snd_queue.All() {
 		if size := IKCP_OVERHEAD + len(segment.data); size > bufferSize {
 			bufferSize = size
 		}

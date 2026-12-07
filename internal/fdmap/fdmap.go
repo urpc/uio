@@ -52,9 +52,9 @@ func (m *Map[V]) Get(k int) *V {
 	return v
 }
 
-// Range snapshots entries before invoking the iterator so callers may delete
+// All snapshots entries before invoking the iterator so callers may delete
 // entries without deadlocking on the map lock.
-func (m *Map[V]) Range() iter.Seq2[int, *V] {
+func (m *Map[V]) All() iter.Seq2[int, *V] {
 	return func(yield func(int, *V) bool) {
 		// Snapshot because callers may delete entries from inside yield.
 		m.mu.RLock()

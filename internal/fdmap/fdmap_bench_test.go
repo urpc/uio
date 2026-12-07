@@ -180,11 +180,11 @@ func BenchmarkRange(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		count := 0
-		for range m.Range() {
+		for range m.All() {
 			count++
 		}
 		if count != n {
-			b.Fatalf("Range saw %d of %d", count, n)
+			b.Fatalf("All saw %d of %d", count, n)
 		}
 	}
 }

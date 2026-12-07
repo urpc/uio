@@ -124,9 +124,9 @@ func (m *Map[V]) Get(k int) *V {
 	return nil
 }
 
-// Range visits a weakly consistent view of live descriptors without locking
+// All visits a weakly consistent view of live descriptors without locking
 // producers. Callers may delete the yielded entry.
-func (m *Map[V]) Range() iter.Seq2[int, *V] {
+func (m *Map[V]) All() iter.Seq2[int, *V] {
 	return func(yield func(int, *V) bool) {
 		for s := 0; s < maxSegments; s++ {
 			seg := m.segments[s].Load()

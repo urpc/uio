@@ -51,8 +51,12 @@ func TestRingBufferMatchesFIFOModelAcrossWrapAndGrowth(t *testing.T) {
 				t.Fatalf("ring length=%d capacity=%d, model=%d", r.Len(), r.MaxLen(), len(model))
 			}
 			var forward, reverse []int
-			r.ForEach(func(p *int) bool { forward = append(forward, *p); return true })
-			r.ForEachReverse(func(p *int) bool { reverse = append(reverse, *p); return true })
+			for p := range r.All() {
+				forward = append(forward, *p)
+			}
+			for p := range r.Backward() {
+				reverse = append(reverse, *p)
+			}
 			slices.Reverse(reverse)
 			if !slices.Equal(forward, model) || !slices.Equal(reverse, model) {
 				t.Fatal("iteration changed FIFO order")
@@ -63,9 +67,14 @@ func TestRingBufferMatchesFIFOModelAcrossWrapAndGrowth(t *testing.T) {
 					t.Fatal("indexed lookup changed FIFO order")
 				}
 				limit := 1 + rng.Intn(len(model))
-				for _, visit := range []func(func(*int) bool){r.ForEach, r.ForEachReverse} {
+				for _, seq := range []func(func(*int) bool){r.All(), r.Backward()} {
 					count := 0
-					visit(func(*int) bool { count++; return count < limit })
+					for range seq {
+						count++
+						if count >= limit {
+							break
+						}
+					}
 					if count != limit {
 						t.Fatalf("iterator did not stop at %d: visited %d", limit, count)
 					}
@@ -116,11 +125,16 @@ func TestRingBufferWrappedIterationDiscardAndGrowth(t *testing.T) {
 	for _, limit := range []int{1, 4, 6} {
 		for _, reverse := range []bool{false, true} {
 			var got []int
-			visit := r.ForEach
+			seq := r.All()
 			if reverse {
-				visit = r.ForEachReverse
+				seq = r.Backward()
 			}
-			visit(func(p *int) bool { got = append(got, *p); return len(got) < limit })
+			for p := range seq {
+				got = append(got, *p)
+				if len(got) >= limit {
+					break
+				}
+			}
 			want := []int{5, 6, 7, 8, 9, 10}
 			if reverse {
 				slices.Reverse(want)

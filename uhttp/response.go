@@ -273,10 +273,9 @@ func (w *responseWriter) sendInterim(status int) {
 	b = append(b, ' ')
 	b = append(b, statusText(status)...)
 	b = append(b, crlf...)
-	w.header.Range(func(key, value []byte) bool {
+	for key, value := range w.header.All() {
 		b = appendSanitizedHeader(b, key, value)
-		return true
-	})
+	}
 	b = append(b, crlf...)
 	_, _ = w.conn.Write(b)
 	w.buf = b[:0]

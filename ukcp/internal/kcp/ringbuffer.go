@@ -22,6 +22,8 @@
 
 package kcp
 
+import "iter"
+
 const (
 	RINGBUFFER_MIN = 8    // minimum ring buffer capacity
 	RINGBUFFER_EXP = 1024 // growth threshold: below this, double; above this, grow by 25%
@@ -114,59 +116,59 @@ func (r *RingBuffer[T]) Discard(n int) int {
 	return n
 }
 
-// ForEach iterates over each element in the ring buffer,
-// applying the provided function. If the function returns false,
-// iteration stops early.
-func (r *RingBuffer[T]) ForEach(fn func(*T) bool) {
-	if r.Len() == 0 {
-		return
-	}
-	if r.head < r.tail {
-		// Contiguous data: [head ... tail)
-		for i := r.head; i < r.tail; i++ {
-			if !fn(&r.elements[i]) {
-				return
-			}
+// All returns an iterator over each element in the ring buffer in FIFO order.
+func (r *RingBuffer[T]) All() iter.Seq[*T] {
+	return func(yield func(*T) bool) {
+		if r.Len() == 0 {
+			return
 		}
-	} else {
-		// Wrapped data: [head ... end) + [0 ... tail)
-		for i := r.head; i < len(r.elements); i++ {
-			if !fn(&r.elements[i]) {
-				return
+		if r.head < r.tail {
+			// Contiguous data: [head ... tail)
+			for i := r.head; i < r.tail; i++ {
+				if !yield(&r.elements[i]) {
+					return
+				}
 			}
-		}
-		for i := 0; i < r.tail; i++ {
-			if !fn(&r.elements[i]) {
-				return
+		} else {
+			// Wrapped data: [head ... end) + [0 ... tail)
+			for i := r.head; i < len(r.elements); i++ {
+				if !yield(&r.elements[i]) {
+					return
+				}
+			}
+			for i := 0; i < r.tail; i++ {
+				if !yield(&r.elements[i]) {
+					return
+				}
 			}
 		}
 	}
 }
 
-// ForEachReverse iterates over each element in the ring buffer in reverse order,
-// applying the provided function. If the function returns false,
-// iteration stops early.
-func (r *RingBuffer[T]) ForEachReverse(fn func(*T) bool) {
-	if r.Len() == 0 {
-		return
-	}
-
-	if r.head < r.tail {
-		// Contiguous data: [head ... tail)
-		for i := r.tail - 1; i >= r.head; i-- {
-			if !fn(&r.elements[i]) {
-				return
-			}
+// Backward returns an iterator over each element in the ring buffer in reverse
+// FIFO order.
+func (r *RingBuffer[T]) Backward() iter.Seq[*T] {
+	return func(yield func(*T) bool) {
+		if r.Len() == 0 {
+			return
 		}
-	} else {
-		for i := r.tail - 1; i >= 0; i-- {
-			if !fn(&r.elements[i]) {
-				return
+		if r.head < r.tail {
+			// Contiguous data: [head ... tail)
+			for i := r.tail - 1; i >= r.head; i-- {
+				if !yield(&r.elements[i]) {
+					return
+				}
 			}
-		}
-		for i := len(r.elements) - 1; i >= r.head; i-- {
-			if !fn(&r.elements[i]) {
-				return
+		} else {
+			for i := r.tail - 1; i >= 0; i-- {
+				if !yield(&r.elements[i]) {
+					return
+				}
+			}
+			for i := len(r.elements) - 1; i >= r.head; i-- {
+				if !yield(&r.elements[i]) {
+					return
+				}
 			}
 		}
 	}

@@ -850,13 +850,13 @@ func (loop *eventLoop) shutdown(err error) {
 		server.beginShutdown()
 	}
 	loop.udpMu.Unlock()
-	for _, conn := range loop.fdMap.Range() {
+	for _, conn := range loop.fdMap.All() {
 		if conn.loop == loop {
 			conn.beginShutdown()
 		}
 	}
 	loop.stopIO()
-	for _, conn := range loop.fdMap.Range() {
+	for _, conn := range loop.fdMap.All() {
 		if conn.loop == loop {
 			if finalErr, ok := conn.teardown(err); ok {
 				conn.scheduleCloseCallback(finalErr)

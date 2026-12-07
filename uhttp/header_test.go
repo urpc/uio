@@ -55,11 +55,29 @@ func TestHeaderSetGetDel(t *testing.T) {
 		t.Fatalf("after Del Len = %d", h.Len())
 	}
 	count := 0
-	h.Range(func(k, v []byte) bool { count++; return true })
-	if count != 1 {
-		t.Fatalf("Range count = %d", count)
+	for range h.All() {
+		count++
 	}
-	h.Range(func(k, v []byte) bool { return false }) // early stop
+	if count != 1 {
+		t.Fatalf("All count = %d", count)
+	}
+	stopped := 0
+	for range h.All() {
+		stopped++
+		break
+	}
+	if stopped != 1 {
+		t.Fatalf("All early stop count = %d", stopped)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		for k, v := range h.All() {
+			if len(k)+len(v) == -1 {
+				break
+			}
+		}
+	}); allocs != 0 {
+		t.Fatalf("Header.All allocs = %v, want 0", allocs)
+	}
 	h.reset()
 	if h.Len() != 0 {
 		t.Fatalf("reset Len = %d", h.Len())
@@ -125,9 +143,11 @@ func TestRequestHeaderMethods(t *testing.T) {
 			t.Error("Context nil")
 		}
 		count := 0
-		r.Header.Range(func(k, v []byte) bool { count++; return true })
+		for range r.Header.All() {
+			count++
+		}
 		if count != 3 {
-			t.Errorf("Range count = %d", count)
+			t.Errorf("All count = %d", count)
 		}
 		w.WriteHeader(200)
 	})

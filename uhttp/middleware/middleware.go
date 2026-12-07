@@ -60,16 +60,15 @@ func appendVary(h *uhttp.Header, token string) {
 	}
 	found := false
 	hasVary := false
-	h.Range(func(key, value []byte) bool {
+	for key, value := range h.All() {
 		if strings.EqualFold(bytesToString(key), "Vary") {
 			hasVary = true
 			if varyContains(bytesToString(value), token) {
 				found = true
-				return false
+				break
 			}
 		}
-		return true
-	})
+	}
 	if found {
 		return
 	}

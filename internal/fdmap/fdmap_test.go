@@ -21,11 +21,11 @@ func TestMapPutGetDeleteRangeAndClear(t *testing.T) {
 	}
 
 	seen := map[int]string{}
-	for key, value := range mapping.Range() {
+	for key, value := range mapping.All() {
 		seen[key] = *value
 	}
 	if len(seen) != 2 || seen[0] != first || seen[2] != second {
-		t.Fatalf("Range() = %#v, want both entries", seen)
+		t.Fatalf("All() = %#v, want both entries", seen)
 	}
 
 	mapping.Delete(0)
@@ -34,12 +34,12 @@ func TestMapPutGetDeleteRangeAndClear(t *testing.T) {
 	}
 
 	var stopped int
-	for key := range mapping.Range() {
+	for key := range mapping.All() {
 		stopped = key
 		break
 	}
 	if stopped != 2 {
-		t.Fatalf("Range() after Delete visited key %d, want 2", stopped)
+		t.Fatalf("All() after Delete visited key %d, want 2", stopped)
 	}
 
 }

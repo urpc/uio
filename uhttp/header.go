@@ -18,6 +18,7 @@ package uhttp
 
 import (
 	"bytes"
+	"iter"
 	"unsafe"
 )
 
@@ -122,12 +123,14 @@ func (h *Header) Del(key string) {
 	h.kv = out
 }
 
-// Range iterates fields in order, passing zero-copy key/value []byte views;
-// returning false stops. Used by response serialization.
-func (h *Header) Range(fn func(key, value []byte) bool) {
-	for i := range h.kv {
-		if !fn(s2b(h.kv[i].key), s2b(h.kv[i].value)) {
-			return
+// All returns an iterator over header fields in order, yielding zero-copy
+// key/value []byte views.
+func (h *Header) All() iter.Seq2[[]byte, []byte] {
+	return func(yield func(key, value []byte) bool) {
+		for i := range h.kv {
+			if !yield(s2b(h.kv[i].key), s2b(h.kv[i].value)) {
+				return
+			}
 		}
 	}
 }

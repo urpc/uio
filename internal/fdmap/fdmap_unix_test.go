@@ -36,8 +36,8 @@ func TestMapClear(t *testing.T) {
 	if mapping.Get(0) != nil || mapping.Get(2) != nil {
 		t.Fatal("Clear left an entry")
 	}
-	for range mapping.Range() {
-		t.Fatal("Range returned an entry after Clear")
+	for range mapping.All() {
+		t.Fatal("All returned an entry after Clear")
 	}
 }
 

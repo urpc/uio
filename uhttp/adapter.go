@@ -71,10 +71,9 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 		RemoteAddr:    remoteAddr,
 		TLS:           r.TLS(),
 	}).WithContext(r.Context())
-	r.Header.Range(func(key, value []byte) bool {
+	for key, value := range r.Header.All() {
 		hr.Header.Add(string(key), string(value))
-		return true
-	})
+	}
 	if r.Chunked {
 		hr.TransferEncoding = []string{"chunked"}
 		for _, decl := range hr.Header.Values("Trailer") {
@@ -114,10 +113,9 @@ func (b *adapterBody) Read(p []byte) (int, error) {
 			if b.hr.Trailer == nil {
 				b.hr.Trailer = make(http.Header, b.req.Trailer.Len())
 			}
-			b.req.Trailer.Range(func(k, v []byte) bool {
+			for k, v := range b.req.Trailer.All() {
 				b.hr.Trailer.Add(string(k), string(v))
-				return true
-			})
+			}
 		}
 	}
 	return n, err
