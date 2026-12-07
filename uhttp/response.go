@@ -20,8 +20,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -70,8 +72,8 @@ type responseWriter struct {
 	layered     bool                      // true on layered connections (16 KiB TLS record coalescing)
 	useOwned    bool                      // true on plain stdio connections without DirectSender
 	req         *Request
-	hc          *httpConn  // owning connection
-	gate        *writeGate // outbound backpressure gate
+	hc          *httpConn // owning connection
+	window      int       // outbound backpressure window (0 = unbounded); writeGate allocated lazily on stall
 	header      Header
 	status      int
 	wroteHeader bool
@@ -87,11 +89,13 @@ type responseWriter struct {
 	customReadDL  bool        // handler called ResponseController.SetReadDeadline on this request
 	customWriteDL bool        // handler called ResponseController.SetWriteDeadline on this request
 	autoHeadEnd   int         // end of serialized headers before autoCLGap in w.buf
-	buf         []byte      // active head/chunk serialization buffer
-	baseBuf     []byte      // fallback reusable buffer when ownedBuf is transferred or absent
-	ownedBuf    *uio.Buffer // pooled outbound buffer backing w.buf on off-turn async writes
-	vec         [4][]byte   // chunk write vector (header, body, CRLF), reused
-	writeErr    error       // first sticky transport write error; aborts further writes/finish
+	buf           []byte      // active head/chunk serialization buffer
+	baseBuf       []byte      // fallback reusable buffer when ownedBuf is transferred or absent
+	ownedBuf      *uio.Buffer // pooled outbound buffer backing w.buf on off-turn async writes
+	batch         *[]byte     // non-nil while coalescing pipelined batch responses
+	batchTrailing []byte      // unconsumed trailing pipelined bytes in a.head if Hijack() runs mid-batch
+	vec           [4][]byte   // chunk write vector (header, body, CRLF), reused
+	writeErr      error       // first sticky transport write error; aborts further writes/finish
 }
 
 // asyncCoalesceCap bounds the response bytes coalesced into w.buf before
@@ -110,10 +114,37 @@ const (
 )
 
 func (w *responseWriter) coalesceCap() int {
-	if w.layered || w.direct == nil {
-		return min(asyncLayeredCoalesceCap, w.gate.window)
+	if w.window <= 0 {
+		if w.layered || w.direct == nil {
+			return asyncLayeredCoalesceCap
+		}
+		return asyncCoalesceCap
 	}
-	return min(asyncCoalesceCap, w.gate.window)
+	if w.layered || w.direct == nil {
+		return min(asyncLayeredCoalesceCap, w.window)
+	}
+	return min(asyncCoalesceCap, w.window)
+}
+
+func (w *responseWriter) writePiece() int {
+	if w.window <= 0 {
+		return responseWindow / 2
+	}
+	return max(w.window/2, 1)
+}
+
+func (w *responseWriter) waitForRoom(n int) error {
+	if w.window <= 0 || w.hc == nil {
+		return nil
+	}
+	need := min(n, w.window)
+	if w.conn.OutboundBuffered()+need <= w.window {
+		if w.hc.closedFlag.Load() {
+			return net.ErrClosed
+		}
+		return nil
+	}
+	return w.hc.ensureWriteGate().wait(w.conn, n)
 }
 
 func (w *responseWriter) releaseOwned() {
@@ -200,6 +231,34 @@ func (w *responseWriter) writeVec(vec [][]byte) (int, error) {
 	return n, w.recordWriteErr(err)
 }
 
+func (w *responseWriter) batchCap() int {
+	if w.window > 0 {
+		return min(asyncLayeredCoalesceCap, w.window)
+	}
+	return asyncLayeredCoalesceCap
+}
+
+// flushBatch sends any pipelined responses accumulated in *w.batch so wire
+// ordering is preserved before a direct write, explicit Flush, SendFile, or
+// protocol handoff.
+func (w *responseWriter) flushBatch() error {
+	if w.batch == nil || len(*w.batch) == 0 {
+		return nil
+	}
+	b := *w.batch
+	*w.batch = b[:0]
+	if w.writeErr != nil {
+		return w.writeErr
+	}
+	if w.window > 0 {
+		if err := w.waitForRoom(len(b)); err != nil {
+			return w.recordWriteErr(err)
+		}
+	}
+	_, err := w.writeSlice(b)
+	return err
+}
+
 // flushHead sends the serialized head (and any coalesced body bytes) if still
 // pending, respecting the async write gate when present.
 func (w *responseWriter) flushHead() error {
@@ -209,8 +268,34 @@ func (w *responseWriter) flushHead() error {
 	if !w.headPending {
 		return nil
 	}
-	if w.gate != nil {
-		if err := w.gate.wait(w.conn, len(w.buf)); err != nil {
+	if w.batch != nil {
+		w.headPending = false
+		capLimit := w.batchCap()
+		if len(w.buf) > capLimit {
+			if err := w.flushBatch(); err != nil {
+				w.releaseOwned()
+				return err
+			}
+			if w.window > 0 {
+				if err := w.waitForRoom(len(w.buf)); err != nil {
+					w.releaseOwned()
+					return w.recordWriteErr(err)
+				}
+			}
+			_, err := w.writeBuf()
+			return err
+		}
+		if len(*w.batch)+len(w.buf) > capLimit {
+			if err := w.flushBatch(); err != nil {
+				w.releaseOwned()
+				return err
+			}
+		}
+		*w.batch = append(*w.batch, w.buf...)
+		return nil
+	}
+	if w.window > 0 {
+		if err := w.waitForRoom(len(w.buf)); err != nil {
 			w.releaseOwned()
 			return w.recordWriteErr(err)
 		}
@@ -220,10 +305,20 @@ func (w *responseWriter) flushHead() error {
 	return err
 }
 
+// flushHeadWire sends a pending head directly to the wire (also flushing any
+// prior batched responses) so subsequent direct body/chunk writes never
+// overtake buffered headers or violate MaxOutboundBuffered accounting.
+func (w *responseWriter) flushHeadWire() error {
+	if err := w.flushHead(); err != nil {
+		return err
+	}
+	return w.flushBatch()
+}
+
 // resetAsync resets per-request fields for a reused connection whose
 // connection-scoped fields (hc, conn, req, direct, layered, useOwned) were
 // bound once in newHTTPConn.
-func (w *responseWriter) resetAsync(buf []byte, gate *writeGate) {
+func (w *responseWriter) resetAsync(buf []byte, window int) {
 	if w.ownedBuf != nil {
 		w.releaseOwned()
 	}
@@ -243,7 +338,9 @@ func (w *responseWriter) resetAsync(buf []byte, gate *writeGate) {
 	w.customWriteDL = false
 	w.autoHeadEnd = 0
 	w.writeErr = nil
-	w.gate = gate
+	w.batch = nil
+	w.batchTrailing = nil
+	w.window = window
 	w.baseBuf = buf[:0]
 	w.buf = buf[:0]
 }
@@ -267,6 +364,11 @@ func (w *responseWriter) WriteHeader(status int) {
 // sendInterim writes a 1xx informational response with the current headers and
 // leaves the writer open for the final response.
 func (w *responseWriter) sendInterim(status int) {
+	if w.batch != nil {
+		if err := w.flushBatch(); err != nil {
+			return
+		}
+	}
 	b := w.buf[:0]
 	b = append(b, "HTTP/1.1 "...)
 	b = strconv.AppendInt(b, int64(status), 10)
@@ -300,7 +402,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	} else if w.autoCL {
 		bodyLen := len(w.buf) - (w.autoHeadEnd + autoCLGap)
 		if bodyLen+len(p) <= autoCLMax &&
-			(w.gate == nil || len(w.buf)+len(p) <= w.gate.window) &&
+			(w.window <= 0 || len(w.buf)+len(p) <= w.window) &&
 			!w.connClosing() {
 			w.ensureOwnedCap(len(w.buf) + len(p))
 			w.buf = append(w.buf, p...)
@@ -340,18 +442,23 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 			return len(p), nil
 		}
 	}
+	if w.batch != nil {
+		if err := w.flushBatch(); err != nil {
+			return 0, err
+		}
+	}
 	written := 0
 	for len(p) > 0 {
-		piece := p[:min(len(p), w.gate.piece())]
+		piece := p[:min(len(p), w.writePiece())]
 		if w.headPending {
 			head := len(w.buf)
-			if head+len(piece) > w.gate.window {
-				if err := w.flushHead(); err != nil {
+			if w.window > 0 && head+len(piece) > w.window {
+				if err := w.flushHeadWire(); err != nil {
 					return written, err
 				}
 				continue
 			}
-			if err := w.gate.wait(w.conn, head+len(piece)); err != nil {
+			if err := w.waitForRoom(head + len(piece)); err != nil {
 				return written, w.recordWriteErr(err)
 			}
 			w.headPending = false
@@ -380,7 +487,7 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 			p = p[len(piece):]
 			continue
 		}
-		if err := w.gate.wait(w.conn, len(piece)); err != nil {
+		if err := w.waitForRoom(len(piece)); err != nil {
 			return written, w.recordWriteErr(err)
 		}
 		n, err := w.writeSlice(piece)
@@ -407,12 +514,18 @@ func (w *responseWriter) Flush() error {
 		if err := w.commitAutoChunked(); err != nil {
 			return err
 		}
-		return w.flushHead()
+		if err := w.flushHead(); err != nil {
+			return err
+		}
+		return w.flushBatch()
 	}
 	if err := w.ensureHeader(); err != nil {
 		return err
 	}
-	return w.flushHead()
+	if err := w.flushHead(); err != nil {
+		return err
+	}
+	return w.flushBatch()
 }
 
 func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, error) {
@@ -456,20 +569,23 @@ func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, er
 	if err := w.flushHead(); err != nil {
 		return 0, err
 	}
-	if w.gate != nil {
+	if err := w.flushBatch(); err != nil {
+		return 0, err
+	}
+	if w.window > 0 {
 		// The range waits for room as a write does, so calls in a row cannot
 		// pile ranges up in the queue; one longer than the window, or running
 		// to the file's end, waits for the queue to drain.
-		room := w.gate.window
+		room := w.window
 		if count >= 0 && count < int64(room) {
 			room = int(count)
 		}
-		if err := w.gate.wait(w.conn, room); err != nil {
+		if err := w.waitForRoom(room); err != nil {
 			return 0, w.recordWriteErr(err)
 		}
 	}
 	n, err := uio.SendFile(w.conn, file, offset, count)
-	if w.gate != nil && n == 0 && count < 0 && errors.Is(err, uio.ErrOutboundOverflow) {
+	if w.window > 0 && n == 0 && count < 0 && errors.Is(err, uio.ErrOutboundOverflow) {
 		// An unsized or synthetic file (whose length fstat cannot report)
 		// cannot be lazily ranged and exceeds the queue room: an async
 		// handler waits for room and streams it in pieces.
@@ -565,13 +681,13 @@ func (w *responseWriter) sendFileStreamPieces(file *os.File, offset int64) (sent
 		}
 		w.wrote += sent
 	}()
-	piece := w.gate.piece()
+	piece := w.writePiece()
 	for {
 		buf := uio.AcquireBuffer(piece)
 		n, rerr := file.ReadAt(buf.AvailableBuffer()[:piece], pos+sent)
 		if n > 0 {
 			buf.CommitWrite(n)
-			if err = w.gate.wait(w.conn, n); err != nil {
+			if err = w.waitForRoom(n); err != nil {
 				uio.ReleaseBuffer(buf)
 				return sent, err
 			}
@@ -622,8 +738,11 @@ func (w *responseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
 	if err := w.flushHead(); err != nil {
 		return 0, err
 	}
-	if w.gate != nil {
-		if err := w.gate.wait(w.conn, sb.Len()); err != nil {
+	if err := w.flushBatch(); err != nil {
+		return 0, err
+	}
+	if w.window > 0 {
+		if err := w.waitForRoom(sb.Len()); err != nil {
 			return 0, w.recordWriteErr(err)
 		}
 	}
@@ -636,7 +755,16 @@ func (w *responseWriter) Hijack() (uio.Conn, error) {
 	if w.wroteHeader || w.hijacked {
 		return nil, ErrUnsupported
 	}
-	return w.finishHijack(), nil
+	if err := w.flushBatch(); err != nil {
+		return nil, err
+	}
+	conn := w.finishHijack()
+	if len(w.batchTrailing) > 0 {
+		prefix := append([]byte(nil), w.batchTrailing...)
+		w.batchTrailing = nil
+		return &hijackPrefixConn{Conn: conn, buf: prefix}, nil
+	}
+	return conn, nil
 }
 
 func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
@@ -645,6 +773,9 @@ func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 	}
 	if !validToken(s2b(protocol)) {
 		return nil, ErrUnsupported // a protocol token, not a header-injection vector
+	}
+	if err := w.flushBatch(); err != nil {
+		return nil, err
 	}
 	buf := w.buf[:0]
 	buf = append(buf, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: "...)
@@ -668,6 +799,175 @@ func (w *responseWriter) finishHijack() uio.Conn {
 	return w.conn
 }
 
+// hijackPrefixConn preserves unconsumed pipelined bytes that were already
+// discarded from hc.conn into a pipeline batch when a non-last request calls
+// Hijack().
+type hijackPrefixConn struct {
+	uio.Conn
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (c *hijackPrefixConn) Unwrap() uio.Conn { return c.Conn }
+
+func (c *hijackPrefixConn) State() uio.ConnState {
+	s := c.Conn.State()
+	c.mu.Lock()
+	hasPrefix := len(c.buf) > 0
+	c.mu.Unlock()
+	if hasPrefix {
+		s &^= uio.StateReadEnded
+	}
+	return s
+}
+
+func (c *hijackPrefixConn) InboundBuffered() int {
+	c.mu.Lock()
+	n := len(c.buf)
+	c.mu.Unlock()
+	return n + c.Conn.InboundBuffered()
+}
+
+func (c *hijackPrefixConn) PeekChunk() []byte {
+	c.mu.Lock()
+	b := c.buf
+	c.mu.Unlock()
+	if len(b) > 0 {
+		return b
+	}
+	return c.Conn.PeekChunk()
+}
+
+func (c *hijackPrefixConn) ReserveInbound(n int) error {
+	if n <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	held := len(c.buf)
+	if held == 0 {
+		c.mu.Unlock()
+		return c.Conn.ReserveInbound(n)
+	}
+	if held >= n {
+		c.mu.Unlock()
+		return nil
+	}
+	need := n - held
+	if avail := c.Conn.InboundBuffered(); avail > 0 {
+		take := min(need, avail)
+		tmp := make([]byte, take)
+		got, err := c.Conn.Read(tmp)
+		if got > 0 {
+			c.buf = append(c.buf, tmp[:got]...)
+		}
+		if err != nil && got == 0 {
+			c.mu.Unlock()
+			return err
+		}
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *hijackPrefixConn) Discard(n int) (int, error) {
+	if n == 0 {
+		return 0, nil
+	}
+	if n < 0 {
+		c.mu.Lock()
+		held := len(c.buf)
+		c.buf = nil
+		c.mu.Unlock()
+		m, err := c.Conn.Discard(-1)
+		return held + m, err
+	}
+	c.mu.Lock()
+	if len(c.buf) > 0 {
+		take := min(n, len(c.buf))
+		c.buf = c.buf[take:]
+		if len(c.buf) == 0 {
+			c.buf = nil
+		}
+		c.mu.Unlock()
+		if take == n {
+			return take, nil
+		}
+		m, err := c.Conn.Discard(n - take)
+		return take + m, err
+	}
+	c.mu.Unlock()
+	return c.Conn.Discard(n)
+}
+
+func (c *hijackPrefixConn) Peek(b []byte) []byte {
+	c.mu.Lock()
+	if len(c.buf) > 0 {
+		n := copy(b, c.buf)
+		c.mu.Unlock()
+		if n == len(b) {
+			return b
+		}
+		tail := c.Conn.Peek(b[n:])
+		return b[:n+len(tail)]
+	}
+	c.mu.Unlock()
+	return c.Conn.Peek(b)
+}
+
+func (c *hijackPrefixConn) WriteTo(w io.Writer) (int64, error) {
+	c.mu.Lock()
+	prefix := c.buf
+	c.buf = nil
+	c.mu.Unlock()
+	var total int64
+	if len(prefix) > 0 {
+		n, err := w.Write(prefix)
+		if n < 0 {
+			n = 0
+		} else if n > len(prefix) {
+			n = len(prefix)
+		}
+		total = int64(n)
+		if n < len(prefix) {
+			c.mu.Lock()
+			if len(c.buf) == 0 {
+				c.buf = prefix[n:]
+			} else {
+				c.buf = append(append([]byte(nil), prefix[n:]...), c.buf...)
+			}
+			c.mu.Unlock()
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+			return total, err
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	m, err := c.Conn.WriteTo(w)
+	return total + m, err
+}
+
+func (c *hijackPrefixConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if len(c.buf) > 0 {
+		if len(p) == 0 {
+			c.mu.Unlock()
+			return 0, nil
+		}
+		n := copy(p, c.buf)
+		c.buf = c.buf[n:]
+		if len(c.buf) == 0 {
+			c.buf = nil
+		}
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
+	return c.Conn.Read(p)
+}
+
 // ensureHeader serializes and sends the head once, choosing body framing.
 func (w *responseWriter) ensureHeader() error {
 	if w.wroteHeader {
@@ -677,7 +977,7 @@ func (w *responseWriter) ensureHeader() error {
 	if w.status == 0 {
 		w.status = StatusOK
 	}
-	if w.useOwned && w.ownedBuf == nil {
+	if w.useOwned && w.batch == nil && w.ownedBuf == nil {
 		// On plain stdio connections without DirectSender, serialize into a
 		// pooled uio.Buffer so off-turn writes hand it to WriteOwned without
 		// CloneBuffer's extra copy. Layered connections (e.g. utls) serialize
@@ -927,7 +1227,7 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 	if w.connClosing() {
 		return false
 	}
-	if w.gate != nil && len(p)+autoCLGap+128 > w.gate.window {
+	if w.window > 0 && len(p)+autoCLGap+128 > w.window {
 		return false
 	}
 	var hasDate, hasConn, hasConnClose bool
@@ -965,7 +1265,7 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 	}
 	w.status = status
 	w.wroteHeader = true
-	if w.useOwned && w.ownedBuf == nil {
+	if w.useOwned && w.batch == nil && w.ownedBuf == nil {
 		ob := uio.AcquireBuffer(max(512, 256+autoCLGap+len(p)))
 		w.ownedBuf = ob
 		w.buf = ob.AvailableBuffer()[:0]
@@ -975,7 +1275,7 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 	w.serializeHeadLines(hasDate, hasConn, hasConnClose, false, false)
 	headEnd := len(w.buf)
 	need := headEnd + autoCLGap + len(p)
-	if w.gate != nil && need > w.gate.window {
+	if w.window > 0 && need > w.window {
 		w.wroteHeader = false
 		w.buf = w.buf[:0]
 		return false
@@ -1279,7 +1579,7 @@ func appendSanitizedHeader(b, key, value []byte) []byte {
 // half the gate's window, each once the connection's output has room for it
 // and for a head still pending, which goes out first.
 func (w *responseWriter) writeChunk(p []byte) (int, error) {
-	if w.gate == nil {
+	if w.window <= 0 {
 		return w.writeChunkFrame(p)
 	}
 	if len(p) == 0 {
@@ -1300,24 +1600,29 @@ func (w *responseWriter) writeChunk(p []byte) (int, error) {
 			return len(p), nil
 		}
 	}
+	if w.batch != nil {
+		if err := w.flushBatch(); err != nil {
+			return 0, err
+		}
+	}
 	written := 0
-	maxPiece := max(min(w.gate.piece(), w.gate.window-chunkFraming), 1)
+	maxPiece := max(min(w.writePiece(), w.window-chunkFraming), 1)
 	for len(p) > 0 {
 		piece := p[:min(len(p), maxPiece)]
 		if w.headPending {
 			head := len(w.buf)
-			if head+len(piece)+chunkFraming > w.gate.window {
-				if err := w.flushHead(); err != nil {
+			if head+len(piece)+chunkFraming > w.window {
+				if err := w.flushHeadWire(); err != nil {
 					return written, err
 				}
 				continue
 			}
-			if err := w.gate.wait(w.conn, head+len(piece)+chunkFraming); err != nil {
-				return written, err
+			if err := w.waitForRoom(head + len(piece) + chunkFraming); err != nil {
+				return written, w.recordWriteErr(err)
 			}
 		} else {
-			if err := w.gate.wait(w.conn, len(piece)+chunkFraming); err != nil {
-				return written, err
+			if err := w.waitForRoom(len(piece) + chunkFraming); err != nil {
+				return written, w.recordWriteErr(err)
 			}
 		}
 		n, err := w.writeChunkFrame(piece)
@@ -1338,6 +1643,11 @@ const chunkFraming = 16 + 2 + 2
 func (w *responseWriter) writeChunkFrame(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	if w.batch != nil {
+		if err := w.flushBatch(); err != nil {
+			return 0, err
+		}
 	}
 	var hdr []byte
 	if w.headPending {
@@ -1453,12 +1763,19 @@ func (w *responseWriter) clearCustomDeadlines() {
 }
 
 // finish completes the response body framing after the handler returns.
-func (w *responseWriter) finish() error {
+func (w *responseWriter) finish() (retErr error) {
 	if w.hijacked {
 		return nil
 	}
 	if w.customReadDL || w.customWriteDL {
-		defer w.clearCustomDeadlines()
+		defer func() {
+			if w.customWriteDL && w.batch != nil && w.writeErr == nil {
+				if ferr := w.flushBatch(); ferr != nil && retErr == nil {
+					retErr = ferr
+				}
+			}
+			w.clearCustomDeadlines()
+		}()
 	}
 	if w.writeErr != nil {
 		w.releaseOwned()
@@ -1513,11 +1830,17 @@ func (w *responseWriter) finish() error {
 	}
 	if w.chunked && !w.noBody {
 		// Terminating chunk + trailers + final CRLF, built in the reused head
-		// buffer (no alloc). Wait on the write gate so tight MaxOutboundBuffered
-		// bounds do not reject the terminator with ErrOutboundOverflow.
+		// buffer (no alloc). Flush any pending batch prefix first and wait on
+		// the write gate so tight MaxOutboundBuffered bounds do not reject the
+		// terminator with ErrOutboundOverflow.
+		if w.batch != nil {
+			if err := w.flushBatch(); err != nil {
+				return err
+			}
+		}
 		tail := w.appendChunkTail(w.buf[:0])
-		if w.gate != nil {
-			if err := w.gate.wait(w.conn, len(tail)); err != nil {
+		if w.window > 0 {
+			if err := w.waitForRoom(len(tail)); err != nil {
 				return w.recordWriteErr(err)
 			}
 		}

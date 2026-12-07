@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -187,16 +188,27 @@ func TestTLSWritevMultiRecordAndCorruptRecord(t *testing.T) {
 		t.Fatal("Writev payload mismatch")
 	}
 
-	// 3. Blast direct writes while client is not reading to exercise TLS
-	//    outPending buffering on partial/EAGAIN direct writes, then call
-	//    Writev with a >= 16 KiB segment while outHeld > 0.
+	// 3. Concurrent DirectSenderOf lookups alongside WriteDirect (regression for
+	//    race-free single-init layerDirectSender).
 	if ds := writecontrol.DirectSenderOf(srvConn); ds != nil {
-		rec := bytes.Repeat([]byte("D"), 4096)
-		for i := 0; i < 16; i++ {
-			if _, direct, err := ds.WriteDirect(rec); !direct || err != nil {
-				break
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 32; i++ {
+				_ = writecontrol.DirectSenderOf(srvConn)
 			}
-		}
+		}()
+		go func() {
+			defer wg.Done()
+			rec := bytes.Repeat([]byte("D"), 4096)
+			for i := 0; i < 16; i++ {
+				if _, direct, err := ds.WriteDirect(rec); !direct || err != nil {
+					break
+				}
+			}
+		}()
+		wg.Wait()
 	}
 	_, _ = srvConn.Writev([][]byte{bytes.Repeat([]byte("L"), 20<<10)})
 	_ = srvConn.Close()

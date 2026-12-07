@@ -25,84 +25,249 @@ import (
 	"time"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/plocal"
 	"github.com/urpc/uio/internal/readcontrol"
 )
 
 const (
-	asyncRunning  uint32 = iota // handler running; turn has not seen pipelined inbound bytes
+	asyncIdle     uint32 = iota // no async handler running (worker released asyncState)
+	asyncRunning                // handler running; turn has not seen pipelined inbound bytes
 	asyncNeedWake               // turn saw pipelined bytes or streaming body; worker must Wake()
-	asyncDone                   // handler finished; turn may finalize and reuse asyncState
+	asyncDone                   // handler finished on slow/stream path; turn must finalize
 )
 
-// asyncState carries one off-turn handler invocation and is embedded in
-// httpConn for reuse across sequential keep-alive requests. While stateAsync
-// is active, the connection turn leaves hc.req alone (except appending chunked
-// trailers before finishing the body stream), so the handler reads &hc.req
-// directly without copying Request per request.
+const (
+	outcomeKeepAlive uint32 = iota
+	outcomeClose
+	outcomeHijack
+	outcomeLingerUnread
+)
+
+// maxPipelineBatch caps consecutive bodyless HTTP/1.1 keep-alive requests
+// folded into a single async task so pipelined bursts amortize goroutine
+// dispatch and socket writes without starving other connections on the shard.
+const maxPipelineBatch = 32
+
+// asyncState carries one off-turn HTTP request/response lifecycle and is pooled
+// in asyncPool so idle keep-alive connections retain zero per-request buffers
+// or Request/responseWriter structs.
 type asyncState struct {
 	// Hot per-request fields packed into the first two cache lines so
 	// asyncState.run() touches minimal lines at 32k+ concurrent connections.
-	hc           *httpConn   // owning connection (immutable after allocation)
+	hc           *httpConn   // owning connection for this request
 	handler      Handler
 	body         *streamBody // nil unless streaming a body through the window
-	gate         *writeGate
 	bodyBuf      *uio.Buffer // optional detached pooled inbound buffer backing bodyView
-	reqCtx       atomic.Pointer[reqContext]
-	phase        atomic.Uint32
-	key          uint32 // executor shard key
+	key          uint32      // executor shard key
+	window       int         // outbound backpressure window for responseWriter
+	batchCount   int         // batched pipelined requests in this task (<=1: single request)
+	batchServed  int         // batched requests completed so far in runBatch (for accurate stats on panic)
 	hasSmallBody bool
-	broken       bool // the response did not end cleanly (finish failed); set before phase becomes asyncDone
+	broken       bool // the response did not end cleanly (finish failed)
 	finished     bool // body fully produced (or no/inline body)
 	held         bool // the turn paused reads for a full window; the handler is behind, not the client
 	failed       bool // the body will not arrive whole (timeout, oversize, bad framing); reads held
 	consumed     atomic.Bool
-	respBuf      []byte
+	head         []byte // pooled head accumulation buffer
+	respBuf      []byte // pooled response serialization buffer
 
-	// Cold / streaming-body / large embedded state.
-	dec        *chunkStream // nil unless the body is chunked; decodes framing on the turn
-	remaining  int64        // content-length bytes left to produce
-	progressAt atomic.Int64 // unix nano body last made progress (or 0 while 100-continue owed)
-	smallBody  []byte       // reusable buffer for complete fixed-length bodies <= streamWindow
-	bodyView   []byte       // active slice handed to smallReader (smallBody or bodyBuf view)
+	// Embedded hot request+response state directly after header fields so
+	// non-pipelined requests never span cold pipeline/streaming fields.
+	req Request
+	rw  responseWriter
+
+	// Cold / streaming-body / pipeline-batch fields (untouched on single GET).
+	dec         *chunkStream             // nil unless the body is chunked; decodes framing on the turn
+	remaining   int64                    // content-length bytes left to produce
+	progressAt  atomic.Int64             // unix nano body last made progress (or 0 while 100-continue owed)
+	smallBody   []byte                   // reusable buffer for complete fixed-length bodies <= streamWindow
+	bodyView    []byte                   // active slice handed to smallReader (smallBody or bodyBuf view)
 	smallReader bytes.Reader
-	rw         responseWriter
+	batchOut    []byte                   // coalesced response buffer (allocated only when batchCount > 1)
+	probeKV     []headerKV               // lazy header scratch for pipeline batch probing (zero-alloc)
+	batchEnds   [maxPipelineBatch]uint32 // cumulative byte end offsets in head for batched requests
+}
+
+var asyncPool plocal.Cache[*asyncState]
+
+func init() {
+	asyncPool.Init(func() *asyncState {
+		a := &asyncState{
+			head:    make([]byte, 0, 1024),
+			respBuf: make([]byte, 0, 512),
+			req:     Request{Header: Header{kv: make([]headerKV, 0, 8)}},
+			rw:      responseWriter{header: Header{kv: make([]headerKV, 0, 4)}},
+		}
+		a.req.async = a
+		a.rw.req = &a.req
+		return a
+	})
+}
+
+func acquireAsyncState(hc *httpConn) *asyncState {
+	a := asyncPool.Get()
+	a.hc = hc
+	a.head = a.head[:0]
+	a.rw.hc = hc
+	a.rw.conn = hc.conn
+	a.rw.req = &a.req
+	a.rw.direct = hc.direct
+	a.rw.layered = hc.layered
+	a.rw.useOwned = hc.useOwned
+	return a
+}
+
+// hotKeepAliveWindow is the maximum inter-request gap for a keep-alive
+// connection to retain its asyncState in hc.cached instead of returning it to
+// asyncPool. Busy connections (hundreds of req/s) skip per-request pool churn
+// and cross-P cache-line migration, while cold/1M idle connections immediately
+// detach their buffers.
+const hotKeepAliveWindow = int64(250 * time.Millisecond)
+
+func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
+	if now == 0 {
+		now = coarseNowNano()
+	}
+	prev := hc.prevReqNano
+	hc.prevReqNano = now
+	if prev != 0 && now-prev <= hotKeepAliveWindow &&
+		cap(a.head) <= maxPooledBuffer &&
+		cap(a.respBuf) <= maxPooledBuffer &&
+		cap(a.rw.buf) <= maxPooledBuffer &&
+		cap(a.smallBody) <= maxPooledBuffer &&
+		cap(a.batchOut) <= maxPooledBuffer &&
+		cap(a.req.Header.kv) <= 32 &&
+		cap(a.rw.header.kv) <= 16 &&
+		!hc.closedFlag.Load() {
+		if a.rw.buf != nil {
+			a.respBuf = a.rw.buf[:0]
+		}
+		a.batchCount = 0
+		a.batchServed = 0
+		a.handler = nil
+		a.req.Body = nil
+		a.req.head = nil
+		a.req.ctx = nil
+		a.req.Trailer.reset()
+		a.rw.batch = nil
+		a.rw.batchTrailing = nil
+		a.rw.vec = [4][]byte{}
+		a.rw.writeErr = nil
+		hc.cached = a
+		return
+	}
+	a.recycleToPool()
+}
+
+func (a *asyncState) recycleToPool() {
+	if a.rw.ownedBuf != nil {
+		a.rw.releaseOwned()
+	}
+	if b := a.bodyBuf; b != nil {
+		a.bodyBuf = nil
+		uio.ReleaseBuffer(b)
+	}
+	if a.rw.buf != nil {
+		if cap(a.rw.buf) <= maxPooledBuffer {
+			a.respBuf = a.rw.buf[:0]
+		} else {
+			a.respBuf = make([]byte, 0, 512)
+		}
+		a.rw.buf = nil
+	} else if cap(a.respBuf) > maxPooledBuffer {
+		a.respBuf = make([]byte, 0, 512)
+	} else {
+		a.respBuf = a.respBuf[:0]
+	}
+	if cap(a.head) > maxPooledBuffer {
+		a.head = make([]byte, 0, 1024)
+	} else {
+		a.head = a.head[:0]
+	}
+	if cap(a.smallBody) > maxPooledBuffer {
+		a.smallBody = nil
+	} else {
+		a.smallBody = a.smallBody[:0]
+	}
+	a.batchCount = 0
+	a.batchServed = 0
+	if cap(a.batchOut) > maxPooledBuffer {
+		a.batchOut = nil
+	} else {
+		a.batchOut = a.batchOut[:0]
+	}
+	if cap(a.probeKV) > 32 {
+		a.probeKV = nil
+	} else if cap(a.probeKV) > 0 {
+		clear(a.probeKV[:cap(a.probeKV)])
+		a.probeKV = a.probeKV[:0]
+	}
+	a.smallReader.Reset(nil)
+	a.bodyView = nil
+	a.body = nil
+	a.dec = nil
+	a.handler = nil
+	a.hc = nil
+	a.rw.hc = nil
+	a.rw.conn = nil
+	a.rw.direct = nil
+	a.rw.baseBuf = nil
+	a.rw.batch = nil
+	a.rw.batchTrailing = nil
+	a.rw.vec = [4][]byte{}
+	a.rw.writeErr = nil
+	a.rw.header.release()
+	a.req.Method = ""
+	a.req.UpgradeProtocol = ""
+	a.req.URI = URI{}
+	a.req.Body = nil
+	a.req.head = nil
+	a.req.ctx = nil
+	a.req.Header.release()
+	a.req.Trailer.release()
+	a.req.resetPathParams()
+	asyncPool.Put(a)
 }
 
 func (a *asyncState) requestContext() context.Context {
-	if rc := a.reqCtx.Load(); rc != nil {
+	return a.hc.requestContext()
+}
+
+func (hc *httpConn) requestContext() context.Context {
+	if rc := hc.reqCtx.Load(); rc != nil {
 		if rc == closedReqCtx {
-			return a.closedBaseContext()
+			return hc.closedBaseContext()
 		}
 		return rc
 	}
-	parent := a.parentBaseContext()
+	parent := hc.parentBaseContext()
 	fresh := &reqContext{parent: parent}
-	if a.reqCtx.CompareAndSwap(nil, fresh) {
+	if hc.reqCtx.CompareAndSwap(nil, fresh) {
 		fresh.attachParentCancel()
 		return fresh
 	}
-	if rc := a.reqCtx.Load(); rc != nil {
+	if rc := hc.reqCtx.Load(); rc != nil {
 		if rc == closedReqCtx {
-			return a.closedBaseContext()
+			return hc.closedBaseContext()
 		}
 		return rc
 	}
-	return a.closedBaseContext()
+	return hc.closedBaseContext()
 }
 
-func (a *asyncState) parentBaseContext() context.Context {
-	if cc := a.hc.connCtx; cc != nil {
+func (hc *httpConn) parentBaseContext() context.Context {
+	if cc := hc.connCtx; cc != nil {
 		return cc
 	}
-	if fn := a.hc.srv.opts.BaseContext; fn != nil {
+	if fn := hc.srv.opts.BaseContext; fn != nil {
 		return fn()
 	}
 	return nil
 }
 
 //go:noinline
-func (a *asyncState) closedBaseContext() context.Context {
-	parent := a.parentBaseContext()
+func (hc *httpConn) closedBaseContext() context.Context {
+	parent := hc.parentBaseContext()
 	if parent == nil {
 		return closedReqCtx
 	}
@@ -115,10 +280,15 @@ func (a *asyncState) closedBaseContext() context.Context {
 	return c
 }
 
-func (a *asyncState) cancelReqCtx() {
-	if rc := a.reqCtx.Load(); rc != nil && rc != closedReqCtx {
-		if prev := a.reqCtx.Swap(nil); prev != nil && prev != closedReqCtx {
-			prev.cancel()
+func (hc *httpConn) cancelReqCtx() {
+	for {
+		rc := hc.reqCtx.Load()
+		if rc == nil || rc == closedReqCtx {
+			return
+		}
+		if hc.reqCtx.CompareAndSwap(rc, nil) {
+			rc.cancel()
+			return
 		}
 	}
 }
@@ -147,7 +317,23 @@ func (a *asyncState) abortRun(recovered any) {
 		buf = buf[:runtime.Stack(buf, false)]
 		log.Printf("uhttp: panic serving %v: %v\n%s", hc.remote, recovered, buf)
 	}
-	a.cancelReqCtx()
+	hc.cancelReqCtx()
+	if !a.rw.hijacked && a.rw.writeErr == nil && len(a.batchOut) > 0 {
+		// Flush responses already completed earlier in a pipeline batch before
+		// tearing down the connection for the panicking request, honoring
+		// outbound backpressure and sticky write errors.
+		_ = a.rw.flushBatch()
+		a.batchOut = a.batchOut[:0]
+	}
+	if a.batchCount > 1 {
+		st := hc.srv.stats.local()
+		st.totalRequests.Add(uint64(a.batchServed + 1))
+		if a.batchServed > 0 {
+			st.totalResponses.Add(uint64(a.batchServed))
+		}
+	}
+	a.rw.batch = nil
+	a.rw.batchTrailing = nil
 	a.rw.releaseOwned()
 	if b := a.bodyBuf; b != nil {
 		a.bodyBuf = nil
@@ -159,7 +345,12 @@ func (a *asyncState) abortRun(recovered any) {
 	hijacked := a.rw.hijacked
 	body := a.body
 	a.broken = true
-	a.phase.Store(asyncDone)
+	if hijacked {
+		hc.asyncOutcome.Store(outcomeHijack)
+	} else {
+		hc.asyncOutcome.Store(outcomeClose)
+	}
+	hc.asyncPhase.Store(asyncDone)
 	if body != nil {
 		body.release()
 	}
@@ -249,21 +440,23 @@ func (a *asyncState) drainUnreadBody(req *Request, ab *asyncBody) {
 }
 
 //go:noinline
-func (a *asyncState) completeSlow(hc *httpConn, req *Request, finished *bool) {
+func (a *asyncState) completeSlow(hc *httpConn, outcome uint32, finished *bool) {
 	// Slow completion: signal asyncDone BEFORE releasing pauses/workerActive
 	// so a resumed turn sees asyncDone and onClose can recycle hc once woken.
-	// When the connection must close cleanly (Connection: close, broken write,
-	// or shutdown) with no unread body or hijack, close directly to skip an
-	// extra Wake turn before teardown.
+	// When the connection must close cleanly with no streaming body, close
+	// directly to skip an extra Wake turn before teardown.
 	conn := hc.conn
 	body := a.body
-	directClose := body == nil && !a.rw.hijacked && !(req.hasBody() && !a.consumed.Load()) &&
-		(a.broken || req.Close || hc.srv.shuttingDown.Load())
-	if directClose && a.rw.buf != nil && cap(a.rw.buf) <= maxPooledBuffer {
-		a.respBuf = a.rw.buf[:0]
-		a.rw.buf = nil
+	directClose := body == nil && outcome == outcomeClose
+	if body == nil {
+		if outcome == outcomeKeepAlive {
+			a.cacheOrRecycle(hc, 0)
+		} else {
+			a.recycleToPool()
+		}
 	}
-	a.phase.Store(asyncDone)
+	hc.asyncOutcome.Store(outcome)
+	hc.asyncPhase.Store(asyncDone)
 	if body != nil {
 		body.release()
 	}
@@ -279,9 +472,15 @@ func (a *asyncState) completeSlow(hc *httpConn, req *Request, finished *bool) {
 
 func (a *asyncState) run() {
 	hc := a.hc
-	req := &hc.req
 	var finished bool
 	defer a.recoverRun(&finished)
+
+	if a.batchCount > 1 {
+		a.runBatch(hc, &finished)
+		return
+	}
+
+	req := &a.req
 
 	var ab *asyncBody
 	if a.hasSmallBody || req.hasBody() {
@@ -289,14 +488,14 @@ func (a *asyncState) run() {
 	} else {
 		req.Body = noBody
 	}
-	a.rw.resetAsync(a.respBuf, a.gate)
+	a.rw.resetAsync(a.respBuf, a.window)
 	if a.handler == nil {
 		a.rw.WriteHeader(StatusNotFound)
 		_, _ = a.rw.WriteString("not found\n")
 	} else {
 		a.handler.ServeHTTP(&a.rw, req)
 	}
-	a.cancelReqCtx()
+	hc.cancelReqCtx()
 	if ab != nil {
 		a.drainUnreadBody(req, ab)
 	}
@@ -310,7 +509,7 @@ func (a *asyncState) run() {
 		a.smallReader.Reset(nil)
 		uio.ReleaseBuffer(b)
 	}
-	// A response smaller than gate.window can still leave bytes queued on
+	// A response smaller than window can still leave bytes queued on
 	// EAGAIN with zero written bytes (no onBytesWritten report). Arm the write
 	// deadline here so fast keep-alive completion (which skips Wake) and
 	// directClose still enforce WriteTimeout.
@@ -319,94 +518,217 @@ func (a *asyncState) run() {
 	}
 	hc.srv.stats.local().totalResponses.Add(1)
 
-	// Fast keep-alive completion: when no close/hijack/unread-body/shutdown
-	// action is pending and no pipelined bytes arrived while the handler ran,
-	// publish asyncDone and skip Wake() completely. The next incoming request
-	// (or idle onTimer) finalizes lazily on its own turn, eliminating a full
-	// Wake round-trip and EAGAIN Recv per request.
-	if a.body == nil && !a.rw.hijacked && !a.broken && !req.Close &&
-		(!req.hasBody() || a.consumed.Load()) && !hc.srv.shuttingDown.Load() &&
-		a.phase.Load() == asyncRunning {
-		var due int64
+	outcome := outcomeKeepAlive
+	switch {
+	case a.rw.hijacked:
+		outcome = outcomeHijack
+	case req.hasBody() && !a.consumed.Load():
+		outcome = outcomeLingerUnread
+	case a.broken || req.Close || hc.srv.shuttingDown.Load():
+		outcome = outcomeClose
+	}
+
+	// Fast keep-alive completion: when no streaming body and no close/hijack/
+	// unread-body/shutdown action is pending, recycle a into asyncPool right
+	// here (the turn holds no pointer to a when a.body == nil), publish
+	// asyncIdle, and skip Wake() completely. The next incoming request (or idle
+	// onTimer) transitions lazily from stateAsync -> stateHead on its own turn.
+	if a.body == nil && outcome == outcomeKeepAlive && hc.asyncPhase.Load() == asyncRunning {
+		conn := hc.conn
+		var due, now int64
 		if d := hc.srv.opts.idleTimeout(); d > 0 {
-			now := nowNanoFor(d)
+			now = nowNanoFor(d)
 			hc.lastActive.Store(now)
 			due = now + int64(d) + hc.wakeJitter(d)
 		}
+		a.cacheOrRecycle(hc, now)
 		hc.idle.Store(true)
 		if hc.srv.shuttingDown.Load() {
 			// Shutdown raced with idle.Store(true): force Wake so finalizeAsync
 			// closes the connection even if Shutdown already scanned registry.
 			hc.idle.Store(false)
-		} else if conn := hc.conn; a.phase.CompareAndSwap(asyncRunning, asyncDone) {
-			// After publishing asyncDone, touch only locals (hc, conn): the turn
-			// may immediately finalize and reuse a, and once workerActive drops
-			// to 0 a concurrent onClose may recycle hc into connPool. Dekker
-			// check against onTimer clearing wakeArmedDue (and against a
-			// standing timer later than our idle deadline, e.g. IdleTimeout <
-			// HeaderTimeout).
+			if c := hc.cached; c != nil {
+				hc.cached = nil
+				c.recycleToPool()
+			}
+			hc.asyncOutcome.Store(outcomeClose)
+			hc.asyncPhase.Store(asyncDone)
+			hc.releaseReadAhead()
+			finished = true
+			hc.workerActive.Add(-1)
+			_ = conn.Close()
+			return
+		}
+		if hc.asyncPhase.CompareAndSwap(asyncRunning, asyncIdle) {
+			// After publishing asyncIdle, touch only locals (hc, conn): the turn
+			// may immediately borrow a fresh asyncState, and once workerActive
+			// drops to 0 a concurrent onClose may recycle hc into connPool.
 			needTimerWake := due != 0 && (hc.wakeArmedDue.Load() == 0 || hc.wakeArmedDue.Load() > due)
-			// Release workerActive before any Wake so onClose sees 0 and can
-			// recycle hc into connPool without leaving it to GC.
 			finished = true
 			hc.workerActive.Add(-1)
 			if needTimerWake {
 				_ = conn.Wake()
 			}
 			return
+		}
+		// A pipelined request arrived on the turn (phase became asyncNeedWake).
+		hc.idle.Store(false)
+		hc.asyncOutcome.Store(outcomeKeepAlive)
+		hc.asyncPhase.Store(asyncDone)
+		hc.releaseReadAhead()
+		finished = true
+		hc.workerActive.Add(-1)
+		_ = conn.Wake()
+		return
+	}
+	a.completeSlow(hc, outcome, &finished)
+}
+
+// runBatch executes a pipelined batch of bodyless HTTP/1.1 keep-alive requests
+// on one async worker turn, coalescing their responses into a.batchOut so the
+// batch completes in a single goroutine handoff and socket write when small.
+//
+//go:noinline
+func (a *asyncState) runBatch(hc *httpConn, finished *bool) {
+	req := &a.req
+	count := a.batchCount
+	a.batchServed = 0
+	a.batchOut = a.batchOut[:0]
+	outcome := outcomeKeepAlive
+	buf := a.respBuf
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			raw := a.head[a.batchEnds[i-1]:a.batchEnds[i]]
+			req.reset(hc.remote)
+			_, _, _ = tryParseHead(raw, req, hc.lim)
+			req.head = raw
+		}
+		req.Body = noBody
+		a.rw.resetAsync(buf, a.window)
+		a.rw.batch = &a.batchOut
+		if i < count-1 {
+			a.rw.batchTrailing = a.head[a.batchEnds[i]:]
+		}
+		if a.handler == nil {
+			a.rw.WriteHeader(StatusNotFound)
+			_, _ = a.rw.WriteString("not found\n")
 		} else {
-			// A pipelined request arrived on the turn (phase became asyncNeedWake).
-			hc.idle.Store(false)
+			a.handler.ServeHTTP(&a.rw, req)
+		}
+		a.rw.batchTrailing = nil
+		hc.cancelReqCtx()
+		a.broken = a.rw.finish() != nil
+		if a.rw.ownedBuf != nil {
+			a.rw.releaseOwned()
+		}
+		if a.rw.buf != nil && cap(a.rw.buf) <= maxPooledBuffer {
+			buf = a.rw.buf[:0]
+		}
+		a.batchServed++
+		if a.rw.hijacked {
+			outcome = outcomeHijack
+			break
+		}
+		if a.broken || req.Close || hc.srv.shuttingDown.Load() || hc.closedFlag.Load() {
+			outcome = outcomeClose
+			break
 		}
 	}
-	a.completeSlow(hc, req, &finished)
+	if !a.rw.hijacked && a.rw.writeErr == nil && len(a.batchOut) > 0 {
+		if err := a.rw.flushBatch(); err != nil {
+			a.broken = true
+			outcome = outcomeClose
+		}
+	}
+	a.rw.batch = nil
+	a.rw.batchTrailing = nil
+	if !a.rw.hijacked && hc.srv.opts.writeTimeout() > 0 && hc.wdAt.Load() == 0 && hc.conn.OutboundBuffered() > 0 {
+		hc.armWriteDeadline()
+	}
+	st := hc.srv.stats.local()
+	st.totalRequests.Add(uint64(a.batchServed))
+	st.totalResponses.Add(uint64(a.batchServed))
+	if outcome == outcomeKeepAlive && hc.asyncPhase.Load() == asyncRunning {
+		conn := hc.conn
+		var due, now int64
+		if d := hc.srv.opts.idleTimeout(); d > 0 {
+			now = nowNanoFor(d)
+			hc.lastActive.Store(now)
+			due = now + int64(d) + hc.wakeJitter(d)
+		}
+		a.cacheOrRecycle(hc, now)
+		hc.idle.Store(true)
+		if hc.srv.shuttingDown.Load() {
+			hc.idle.Store(false)
+			if c := hc.cached; c != nil {
+				hc.cached = nil
+				c.recycleToPool()
+			}
+			hc.asyncOutcome.Store(outcomeClose)
+			hc.asyncPhase.Store(asyncDone)
+			hc.releaseReadAhead()
+			*finished = true
+			hc.workerActive.Add(-1)
+			_ = conn.Close()
+			return
+		}
+		if hc.asyncPhase.CompareAndSwap(asyncRunning, asyncIdle) {
+			needTimerWake := due != 0 && (hc.wakeArmedDue.Load() == 0 || hc.wakeArmedDue.Load() > due)
+			*finished = true
+			hc.workerActive.Add(-1)
+			if needTimerWake {
+				_ = conn.Wake()
+			}
+			return
+		}
+		hc.idle.Store(false)
+		hc.asyncOutcome.Store(outcomeKeepAlive)
+		hc.asyncPhase.Store(asyncDone)
+		hc.releaseReadAhead()
+		*finished = true
+		hc.workerActive.Add(-1)
+		_ = conn.Wake()
+		return
+	}
+	a.completeSlow(hc, outcome, finished)
 }
 
 // dispatchAsync runs the handler as a task on the server's Executor; the turn
 // streams the request body to it via a bounded window (backpressure) and
 // finalizes on done.
 func (hc *httpConn) dispatchAsync() error {
-	gate := hc.gate.Load()
-	if gate == nil {
-		gate = newWriteGate(hc, hc.srv.ev.MaxOutboundBuffered)
-		hc.gate.Store(gate)
-	}
-	a := &hc.asyncBuf
-	if a.rw.req == nil {
-		a.rw.hc = hc
-		a.rw.conn = hc.conn
-		a.rw.req = &hc.req
-		a.rw.direct = hc.direct
-		a.rw.layered = hc.layered
-		a.rw.useOwned = hc.useOwned
-	}
+	a := hc.pending
+	hc.pending = nil
+	req := &a.req
 	a.key = hc.key
-	a.gate = gate
+	a.window = gateWindow(hc.srv.ev.MaxOutboundBuffered)
 	a.handler = hc.srv.handler()
 	a.body = nil
 	a.dec = nil
-	a.remaining = hc.req.ContentLength
+	a.remaining = req.ContentLength
 	a.finished = false
 	a.held = false
 	a.failed = false
 	a.broken = false
 	a.hasSmallBody = false
-	a.consumed.Store(false)
-	a.progressAt.Store(0)
 
-	hc.async = a
 	hc.state = stateAsync
+	hc.stream = nil
 	switch {
-	case hc.req.Chunked:
+	case req.Chunked:
+		a.consumed.Store(false)
+		a.progressAt.Store(0)
 		a.remaining = -1 // length unknown; the decoder finds the end
-		a.dec = &chunkStream{max: hc.maxBody, maxTrail: hc.lim.maxHeaderBytes, trailer: &hc.req.Trailer}
+		a.dec = &chunkStream{max: hc.maxBody, maxTrail: hc.lim.maxHeaderBytes, trailer: &req.Trailer}
 		a.body = newStreamBody(hc.conn, func() { _ = hc.conn.Wake() })
-		if !hc.req.ExpectContinue {
+		hc.stream = a
+		if !req.ExpectContinue {
 			a.progressAt.Store(time.Now().UnixNano())
 		}
 	case a.remaining == 0:
 		a.finished = true // no body, so no window
-	case !hc.req.ExpectContinue && a.remaining <= streamWindow && int64(hc.conn.InboundBuffered()) >= a.remaining:
+	case !req.ExpectContinue && a.remaining <= streamWindow && int64(hc.conn.InboundBuffered()) >= a.remaining:
+		a.progressAt.Store(0)
 		// Small fixed-length body already buffered whole in stateBody: detach
 		// the pooled inbound buffer zero-copy when supported (e.g. TLS), or
 		// copy into reusable smallBody, skipping streamBody/mutex/condvar.
@@ -445,8 +767,11 @@ func (hc *httpConn) dispatchAsync() error {
 		a.hasSmallBody = true
 		a.consumed.Store(true)
 	default:
+		a.consumed.Store(false)
+		a.progressAt.Store(0)
 		a.body = newStreamBody(hc.conn, func() { _ = hc.conn.Wake() })
-		if !hc.req.ExpectContinue && int64(hc.conn.InboundBuffered()) < a.remaining {
+		hc.stream = a
+		if !req.ExpectContinue && int64(hc.conn.InboundBuffered()) < a.remaining {
 			// Still arriving: the body timeout counts from here. A body
 			// already inbound whole is produced on this turn and needs no
 			// clock.
@@ -454,9 +779,9 @@ func (hc *httpConn) dispatchAsync() error {
 		}
 	}
 	if !a.finished || hc.conn.InboundBuffered() > 0 {
-		a.phase.Store(asyncNeedWake)
+		hc.asyncPhase.Store(asyncNeedWake)
 	} else {
-		a.phase.Store(asyncRunning)
+		hc.asyncPhase.Store(asyncRunning)
 	}
 	// Only update the wake timer when a body is actively streaming and needs
 	// BodyTimeout. Leaving an existing keep-alive/header wake timer armed when
@@ -473,13 +798,13 @@ func (hc *httpConn) dispatchAsync() error {
 	if !hc.srv.exec.Submit(a) {
 		// The executor refused the handler: release the async state and answer
 		// 503, like uio closing a connection whose turn was refused.
-		if b := a.bodyBuf; b != nil {
-			a.bodyBuf = nil
-			a.bodyView = nil
-			uio.ReleaseBuffer(b)
+		if a.batchCount > 1 {
+			hc.turnReqs++
 		}
 		hc.workerActive.Add(-1)
-		hc.async = nil
+		hc.stream = nil
+		hc.asyncPhase.Store(asyncIdle)
+		a.recycleToPool()
 		hc.replyError(StatusServiceUnavailable)
 		return ErrUnsupported
 	}
@@ -487,18 +812,15 @@ func (hc *httpConn) dispatchAsync() error {
 }
 
 // onAsyncRead runs on the turn while an async handler is in flight: it feeds
-// body bytes into the window, holds the connection's reads while the window is
-// full, and finalizes once the handler signals done.
+// body bytes into the window (for streaming requests), holds the connection's
+// reads while the window is full, and finalizes once the handler signals done.
 func (hc *httpConn) onAsyncRead() error {
-	a := hc.async
-	if a == nil {
-		return nil
-	}
-	if a.handlerDone() {
+	if hc.asyncFinished() {
 		// Nothing reads the window any more: finalize rather than refill it.
 		return hc.finalizeAsync()
 	}
-	if !a.finished && !a.failed {
+	a := hc.stream
+	if a != nil && !a.finished && !a.failed {
 		if a.held {
 			// The handler drained the window and resumed reads: the time the
 			// window was full does not count against the client.
@@ -545,7 +867,7 @@ func (hc *httpConn) onAsyncRead() error {
 		case ended:
 			a.body.finish()
 			a.finished = true
-		case full && !a.handlerDone():
+		case full && !hc.asyncFinished():
 			// The handler's release comes after its done: checked here, a
 			// release still to come undoes this pause, and one that came
 			// already took the intent back, which holdTurn rechecks.
@@ -556,21 +878,21 @@ func (hc *httpConn) onAsyncRead() error {
 			a.body.holdTurn()
 		}
 	}
-	if !a.finished && !a.failed && !a.held && !hc.retained.Load() {
+	if a != nil && !a.finished && !a.failed && !a.held && !hc.retained.Load() {
 		hc.scheduleWake()
 	}
-	if a.handlerDone() {
+	if hc.asyncFinished() {
 		return hc.finalizeAsync()
 	}
-	// Once the body is delivered, bytes still arriving are pipelined behind the
-	// pending response: mark asyncNeedWake so the worker wakes us on completion
-	// (if it already finished in the race window, finalize right away), and
-	// pause reads if pipelining passes the read-ahead bound.
-	if a.finished && !hc.retained.Load() {
-		if hc.conn.InboundBuffered() > 0 && !a.phase.CompareAndSwap(asyncRunning, asyncNeedWake) && a.handlerDone() {
+	// Once the body is delivered (or no streaming body), bytes still arriving
+	// are pipelined behind the pending response: mark asyncNeedWake so the
+	// worker wakes us on completion (if it already finished in the race window,
+	// finalize right away), and pause reads if pipelining passes the read-ahead bound.
+	if (a == nil || a.finished) && !hc.retained.Load() {
+		if hc.conn.InboundBuffered() > 0 && !hc.asyncPhase.CompareAndSwap(asyncRunning, asyncNeedWake) && hc.asyncFinished() {
 			return hc.finalizeAsync()
 		}
-		hc.holdReadAhead(a.handlerDone)
+		hc.holdReadAhead(hc.asyncFinished)
 	}
 	return nil
 }
@@ -580,9 +902,10 @@ func (hc *httpConn) onAsyncRead() error {
 // window inside that gap.
 var testHookAsyncHold atomic.Pointer[func()]
 
-// handlerDone reports whether the handler has returned.
-func (a *asyncState) handlerDone() bool {
-	return a.phase.Load() == asyncDone
+// asyncFinished reports whether the in-flight async handler has completed.
+func (hc *httpConn) asyncFinished() bool {
+	p := hc.asyncPhase.Load()
+	return p == asyncIdle || p == asyncDone
 }
 
 // bodyDue is when a streamed body that stopped arriving times out: timeout
@@ -605,7 +928,10 @@ func (a *asyncState) bodyDue(timeout time.Duration) int64 {
 // err once the bytes already delivered are read, and the connection's reads
 // stay paused until the handler returns, as the body will not be read whole.
 func (hc *httpConn) failBody(err error) {
-	a := hc.async
+	a := hc.stream
+	if a == nil {
+		return
+	}
 	a.failed = true
 	a.body.fail(err)
 	a.body.holdFailed()
@@ -613,9 +939,26 @@ func (hc *httpConn) failBody(err error) {
 
 // finalizeAsync completes an async request after its handler finished.
 func (hc *httpConn) finalizeAsync() error {
-	a := hc.async
-	hc.async = nil
-	if a.rw.hijacked {
+	phase := hc.asyncPhase.Load()
+	if a := hc.stream; a != nil {
+		hc.stream = nil
+		a.recycleToPool()
+	}
+	if phase == asyncIdle {
+		// Fast keep-alive completion already recycled asyncState and recorded
+		// hc.lastActive when the response ended; reset to stateHead without
+		// restarting the idle clock so onTimer honors the true IdleTimeout.
+		hc.state = stateHead
+		hc.headSince, hc.bodySince = 0, 0
+		if hc.conn.InboundBuffered() == 0 {
+			hc.scheduleWake()
+		}
+		return nil
+	}
+	outcome := hc.asyncOutcome.Load()
+	hc.asyncPhase.Store(asyncIdle)
+	switch outcome {
+	case outcomeHijack:
 		// Hijack/SwitchProtocols already marked retained, left Shutdown's
 		// registry, and cleared HTTP deadlines before returning conn to the
 		// driver; do not clear deadlines again after the driver may have set
@@ -623,56 +966,16 @@ func (hc *httpConn) finalizeAsync() error {
 		hc.closed = true
 		_ = hc.conn.Wake() // drain bytes buffered after the handoff
 		return nil
-	}
-	// Preserve reusable buffers bounded by maxPooledBuffer and drop per-request
-	// references before returning to idle keep-alive.
-	if a.rw.buf != nil {
-		if cap(a.rw.buf) <= maxPooledBuffer {
-			a.respBuf = a.rw.buf[:0]
-		} else {
-			a.respBuf = make([]byte, 0, 512)
-		}
-		a.rw.buf = nil
-	}
-	a.rw.baseBuf = nil
-	a.rw.req = nil
-	if cap(a.smallBody) > maxPooledBuffer {
-		a.smallBody = nil
-	} else {
-		a.smallBody = a.smallBody[:0]
-	}
-	a.smallReader.Reset(nil)
-	a.bodyView = nil
-	a.body = nil
-	a.dec = nil
-	a.handler = nil
-	hc.req.Body = nil
-	hc.req.resetPathParams()
-
-	// An unread request body must not be left to be parsed as the next request
-	// (request smuggling). Half-close so the response is delivered, then
-	// linger-drain inbound until the peer closes, like replyError.
-	if hc.req.hasBody() && !a.consumed.Load() {
+	case outcomeLingerUnread:
+		// An unread request body must not be left to be parsed as the next
+		// request (request smuggling). Half-close so the response is delivered,
+		// then linger-drain inbound until the peer closes, like replyError.
 		hc.dropWriteDeadline()
 		hc.beginLinger(0)
 		return nil
-	}
-	if a.broken || hc.req.Close || hc.srv.shuttingDown.Load() {
+	case outcomeClose:
 		hc.closed = true
 		_ = hc.conn.Close()
-		return nil
-	}
-	if hc.idle.Load() {
-		// Fast keep-alive completion already recorded hc.lastActive when the
-		// response ended; reset to stateHead without restarting the idle clock
-		// so a lazy finalize from onTimer honors the true IdleTimeout.
-		hc.state = stateHead
-		hc.head = hc.head[:0]
-		hc.headSince, hc.bodySince = 0, 0
-		hc.req.Trailer.reset()
-		if hc.conn.InboundBuffered() == 0 {
-			hc.scheduleWake()
-		}
 		return nil
 	}
 	hc.awaitNext()

@@ -33,41 +33,45 @@ import (
 	"github.com/urpc/uio/internal/writecontrol"
 )
 
-// layerOps is the set of optional interfaces a LayerHandler implements,
-// resolved once when the stack attaches it: the close paths read the table
-// instead of asserting at every call, and a layer without a capability costs
-// one nil check.
-type layerOps struct {
-	closing     func(LayerContext, error)                 // LayerCloser
-	closeWriter func(LayerContext) error                  // CloseWriter
-	held        func(LayerContext) int                    // OutboundHolder
-	turnEnd     func(LayerContext)                        // post-turn piggyback/batch flush
-	writev      func(LayerContext, [][]byte) (int, error) // optional vectored write
-	selfPaced   bool                                      // ARQ layer (e.g. ukcp) manages its own receive window
+// layerOpMask records which optional interfaces a LayerHandler implements,
+// resolved once when the stack attaches it. Storing a bitmask instead of bound
+// method closures avoids 5-6 heap closure allocations per layered connection.
+type layerOpMask uint8
+
+const (
+	opClosing layerOpMask = 1 << iota
+	opCloseWriter
+	opHeld
+	opTurnEnd
+	opWritev
+	opSelfPaced
+)
+
+type layerTurnEnder interface{ OnTurnEnd(LayerContext) }
+type layerWritevHandler interface {
+	OnWritev(LayerContext, [][]byte) (int, error)
 }
 
-// opsOf resolves a LayerHandler's optional interfaces.
-func opsOf(h LayerHandler) layerOps {
-	var ops layerOps
-	if closer, ok := h.(LayerCloser); ok {
-		ops.closing = closer.OnClosing
+// opsOf resolves a LayerHandler's optional interfaces into a compact bitmask.
+func opsOf(h LayerHandler) layerOpMask {
+	var ops layerOpMask
+	if _, ok := h.(LayerCloser); ok {
+		ops |= opClosing
 	}
-	if closeWriter, ok := h.(CloseWriter); ok {
-		ops.closeWriter = closeWriter.CloseWrite
+	if _, ok := h.(CloseWriter); ok {
+		ops |= opCloseWriter
 	}
-	if holder, ok := h.(OutboundHolder); ok {
-		ops.held = holder.OutboundHeld
+	if _, ok := h.(OutboundHolder); ok {
+		ops |= opHeld
 	}
-	if finisher, ok := h.(interface{ OnTurnEnd(LayerContext) }); ok {
-		ops.turnEnd = finisher.OnTurnEnd
+	if _, ok := h.(layerTurnEnder); ok {
+		ops |= opTurnEnd
 	}
-	if wv, ok := h.(interface {
-		OnWritev(LayerContext, [][]byte) (int, error)
-	}); ok {
-		ops.writev = wv.OnWritev
+	if _, ok := h.(layerWritevHandler); ok {
+		ops |= opWritev
 	}
 	if sp, ok := h.(interface{ SelfPaced() bool }); ok && sp.SelfPaced() {
-		ops.selfPaced = true
+		ops |= opSelfPaced
 	}
 	return ops
 }
@@ -88,7 +92,8 @@ type layerNode struct {
 	conn         LayerHandler // the layer's instance on this connection
 	upper        Upper        // the face the layer delivers up, cached to allocate nothing
 
-	ops    layerOps
+	ops          layerOpMask
+	directSender layerDirectSender // inline DirectSender storage; avoids per-connection interface boxing
 	opened atomic.Bool // the layer's OnOpen ran; set on a turn
 	ended  atomic.Bool // the layer ended its stream up; set on a turn, read by CloseWrite/State
 	// gate packs the two facts a write is admitted by: openUp, the layer
@@ -466,20 +471,13 @@ func (l *layerNode) DetachInbound(n int) (*bytebuf.Buffer, []byte, bool) {
 
 // connDirectSender exposes opt-in off-turn DirectSender on a single-layer stack
 // whose layer implements writecontrol.DirectLayerWriter above a native socket.
-// Regular Conn.Write/Writev are unaffected and preserve DESIGN §17 #16.
+// directSender is initialized once in stackDriver.OnOpen so concurrent reads
+// are race-free. Regular Conn.Write/Writev preserve DESIGN §17 #16.
 func (l *layerNode) connDirectSender() writecontrol.DirectSender {
-	if l == nil || l.index != 0 || !l.isTop() {
+	if l == nil || l.directSender.l == nil {
 		return nil
 	}
-	dl, ok := l.conn.(writecontrol.DirectLayerWriter)
-	if !ok {
-		return nil
-	}
-	ds := directSocketOf(l.stack.socket)
-	if ds == nil {
-		return nil
-	}
-	return layerDirectSender{l: l, dl: dl, ds: ds}
+	return &l.directSender
 }
 
 type layerDirectSender struct {
@@ -488,7 +486,7 @@ type layerDirectSender struct {
 	ds writecontrol.DirectSocket
 }
 
-func (d layerDirectSender) WriteDirect(p []byte) (int, bool, error) {
+func (d *layerDirectSender) WriteDirect(p []byte) (int, bool, error) {
 	if len(p) == 0 {
 		return 0, true, nil
 	}
@@ -518,7 +516,7 @@ func (d layerDirectSender) WriteDirect(p []byte) (int, bool, error) {
 	return n, true, err
 }
 
-func (d layerDirectSender) WritevDirect(vec [][]byte) (int, bool, error) {
+func (d *layerDirectSender) WritevDirect(vec [][]byte) (int, bool, error) {
 	size := 0
 	for _, segment := range vec {
 		size += len(segment)
@@ -578,8 +576,8 @@ func (l *layerNode) OutboundBuffered() int {
 	if fq := l.files.Load(); fq != nil {
 		held += clampInt64ToInt(fq.pending.Load())
 	}
-	if l.ops.held != nil && !l.stack.closedStack() {
-		held += l.ops.held(layerCtx{l})
+	if l.ops&opHeld != 0 && !l.stack.closedStack() {
+		held += l.conn.(OutboundHolder).OutboundHeld(layerCtx{l})
 	}
 	return held + l.lower.OutboundBuffered()
 }
@@ -675,8 +673,8 @@ func (l *layerNode) Writev(vec [][]byte) (int, error) {
 		// layer may embed PassThrough and override its write transform.
 		// A packet bottom must join: socket Writev sends separate datagrams.
 		n, err = l.lower.Writev(vec)
-	} else if l.ops.writev != nil {
-		n, err = l.ops.writev(layerCtx{l}, vec)
+	} else if l.ops&opWritev != 0 {
+		n, err = l.conn.(layerWritevHandler).OnWritev(layerCtx{l}, vec)
 	} else {
 		// One write whole, as the socket's Writev is: segments passed one by
 		// one would interleave with another writer's.

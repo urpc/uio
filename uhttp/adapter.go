@@ -215,6 +215,9 @@ func (a *httpRWAdapter) SetWriteDeadline(deadline time.Time) error {
 	if rw == nil || rw.hijacked || rw.conn == nil {
 		return http.ErrNotSupported
 	}
+	if err := rw.flushBatch(); err != nil {
+		return err
+	}
 	rw.customWriteDL = true
 	if rw.hc != nil {
 		return rw.hc.setCustomWriteDeadline(deadline)
@@ -227,6 +230,9 @@ func (a *httpRWAdapter) SetReadDeadline(deadline time.Time) error {
 	rw := responseWriterOf(a.w)
 	if rw == nil || rw.hijacked || rw.conn == nil {
 		return http.ErrNotSupported
+	}
+	if err := rw.flushBatch(); err != nil {
+		return err
 	}
 	rw.customReadDL = true
 	return rw.conn.SetReadDeadline(deadline)

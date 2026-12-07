@@ -66,29 +66,54 @@ type stackDriver struct {
 	halfOpen bool // AllowHalfOpen: the Handler may outlive its peer's end
 }
 
+// singleLayerStack co-allocates the common single-layer stack (e.g. TLS), its
+// sole layerNode, the layers slice backing array, and the two timer slots in a
+// single heap object instead of four separate allocations per connection.
+type singleLayerStack struct {
+	stack  stack
+	node   layerNode
+	ptrs   [1]*layerNode
+	timers [2]timerSlot
+}
+
 func (h *stackDriver) OnOpen(socket Conn) {
 	packetBottom := len(h.layers) > 0 && isPacketLayer(h.layers[0]) &&
 		socket.LocalAddr() != nil && packetNetwork(socket.LocalAddr().Network())
-	c := &stack{top: h.top, socket: socket, limit: h.limit, inLimit: h.inLimit, halfOpen: h.halfOpen, packetBottom: packetBottom}
+	layers := h.layers
+	var c *stack
+	if len(layers) == 1 {
+		s := &singleLayerStack{
+			stack: stack{top: h.top, socket: socket, limit: h.limit, inLimit: h.inLimit, halfOpen: h.halfOpen, packetBottom: packetBottom},
+		}
+		c = &s.stack
+		c.layers = s.ptrs[:]
+		c.inlineTimers = &s.timers
+		s.node.stack = c
+		s.node.index = 0
+		s.node.lower = socketLower{Conn: socket, stack: c}
+		s.node.upper = layerUpper{&s.node}
+		c.layers[0] = &s.node
+	} else {
+		c = &stack{top: h.top, socket: socket, limit: h.limit, inLimit: h.inLimit, halfOpen: h.halfOpen, packetBottom: packetBottom}
+		c.layers = make([]*layerNode, len(layers))
+		// Nodes share one allocation; the pointer slice keeps their indexed faces.
+		nodes := make([]layerNode, len(layers))
+		var below Conn = socketLower{Conn: socket, stack: c}
+		for i := range layers {
+			node := &nodes[i]
+			node.stack = c
+			node.index = i
+			node.lower = below
+			node.upper = layerUpper{node}
+			c.layers[i] = node
+			below = node
+		}
+	}
 	if st, ok := socket.(interface{ InOwnTurn() bool }); ok {
 		c.socketTurn = st
 	}
 	if probe, ok := stackStateOf(socket).(*dialProbe); ok {
 		c.probe.Store(probe)
-	}
-	layers := h.layers
-	c.layers = make([]*layerNode, len(layers))
-	// Nodes share one allocation; the pointer slice keeps their indexed faces.
-	nodes := make([]layerNode, len(layers))
-	var below Conn = socketLower{Conn: socket, stack: c}
-	for i := range layers {
-		node := &nodes[i]
-		node.stack = c
-		node.index = i
-		node.lower = below
-		node.upper = layerUpper{node}
-		c.layers[i] = node
-		below = node
 	}
 	setStackState(socket, c)
 	c.firstHeld = -1
@@ -96,14 +121,22 @@ func (h *stackDriver) OnOpen(socket Conn) {
 		node := c.layers[i]
 		node.conn = layer.Attach(layerCtx{node})
 		node.ops = opsOf(node.conn)
-		if node.ops.held != nil {
+		if node.ops&opHeld != 0 {
 			c.holders = true
 			if c.firstHeld < 0 {
 				c.firstHeld = i
 			}
 		}
-		if node.ops.turnEnd != nil {
+		if node.ops&opTurnEnd != 0 {
 			c.hasTurnEnd = true
+		}
+	}
+	if len(layers) == 1 {
+		node := c.layers[0]
+		if dl, ok := node.conn.(writecontrol.DirectLayerWriter); ok {
+			if ds := directSocketOf(socket); ds != nil {
+				node.directSender = layerDirectSender{l: node, dl: dl, ds: ds}
+			}
 		}
 	}
 	c.enterTurnOwner()
@@ -219,9 +252,10 @@ type stack struct {
 	// one-shot timer has fired or a timer is cancelled.
 	hasTimers atomic.Bool
 	armedNano atomic.Int64
-	timerMu   sync.Mutex
-	timers    []timerSlot
-	armed     time.Time
+	timerMu      sync.Mutex
+	timers       []timerSlot
+	inlineTimers *[2]timerSlot // backing storage for singleLayerStack; assigned lazily on first arm
+	armed        time.Time
 }
 
 // closePlan is a close a layer began for itself — through LayerContext.Close
@@ -557,8 +591,8 @@ func (c *stack) runTurnEnds() {
 	if c.hasTurnEnd && !c.over() {
 		for i := len(c.layers) - 1; i >= 0; i-- {
 			node := c.layers[i]
-			if node.ops.turnEnd != nil && node.opened.Load() && !c.over() {
-				node.ops.turnEnd(layerCtx{node})
+			if node.ops&opTurnEnd != 0 && node.opened.Load() && !c.over() {
+				node.conn.(layerTurnEnder).OnTurnEnd(layerCtx{node})
 			}
 		}
 	}
@@ -670,8 +704,8 @@ func (c *stack) noteHeldPeak() {
 func (c *stack) heldOutput() int {
 	held := 0
 	for _, layer := range c.layers[max(c.firstHeld, 0):] {
-		if layer.ops.held != nil {
-			held += layer.ops.held(layerCtx{layer})
+		if layer.ops&opHeld != 0 {
+			held += layer.conn.(OutboundHolder).OutboundHeld(layerCtx{layer})
 		}
 	}
 	return held
@@ -917,7 +951,7 @@ func (c *stack) inbound(layer *layerNode) error {
 		// on this layer — asks for the turn. The layers above it go on
 		// draining what it delivered. A packet bottom is never paced: a
 		// datagram it does not take is gone.
-		if !packetBottom && !layer.ops.selfPaced && layer.held() >= c.deliverBound() {
+		if !packetBottom && layer.ops&opSelfPaced == 0 && layer.held() >= c.deliverBound() {
 			layer.paced.Store(true)
 			return nil
 		}
@@ -1217,7 +1251,11 @@ func (c *stack) setTimer(slot int, when time.Time, every time.Duration) error {
 		if when.IsZero() {
 			return nil
 		}
-		c.timers = make([]timerSlot, len(c.layers)+1)
+		if c.inlineTimers != nil {
+			c.timers = c.inlineTimers[:]
+		} else {
+			c.timers = make([]timerSlot, len(c.layers)+1)
+		}
 	}
 	wasActive := !c.timers[slot].when.IsZero()
 	c.timers[slot] = timerSlot{when: when, every: every}

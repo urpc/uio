@@ -115,8 +115,8 @@ func (l *layerNode) closeWalk(cause error, graceful bool) error {
 	if c.noLayerCalls() {
 		return net.ErrClosed
 	}
-	if l.ops.closing != nil && l.openUp() {
-		l.ops.closing(layerCtx{l}, cause)
+	if l.ops&opClosing != 0 && l.openUp() {
+		l.conn.(LayerCloser).OnClosing(layerCtx{l}, cause)
 	}
 	below, ok := l.lower.(*layerNode)
 	if !ok {
@@ -140,7 +140,7 @@ func (l *layerNode) closeWalk(cause error, graceful bool) error {
 // before the end does. A layer with no way to end one direction does not
 // support it. Calling it again does nothing.
 func (l *layerNode) CloseWrite() error {
-	if l.ops.closeWriter == nil {
+	if l.ops&opCloseWriter == 0 {
 		return ErrUnsupported
 	}
 	if l.stack.over() {
@@ -172,17 +172,17 @@ func (l *layerNode) shutDown() (bool, error) {
 			return true, net.ErrClosed
 		}
 		ctx := layerCtx{l}
-		if (l.ops.held != nil && l.ops.held(ctx) > 0) || l.queuedFileBytes() > 0 {
+		if (l.ops&opHeld != 0 && l.conn.(OutboundHolder).OutboundHeld(ctx) > 0) || l.queuedFileBytes() > 0 {
 			// Held bytes or queued SendFile ranges not yet sent below:
 			// publish again before rechecking so a drain that finishes
 			// concurrently still finds shutPending.
 			l.shutPending.Store(true)
-			if (l.ops.held != nil && l.ops.held(ctx) > 0) || l.queuedFileBytes() > 0 {
+			if (l.ops&opHeld != 0 && l.conn.(OutboundHolder).OutboundHeld(ctx) > 0) || l.queuedFileBytes() > 0 {
 				return false, nil
 			}
 			continue
 		}
-		err := l.ops.closeWriter(ctx)
+		err := l.conn.(CloseWriter).CloseWrite(ctx)
 		l.stack.shutsPending.Add(-1)
 		return true, err
 	}

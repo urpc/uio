@@ -32,6 +32,7 @@ import (
 
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/peeraddr"
+	"github.com/urpc/uio/internal/plocal"
 	"github.com/urpc/uio/internal/readcontrol"
 	"github.com/urpc/uio/internal/writecontrol"
 )
@@ -39,7 +40,7 @@ import (
 // rescueEpoch is the monotonic origin passed to shardpool.Pool.Rescue.
 var rescueEpoch = time.Now()
 
-type connState int
+type connState uint8
 
 const (
 	stateHead  connState = iota // accumulating the request head
@@ -48,81 +49,65 @@ const (
 )
 
 // httpConn is one connection's HTTP state machine, reused across keep-alive
-// requests. Framing and I/O run on the connection's turns while each handler
-// invocation runs asynchronously on the server's Executor. Once the connection
-// closes and no worker is active, it returns to connPool unless retained by a
-// protocol handoff.
+// requests. Idle connections carry only connection metadata; per-request
+// buffers, parsed Request, responseWriter, and asyncState live in asyncPool and
+// are borrowed only while a request is in flight so 1M+ idle connections retain
+// minimal Go heap. Hot per-request fields are packed into the first two cache
+// lines to minimize L1/L3 misses at 4k-32k active connections. Once the
+// connection closes and no worker is active, it returns to connPool unless
+// retained by a protocol handoff.
 type httpConn struct {
-	srv      *Server
-	conn     uio.Conn
-	direct   writecontrol.DirectSender // non-nil on native sockets and single-layer DirectLayerWriter stacks (e.g. utls)
-	layered  bool                      // true when conn wraps a layer stack (16 KiB TLS record coalescing)
-	useOwned bool                      // true only on plain stdio connections where WriteOwned avoids a copy
+	// Cache line 0 (0..63): shared turn + worker hot completion fields.
+	srv          *Server
+	conn         uio.Conn
+	cached       *asyncState                // hot keep-alive connection's retained asyncState (synchronized by asyncPhase/workerActive)
+	lastActive   atomic.Int64               // unix nano the connection opened or last ended a response
+	wakeArmedDue atomic.Int64               // unix nano of the currently armed wake deadline (0: none)
+	reqCtx       atomic.Pointer[reqContext] // lazily built Request.Context(); cancelled on handler return or close
+	workerActive atomic.Int32               // 1 while an async worker runs, 0 otherwise
+	asyncPhase   atomic.Uint32              // asyncIdle / asyncRunning / asyncNeedWake / asyncDone
 
-	state     connState
-	head      []byte // pooled head accumulation buffer
-	req       Request
-	respBuf   []byte // lazy error-reply buffer (only allocated on replyError)
-	lim       limits
-	maxBody   int64
-	remote    netip.AddrPort
-	key       uint32 // executor shard key, stable for the connection's life
-	closed        bool
-	lingering     bool        // error reply sent; draining inbound before close (avoid RST)
-	lingerDrained int         // inbound bytes discarded while lingering
-	lingerLimit   int         // byte cap for lingering drain (0 = time-bounded only)
-	// Hot completion fields touched together at the end of asyncState.run(),
-	// kept contiguous right before asyncBuf to minimize L3 cache misses at
-	// 32k+ concurrent connections.
-	idle         atomic.Bool  // keep-alive waiting (no request in flight)
-	workerActive atomic.Int32 // 1 while an async worker runs asyncBuf.run(), 0 otherwise
-	lastActive   atomic.Int64 // unix nano the connection opened or last ended a response
-	wakeArmedDue atomic.Int64 // unix nano of the currently armed wake deadline (0: none)
-	wdAt         atomic.Int64 // when write deadline was last set (0: none)
-	async        *asyncState  // non-nil while an async handler runs
-	asyncBuf     asyncState   // embedded reusable asyncState for keep-alive requests
-	// gate holds async handlers' writes for room; built by the first async
-	// dispatch. Atomic: the write observer reads it on any goroutine.
-	gate atomic.Pointer[writeGate]
-	// ahead holds input while a response is pending and the client pipelines
-	// beyond it; built on the first such turn. Atomic: the handler's goroutine
-	// releases it.
-	ahead atomic.Pointer[readcontrol.Pause]
+	// Cache line 1 (64..127): hot turn parse/dispatch + worker fields (58B).
+	pending     *asyncState // turn-owned pooled request state while accumulating head/body; nil when idle or dispatched
+	stream      *asyncState // non-nil only while a streaming-body async request (body != nil) is in flight
+	wdAt        atomic.Int64
+	prevReqNano int64 // coarse unix nano of previous request end (0: first request; worker-owned)
+	turnReqs    uint64
+	headSince   int64 // unix nano a pending head's clock started (0: none)
+	key         uint32 // executor shard key, stable for the connection's life
+	state       connState
+	closed      bool
+	lingering   bool
+	idle        atomic.Bool // keep-alive waiting (no request in flight)
+	closedFlag  atomic.Bool // set in onClose before waking/ending writeGate
+	retained    atomic.Bool // hijacked/tunneled: leave to GC rather than connPool
 
-	headSince int64 // unix nano a pending head's clock started: the open for the first head, its first byte for later ones (0: none)
-	bodySince int64 // unix nano of the turn that left a body incomplete (0: none)
+	// Cache line 2 (128..191): read-only parse metadata set once on open (64B).
+	lim     limits
+	remote  netip.AddrPort
+	maxBody int64
 
-	// wdMu orders arming against clearing wdAt; see noteWriteProgress.
-	wdMu sync.Mutex
-
-	// retained marks state that code outliving the connection may still
-	// reach — the driver of a hijacked or tunneled connection — so its close
-	// leaves it to the garbage collector rather than to connPool. Atomic:
-	// Hijack/SwitchProtocols set it from the handler goroutine.
-	retained    atomic.Bool
-	customWD    atomic.Bool // true while an active handler holds a custom SetWriteDeadline
-	poolKeyed   atomic.Bool // true while counted in srv.pool via AddKey
-	gateWatched atomic.Bool // true once writecontrol.Watch is bound for layered writeGate wakeups
-
-	// prev, next and registered place the connection in its shard of the
-	// server's registry while it serves HTTP; see connRegistry.
-	prev, next *httpConn
-	registered bool
-
-	// Per-turn request count accumulated during onRead and flushed to the
-	// local stats stripe once per turn, avoiding per-request atomic updates.
-	turnReqs uint64
-
-	// selfBox points to the immutable any(hc) header co-allocated in
-	// pooledHTTPConn so onOpen publishes userdata without boxing per connection.
-	selfBox *any
-
-	// tlsState caches the settled TLS ConnectionState when c carries a TLS layer
-	// (e.g. utls), resolved once on open; nil for plain connections.
-	tlsState *tls.ConnectionState
-	// connCtx holds the connection-scoped base context produced by
-	// Options.ConnContext once on open; nil when ConnContext is unset.
-	connCtx context.Context
+	// Cold / rare fields (error reply, lingering, backpressure, timeouts,
+	// registry, TLS state, connection context) — untouched on hot keep-alive.
+	direct        writecontrol.DirectSender // non-nil on native sockets and single-layer DirectLayerWriter stacks (e.g. utls)
+	respBuf       []byte                    // lazy error-reply buffer (only allocated on replyError)
+	lingerDrained int                       // inbound bytes discarded while lingering
+	lingerLimit   int                       // byte cap for lingering drain (0 = time-bounded only)
+	asyncOutcome  atomic.Uint32             // outcomeKeepAlive / outcomeClose / outcomeHijack / outcomeLingerUnread
+	gate          atomic.Pointer[writeGate] // lazily allocated only when outbound hits backpressure
+	ahead         atomic.Pointer[readcontrol.Pause]
+	bodySince     int64 // unix nano of the turn that left a body incomplete (0: none)
+	wdMu          sync.Mutex
+	layered       bool        // true when conn wraps a layer stack (16 KiB TLS record coalescing)
+	useOwned      bool        // true only on plain stdio connections where WriteOwned avoids a copy
+	customWD      atomic.Bool // true while an active handler holds a custom SetWriteDeadline
+	poolKeyed     atomic.Bool // true while counted in srv.pool via AddKey
+	gateWatched   atomic.Bool // true once writecontrol.Watch is bound for layered writeGate wakeups
+	registered    bool
+	prev, next    *httpConn
+	selfBox       *any
+	tlsState      atomic.Pointer[tls.ConnectionState]
+	connCtx       context.Context
 }
 
 // pooledHTTPConn co-allocates an immutable userdata box alongside httpConn.
@@ -133,26 +118,19 @@ type pooledHTTPConn struct {
 	conn httpConn
 }
 
-// connPool recycles connection state between connections. OnClose is a
-// connection's final callback — uio runs nothing of it afterwards, its
-// observer's reports included — so once workerActive is 0, the state is free.
-var connPool = sync.Pool{New: func() any {
-	p := &pooledHTTPConn{
-		conn: httpConn{
-			head: make([]byte, 0, 1024),
-			req:  Request{Header: Header{kv: make([]headerKV, 0, 8)}},
-			asyncBuf: asyncState{
-				respBuf: make([]byte, 0, 512),
-				rw:      responseWriter{header: Header{kv: make([]headerKV, 0, 4)}},
-			},
-		},
-	}
-	p.box = &p.conn
-	p.conn.selfBox = &p.box
-	p.conn.asyncBuf.hc = &p.conn
-	p.conn.req.async = &p.conn.asyncBuf
-	return &p.conn
-}}
+// connPool recycles lightweight idle connection state between connections,
+// fronted by a per-P plocal.Cache to eliminate cross-P sync.Pool churn under
+// high connection-turnover workloads (e.g. limited-conn).
+var connPool plocal.Cache[*httpConn]
+
+func init() {
+	connPool.Init(func() *httpConn {
+		p := &pooledHTTPConn{}
+		p.box = &p.conn
+		p.conn.selfBox = &p.box
+		return &p.conn
+	})
+}
 
 // maxPooledBuffer bounds the head and response buffers a recycled connection
 // keeps: one that grew past it for a large head goes, so the pool does not
@@ -168,16 +146,10 @@ func connKey(hc *httpConn) uint32 {
 }
 
 func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
-	hc := connPool.Get().(*httpConn)
+	hc := connPool.Get()
 	hc.srv, hc.conn = srv, c
 	hc.direct = writecontrol.DirectSenderOf(c)
 	_, hc.layered = c.(interface{ Unwrap() uio.Conn })
-	if hc.layered {
-		if tl, ok := uio.FindLayer[interface{ State() tls.ConnectionState }](c); ok {
-			cs := tl.State()
-			hc.tlsState = &cs
-		}
-	}
 	if srv.opts.ConnContext != nil {
 		base := context.Background()
 		if srv.opts.BaseContext != nil {
@@ -192,12 +164,6 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 		}
 	}
 	hc.useOwned = hc.direct == nil && !hc.layered
-	hc.asyncBuf.rw.hc = hc
-	hc.asyncBuf.rw.conn = c
-	hc.asyncBuf.rw.req = &hc.req
-	hc.asyncBuf.rw.direct = hc.direct
-	hc.asyncBuf.rw.layered = hc.layered
-	hc.asyncBuf.rw.useOwned = hc.useOwned
 	hc.lim = srv.opts.limits()
 	hc.maxBody = srv.opts.maxBodyBytes()
 	if sk, ok := c.(interface{ ShardKey() uint32 }); ok {
@@ -212,9 +178,6 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	if srv.pool != nil {
 		srv.pool.AddKey()
 		hc.poolKeyed.Store(true)
-	}
-	if g := hc.gate.Load(); g != nil {
-		g.window = gateWindow(srv.ev.MaxOutboundBuffered)
 	}
 	if ap, ok := peeraddr.RemoteAddrPort(c); ok {
 		hc.remote = ap
@@ -248,6 +211,61 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	return hc
 }
 
+// getTLSState lazily resolves and caches the connection's TLS state only when
+// a handler reads Request.TLS(), avoiding a ~200B heap copy per idle TLS conn.
+func (hc *httpConn) getTLSState() *tls.ConnectionState {
+	if !hc.layered {
+		return nil
+	}
+	if cs := hc.tlsState.Load(); cs != nil {
+		return cs
+	}
+	if tl, ok := uio.FindLayer[interface{ State() tls.ConnectionState }](hc.conn); ok {
+		cs := tl.State()
+		if hc.tlsState.CompareAndSwap(nil, &cs) {
+			return &cs
+		}
+		return hc.tlsState.Load()
+	}
+	return nil
+}
+
+// ensureWriteGate lazily creates hc.gate only when an async write actually
+// hits outbound backpressure, keeping idle and un-stalled connections gate-free.
+func (hc *httpConn) ensureWriteGate() *writeGate {
+	if g := hc.gate.Load(); g != nil {
+		return g
+	}
+	g := newWriteGate(hc, hc.srv.ev.MaxOutboundBuffered)
+	if hc.gate.CompareAndSwap(nil, g) {
+		if hc.closedFlag.Load() {
+			g.end()
+		}
+		return g
+	}
+	return hc.gate.Load()
+}
+
+func (hc *httpConn) acquirePending() *asyncState {
+	if hc.pending == nil {
+		if a := hc.cached; a != nil {
+			hc.cached = nil
+			a.head = a.head[:0]
+			hc.pending = a
+		} else {
+			hc.pending = acquireAsyncState(hc)
+		}
+	}
+	return hc.pending
+}
+
+func (hc *httpConn) releasePending() {
+	if a := hc.pending; a != nil {
+		hc.pending = nil
+		a.recycleToPool()
+	}
+}
+
 // wakeJitter spreads multi-second wake deadlines across 128 × 4ms timewheel
 // slots (0..508ms) so connections accepted within the same 100ms coarse clock
 // tick do not pile into one bucket and contend on the wheel lock when re-arming.
@@ -269,7 +287,7 @@ func (hc *httpConn) wakeDue() int64 {
 		return 0
 	}
 	if hc.state == stateAsync {
-		return hc.async.bodyDue(hc.srv.opts.bodyTimeout())
+		return hc.stream.bodyDue(hc.srv.opts.bodyTimeout())
 	}
 	if hc.state == stateHead && hc.headSince != 0 {
 		if d := hc.srv.opts.headerTimeout(); d > 0 {
@@ -346,34 +364,42 @@ func (hc *httpConn) onReadLoop() error {
 	for !hc.closed && !hc.lingering {
 		switch hc.state {
 		case stateHead:
-			if len(hc.head) == 0 {
+			if hc.pending == nil || len(hc.pending.head) == 0 {
 				chunk := hc.conn.PeekChunk()
 				if len(chunk) == 0 {
 					hc.scheduleWake()
 					return nil
 				}
-				if len(chunk) <= min(2048, hc.lim.maxHeaderBytes) {
+				if len(chunk) <= min(4096, hc.lim.maxHeaderBytes) {
 					// Single-pass owned parse when the inbound chunk is small:
-					// copies once into hc.head and parses in one scan, avoiding
+					// copies once into a.head and parses in one scan, avoiding
 					// the CRLFCRLF pre-scan + second parse pass.
-					hc.head = append(hc.head[:0], chunk...)
-					hc.req.reset(hc.remote)
-					consumed, complete, err := tryParseHead(hc.head, &hc.req, hc.lim)
+					a := hc.acquirePending()
+					a.head = append(a.head[:0], chunk...)
+					a.req.reset(hc.remote)
+					consumed, complete, err := tryParseHead(a.head, &a.req, hc.lim)
 					if err != nil {
-						hc.head = hc.head[:0]
+						hc.releasePending()
 						hc.handleParseError(err)
 						return nil
 					}
 					if complete {
-						hc.head = hc.head[:consumed]
-						_, _ = hc.conn.Discard(consumed)
+						totalConsumed := consumed
+						hadMoreInChunk := consumed < len(a.head)
+						if hadMoreInChunk && canPipelineBatch(&a.req) && !hc.srv.shuttingDown.Load() {
+							a.batchCount = 1
+							a.batchEnds[0] = uint32(consumed)
+							totalConsumed = hc.collectPipelineFromHead(a, consumed)
+						}
+						a.head = a.head[:totalConsumed]
+						_, _ = hc.conn.Discard(totalConsumed)
 						hc.headSince = 0
-						if err := hc.finishStartRequest(); err != nil {
+						if err := hc.finishStartRequest(hadMoreInChunk); err != nil {
 							return nil
 						}
 						continue
 					}
-					// Incomplete head: discard the bytes now owned in hc.head and
+					// Incomplete head: discard the bytes now owned in a.head and
 					// let accumulateHead gather the rest on future reads.
 					_, _ = hc.conn.Discard(len(chunk))
 				}
@@ -432,8 +458,9 @@ func (hc *httpConn) accumulateHead() (bool, error) {
 		if len(chunk) == 0 {
 			return false, nil
 		}
+		a := hc.acquirePending()
 		var n int
-		if len(hc.head) == 0 {
+		if len(a.head) == 0 {
 			if idx := bytes.Index(chunk, crlf2); idx >= 0 {
 				n = idx + 4
 			} else {
@@ -442,27 +469,29 @@ func (hc *httpConn) accumulateHead() (bool, error) {
 		} else {
 			// The prior head holds no terminator; its last <=3 bytes may
 			// complete a CRLFCRLF that spans into this chunk.
-			overlap := hc.head
+			overlap := a.head
 			if len(overlap) > 3 {
 				overlap = overlap[len(overlap)-3:]
 			}
 			n = indexHeadEnd(overlap, chunk)
 		}
 		if n >= 0 {
-			if len(hc.head)+n > hc.lim.maxHeaderBytes {
+			if len(a.head)+n > hc.lim.maxHeaderBytes {
+				hc.releasePending()
 				hc.replyError(StatusHeaderTooLarge)
 				return false, ErrHeaderTooLarge
 			}
-			hc.head = append(hc.head, chunk[:n]...)
+			a.head = append(a.head, chunk[:n]...)
 			_, _ = hc.conn.Discard(n)
 			return true, nil
 		}
 		// No terminator yet: accumulate the whole chunk, bounded by the cap.
-		if len(hc.head)+len(chunk) > hc.lim.maxHeaderBytes {
+		if len(a.head)+len(chunk) > hc.lim.maxHeaderBytes {
+			hc.releasePending()
 			hc.replyError(StatusHeaderTooLarge)
 			return false, ErrHeaderTooLarge
 		}
-		hc.head = append(hc.head, chunk...)
+		a.head = append(a.head, chunk...)
 		_, _ = hc.conn.Discard(len(chunk))
 	}
 }
@@ -512,25 +541,122 @@ func (hc *httpConn) handleParseError(err error) {
 	hc.replyError(status)
 }
 
+// canPipelineBatch reports whether a parsed request can share one async task
+// with adjacent complete bodyless HTTP/1.1 keep-alive requests already buffered.
+func canPipelineBatch(req *Request) bool {
+	return !req.hasBody() && !req.Close && !req.Upgrade &&
+		!req.ExpectContinue && req.Method != MethodConnect && req.ProtoMinor == 1
+}
+
+// collectPipelineFromHead scans complete bodyless HTTP/1.1 keep-alive requests
+// already copied into a.head[off:] and records their end offsets in a.batchEnds.
+func (hc *httpConn) collectPipelineFromHead(a *asyncState, off int) int {
+	var probe Request
+	kv := a.probeKV
+	if kv == nil {
+		kv = make([]headerKV, 0, 8)
+	}
+	for a.batchCount < maxPipelineBatch && off < len(a.head) {
+		probe.reset(hc.remote)
+		probe.Header.kv = kv[:0]
+		n, ok, err := tryParseHead(a.head[off:], &probe, hc.lim)
+		kv = probe.Header.kv
+		if err != nil || !ok || !canPipelineBatch(&probe) {
+			break
+		}
+		off += n
+		a.batchEnds[a.batchCount] = uint32(off)
+		a.batchCount++
+	}
+	clear(kv[:cap(kv)])
+	a.probeKV = kv[:0]
+	return off
+}
+
+// collectPipelineFromConn peeks additional complete bodyless HTTP/1.1 keep-alive
+// requests waiting in hc.conn (e.g. when a large pipeline exceeded the 4 KiB
+// single-pass chunk cap or spanned two inbound chunks) and appends them to a.head.
+func (hc *httpConn) collectPipelineFromConn(a *asyncState) {
+	var probe Request
+	kv := a.probeKV
+	if kv == nil {
+		kv = make([]headerKV, 0, 8)
+	}
+	for a.batchCount < maxPipelineBatch {
+		chunk := hc.conn.PeekChunk()
+		if len(chunk) == 0 {
+			break
+		}
+		off := 0
+		added := 0
+		base := len(a.head)
+		for a.batchCount+added < maxPipelineBatch && off < len(chunk) {
+			probe.reset(hc.remote)
+			probe.Header.kv = kv[:0]
+			n, ok, err := tryParseHead(chunk[off:], &probe, hc.lim)
+			kv = probe.Header.kv
+			if err != nil || !ok || !canPipelineBatch(&probe) || base+off+n > maxPooledBuffer {
+				break
+			}
+			off += n
+			a.batchEnds[a.batchCount+added] = uint32(base + off)
+			added++
+		}
+		if added == 0 {
+			break
+		}
+		a.head = append(a.head, chunk[:off]...)
+		_, _ = hc.conn.Discard(off)
+		a.batchCount += added
+		if off < len(chunk) {
+			break
+		}
+	}
+	clear(kv[:cap(kv)])
+	a.probeKV = kv[:0]
+}
+
 // startRequest parses the completed head and transitions to body wait or
 // dispatch.
 func (hc *httpConn) startRequest() error {
-	hc.req.reset(hc.remote)
-	if err := parseHead(hc.head, &hc.req, hc.lim); err != nil {
+	a := hc.pending
+	a.req.reset(hc.remote)
+	if err := parseHead(a.head, &a.req, hc.lim); err != nil {
+		hc.releasePending()
 		hc.handleParseError(err)
 		return err
 	}
-	return hc.finishStartRequest()
+	return hc.finishStartRequest(true)
 }
 
-func (hc *httpConn) finishStartRequest() error {
-	hc.req.head = hc.head // zero-copy raw head for a protocol handoff
-	hc.turnReqs++
+func (hc *httpConn) finishStartRequest(checkConnPipeline bool) error {
+	a := hc.pending
+	req := &a.req
+	// If more pipelined requests may still be buffered on hc.conn (multi-chunk
+	// or >4 KiB pipeline), fold up to maxPipelineBatch bodyless HTTP/1.1
+	// keep-alive requests into one async task. Single-request fast-path turns
+	// skip both InboundBuffered() and touching a.batchEnds.
+	if checkConnPipeline && a.batchCount < maxPipelineBatch && hc.conn.InboundBuffered() > 0 && canPipelineBatch(req) && !hc.srv.shuttingDown.Load() {
+		if a.batchCount == 0 {
+			a.batchCount = 1
+			a.batchEnds[0] = uint32(len(a.head))
+		}
+		hc.collectPipelineFromConn(a)
+	}
+	if a.batchCount > 1 {
+		req.head = a.head[:a.batchEnds[0]]
+		// Batched request counts are credited by runBatch/abortRun for the
+		// exact number of requests actually executed (not skipped on early close).
+	} else {
+		req.head = a.head // zero-copy raw head for a protocol handoff
+		hc.turnReqs++
+	}
 
 	// Reject an oversized declared body before acknowledging 100-continue, so a
 	// known 413 is not preceded by a wasted 100 Continue.
-	if !hc.req.Chunked && hc.req.ContentLength > hc.maxBody {
+	if !req.Chunked && req.ContentLength > hc.maxBody {
 		hc.srv.stats.local().rejected.Add(1)
+		hc.releasePending()
 		hc.replyError(StatusContentTooLarge)
 		return ErrBodyTooLarge
 	}
@@ -538,18 +664,18 @@ func (hc *httpConn) finishStartRequest() error {
 	// 100-continue (RFC 9110 §10.1.1): dispatch now and send 100 lazily on the
 	// handler's first body read, so the handler can reject (401/413/417) before
 	// the client transmits the body.
-	if hc.req.ExpectContinue && hc.req.hasBody() {
+	if req.ExpectContinue && req.hasBody() {
 		return hc.dispatch()
 	}
 
 	// Stream bodies larger than the stream window and all chunked bodies from
 	// the head. Smaller fixed-length bodies usually arrive with the head, and
 	// waiting for them whole keeps a slow client from holding an executor worker.
-	if hc.req.Chunked || hc.req.ContentLength > streamWindow {
+	if req.Chunked || req.ContentLength > streamWindow {
 		return hc.dispatch()
 	}
 
-	if hc.req.ContentLength > 0 {
+	if req.ContentLength > 0 {
 		hc.state = stateBody
 		return nil
 	}
@@ -764,7 +890,7 @@ func (hc *httpConn) dropWriteDeadline() {
 // bodyReady reports whether a small fixed-length body (<= streamWindow) is
 // fully inbound.
 func (hc *httpConn) bodyReady() bool {
-	return int64(hc.conn.InboundBuffered()) >= hc.req.ContentLength
+	return hc.pending != nil && int64(hc.conn.InboundBuffered()) >= hc.pending.req.ContentLength
 }
 
 // dispatch hands a ready request to handleConnect (for CONNECT) or the server's
@@ -774,8 +900,9 @@ func (hc *httpConn) dispatch() error {
 		hc.idle.Store(false)
 	}
 	// CONNECT establishes a tunnel rather than a request/response exchange.
-	if hc.req.Method == MethodConnect {
-		if hc.req.hasBody() {
+	if hc.pending.req.Method == MethodConnect {
+		if hc.pending.req.hasBody() {
+			hc.releasePending()
 			hc.replyError(StatusBadRequest) // CONNECT content has no defined semantics
 			return ErrBadRequest
 		}
@@ -790,9 +917,7 @@ func (hc *httpConn) dispatch() error {
 // clock starts with its first byte.
 func (hc *httpConn) awaitNext() {
 	hc.state = stateHead
-	hc.head = hc.head[:0]
 	hc.headSince, hc.bodySince = 0, 0
-	hc.req.Trailer.reset()
 	if hc.conn.InboundBuffered() > 0 {
 		// Pipelined bytes are already waiting: stay non-idle and defer the
 		// idle clock/wake update until the pipeline drains.
@@ -906,7 +1031,7 @@ func (hc *httpConn) onTimer() error {
 		hc.finishClose()
 		return nil
 	}
-	if hc.state == stateAsync && hc.async != nil && hc.async.handlerDone() {
+	if hc.state == stateAsync && hc.asyncFinished() {
 		// An idle async request skipped Wake() on completion; finalize it here
 		// before evaluating IdleTimeout against hc.lastActive.
 		if err := hc.finalizeAsync(); err != nil || hc.closed || hc.lingering {
@@ -918,6 +1043,12 @@ func (hc *httpConn) onTimer() error {
 		return nil // nothing pending: timeouts disabled or no phase deadline
 	}
 	if time.Now().UnixNano() < due {
+		if hc.state == stateHead && hc.lenHead() == 0 {
+			if a := hc.cached; a != nil {
+				hc.cached = nil
+				a.recycleToPool()
+			}
+		}
 		hc.scheduleWake()
 		return nil
 	}
@@ -934,60 +1065,28 @@ func (hc *httpConn) onTimer() error {
 		_ = hc.conn.Close()
 		return nil
 	}
+	hc.releasePending()
 	hc.replyError(StatusRequestTimeout)
 	return nil
 }
 
-func (hc *httpConn) lenHead() int { return len(hc.head) }
-
-// recycle returns a closed connection's state to connPool. It keeps what a
-// connection otherwise allocates to open — the head and response buffers and
-// the header arrays — and drops every reference to the connection itself.
-func (hc *httpConn) recycle() {
-	head := hc.head[:0]
-	if cap(head) > maxPooledBuffer {
-		head = make([]byte, 0, 1024)
+func (hc *httpConn) lenHead() int {
+	if hc.pending == nil {
+		return 0
 	}
+	return len(hc.pending.head)
+}
+
+// recycle returns a closed connection's lightweight metadata struct to connPool.
+func (hc *httpConn) recycle() {
 	var errResp []byte
 	if cap(hc.respBuf) > 0 && cap(hc.respBuf) <= maxPooledBuffer {
 		errResp = hc.respBuf[:0]
 	}
-	header, trailer := hc.req.Header, hc.req.Trailer
-	header.release()
-	trailer.release()
-	hc.asyncBuf.rw.releaseOwned()
-	resp := hc.asyncBuf.respBuf[:0]
-	if cap(resp) > maxPooledBuffer {
-		resp = make([]byte, 0, 512)
-	}
-	respHeader := hc.asyncBuf.rw.header
-	respHeader.release()
-	smallBody := hc.asyncBuf.smallBody[:0]
-	if cap(smallBody) > maxPooledBuffer {
-		smallBody = nil
-	}
-	gate := hc.gate.Load()
-	if gate != nil {
-		select {
-		case <-gate.kick:
-		default:
-		}
-	}
 	selfBox := hc.selfBox
 	*hc = httpConn{
-		head:    head,
 		respBuf: errResp,
-		req:     Request{Header: header, Trailer: trailer, async: &hc.asyncBuf},
-		asyncBuf: asyncState{
-			hc:        hc,
-			respBuf:   resp,
-			rw:        responseWriter{header: respHeader},
-			smallBody: smallBody,
-		},
 		selfBox: selfBox,
-	}
-	if gate != nil {
-		hc.gate.Store(gate)
 	}
 	connPool.Put(hc)
 }
@@ -1023,7 +1122,9 @@ func (hc *httpConn) handOver() {
 // return to connPool (not retained by a handoff and no async worker active).
 func (hc *httpConn) onClose() bool {
 	hc.closed = true
+	hc.closedFlag.Store(true)
 	hc.releasePoolKey()
+	hc.releasePending()
 	if hc.turnReqs != 0 {
 		hc.srv.stats.local().totalRequests.Add(hc.turnReqs)
 		hc.turnReqs = 0
@@ -1038,17 +1139,26 @@ func (hc *httpConn) onClose() bool {
 	hc.srv.stats.local().activeConns.Add(-1)
 	// Read workerActive once: if a worker is still running, unblock it and
 	// leave hc to GC; if 0, no worker can ever touch hc or its writeGate again,
-	// so gate.done stays open and both hc and gate can be safely recycled.
+	// so hc can be safely recycled.
 	busy := hc.workerActive.Load() != 0
 	if busy {
-		if prev := hc.asyncBuf.reqCtx.Swap(closedReqCtx); prev != nil && prev != closedReqCtx {
+		if prev := hc.reqCtx.Swap(closedReqCtx); prev != nil && prev != closedReqCtx {
 			prev.cancel()
 		}
-		if a := hc.async; a != nil && a.body != nil {
+		if a := hc.stream; a != nil && a.body != nil {
 			a.body.fail(net.ErrClosed)
 		}
 		if g := hc.gate.Load(); g != nil {
 			g.end()
+		}
+	} else {
+		if a := hc.stream; a != nil {
+			hc.stream = nil
+			a.recycleToPool()
+		}
+		if a := hc.cached; a != nil {
+			hc.cached = nil
+			a.recycleToPool()
 		}
 	}
 	return !hc.retained.Load() && !busy

@@ -32,10 +32,12 @@ import (
 func (hc *httpConn) handleConnect() error {
 	dial := hc.srv.opts.ConnectDial
 	if dial == nil {
+		hc.releasePending()
 		hc.replyErrorBody(StatusNotImplemented, "CONNECT not supported\n")
 		return nil
 	}
-	target := string(hc.req.URI.Host)
+	target := string(hc.pending.req.URI.Host)
+	hc.releasePending()
 	if !validConnectAuthority(target) {
 		hc.replyErrorBody(StatusBadRequest, "invalid CONNECT authority\n")
 		return nil

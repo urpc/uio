@@ -415,7 +415,7 @@ func (r *Request) MultipartStream(limits MultipartLimits) (*MultipartStream, err
 // nil for plain (non-TLS) connections.
 func (r *Request) TLS() *tls.ConnectionState {
 	if r.async != nil && r.async.hc != nil {
-		return r.async.hc.tlsState
+		return r.async.hc.getTLSState()
 	}
 	return nil
 }

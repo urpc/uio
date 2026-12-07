@@ -161,8 +161,8 @@ func (l *layerNode) queuedFileBytes() int64 {
 // (excluding l.files), used by pumpFiles to pace reads into OnWrite.
 func (l *layerNode) lowerHeldAndQueued() int {
 	held := 0
-	if l.ops.held != nil && !l.stack.closedStack() {
-		held = l.ops.held(layerCtx{l})
+	if l.ops&opHeld != 0 && !l.stack.closedStack() {
+		held = l.conn.(OutboundHolder).OutboundHeld(layerCtx{l})
 	}
 	return held + l.lower.OutboundBuffered()
 }
@@ -353,8 +353,8 @@ func (l *layerNode) pumpFiles() (didPump, more bool, err error) {
 		}
 		fq.mu.Unlock()
 
-		if l.ops.turnEnd != nil && l.ops.held != nil && l.ops.held(layerCtx{l}) > 0 {
-			l.ops.turnEnd(layerCtx{l})
+		if l.ops&opTurnEnd != 0 && l.ops&opHeld != 0 && l.conn.(OutboundHolder).OutboundHeld(layerCtx{l}) > 0 {
+			l.conn.(layerTurnEnder).OnTurnEnd(layerCtx{l})
 		}
 		lowerQueued := l.lowerHeldAndQueued()
 		if lowerQueued >= maxLower {
