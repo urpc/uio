@@ -1316,7 +1316,11 @@ func TestConnWriteOwnedContextLargeFrameNotStarvedBySmallFrames(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer peer.Close()
-	shrinkPeerRecvBuf(peer)
+	if tc, ok := peer.(*net.TCPConn); ok {
+		// Keep peer SO_RCVBUF above Linux's 64 KiB loopback MSS so TCP SWS
+		// does not throttle loopback drain to ~150 KB/s.
+		_ = tc.SetReadBuffer(128 << 10)
+	}
 
 	var srv *blockio.Conn
 	select {
@@ -1325,6 +1329,12 @@ func TestConnWriteOwnedContextLargeFrameNotStarvedBySmallFrames(t *testing.T) {
 		t.Fatal("timed out waiting for accepted blockio.Conn")
 	}
 	defer srv.Close()
+	if sc, ok := uio.SocketOf(srv.Unwrap()); ok {
+		// Bound server SO_SNDBUF below the 2 MiB MaxOutboundBuffered ceiling
+		// (Linux loopback defaults to 4 MiB) so each kernel drain frees a
+		// small fraction of the window as this test intends.
+		_ = sc.SetWriteBuffer(64 << 10)
+	}
 
 	// Paced peer reader (~16 MB/s): fast enough to drain a 1 MiB frame in ~64ms,
 	// yet slow enough that 8 small-frame writers easily keep the 2 MiB outbound
@@ -1388,11 +1398,11 @@ func TestConnWriteOwnedContextLargeFrameNotStarvedBySmallFrames(t *testing.T) {
 	}
 
 	// Submit 3 large frames while small writers keep hammering the connection.
-	// Without FIFO fairness, small frames repeatedly refill the 1-2 MiB band
-	// and starve the 1 MiB frames indefinitely; 3s leaves ample headroom under
-	// heavy -race CPU load while still catching real starvation.
+	// At ~16 MB/s drain with bounded SO_SNDBUF, draining 1 MiB takes ~64ms;
+	// without FIFO fairness, small frames repeatedly refill the 1-2 MiB band
+	// and starve the 1 MiB frames past this budget.
 	for i := 0; i < 3; i++ {
-		wctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		wctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		n, werr := srv.WriteOwnedContext(wctx, makeOwnedFrame(uint32(1000000+i), largePayload))
 		cancel()
 		if werr != nil {

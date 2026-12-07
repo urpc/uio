@@ -279,29 +279,34 @@ func (l *layerNode) queueFileRange(file *os.File, r filerange.Range) (int64, err
 }
 
 // pumpFiles drains queued file ranges on every layer that holds one, up to a
-// per-turn budget. It returns more=true when a layer still has work and room
-// below so the caller requests another turn once the current turn leaves.
-func (c *stack) pumpFiles() (more bool, err error) {
+// per-turn budget. It returns pumped=true when any queued file/trailing bytes
+// were retired from layerFileQueue (so write-control watchers that saw the
+// lower socket drain before fq.pending decremented are notified) and more=true
+// when a layer still has work and room below.
+func (c *stack) pumpFiles() (pumped, more bool, err error) {
 	for i := len(c.layers) - 1; i >= 0; i-- {
 		layer := c.layers[i]
 		if layer.files.Load() == nil {
 			continue
 		}
-		m, perr := layer.pumpFiles()
+		p, m, perr := layer.pumpFiles()
+		if p {
+			pumped = true
+		}
 		if perr != nil {
-			return false, perr
+			return pumped, false, perr
 		}
 		if m {
 			more = true
 		}
 	}
-	return more, nil
+	return pumped, more, nil
 }
 
-func (l *layerNode) pumpFiles() (more bool, err error) {
+func (l *layerNode) pumpFiles() (didPump, more bool, err error) {
 	fq := l.files.Load()
 	if fq == nil {
-		return false, nil
+		return false, false, nil
 	}
 	c := l.stack
 	maxLower := c.limit
@@ -318,7 +323,7 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 	pumped := 0
 	for pumped < layerFileFlushBudget {
 		if c.noLayerCalls() || c.state.Load()&stackPhaseMask == stackAborting {
-			return false, nil
+			return pumped > 0, false, nil
 		}
 
 		// Reap any already-finished head segment before checking lower room so
@@ -344,7 +349,7 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 				c.filePumps.Add(-1)
 			}
 			fq.mu.Unlock()
-			return false, nil
+			return pumped > 0, false, nil
 		}
 		fq.mu.Unlock()
 
@@ -353,11 +358,11 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 		}
 		lowerQueued := l.lowerHeldAndQueued()
 		if lowerQueued >= maxLower {
-			return false, nil
+			return pumped > 0, false, nil
 		}
 		room := maxLower - lowerQueued
 		if lowerQueued > 0 && room < min(maxLower/2, sendfileReadChunk) {
-			return false, nil
+			return pumped > 0, false, nil
 		}
 
 		fq.mu.Lock()
@@ -367,7 +372,7 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 				c.filePumps.Add(-1)
 			}
 			fq.mu.Unlock()
-			return false, nil
+			return pumped > 0, false, nil
 		}
 		seg := fq.frontLocked()
 		if seg.remain > 0 {
@@ -386,9 +391,9 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 			nr, rerr := file.ReadAt(chunk, off)
 			if nr == 0 {
 				if rerr == nil || rerr == io.EOF {
-					return false, io.ErrUnexpectedEOF
+					return pumped > 0, false, io.ErrUnexpectedEOF
 				}
-				return false, rerr
+				return pumped > 0, false, rerr
 			}
 			nw, werr := l.conn.OnWrite(layerCtx{l}, chunk[:nr])
 			if nw > 0 {
@@ -420,18 +425,18 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 					if l.isTop() {
 						c.noteRefused(werr)
 					}
-					return false, nil
+					return pumped > 0, false, nil
 				}
-				return false, werr
+				return pumped > 0, false, werr
 			}
 			if nw < nr {
-				return false, io.ErrShortWrite
+				return pumped > 0, false, io.ErrShortWrite
 			}
 			if int64(nr) < step {
 				if rerr == nil || rerr == io.EOF {
-					return false, io.ErrUnexpectedEOF
+					return pumped > 0, false, io.ErrUnexpectedEOF
 				}
-				return false, rerr
+				return pumped > 0, false, rerr
 			}
 			continue
 		}
@@ -474,7 +479,7 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 					if l.isTop() {
 						c.noteRefused(werr)
 					}
-					return false, nil
+					return pumped > 0, false, nil
 				}
 				fq.mu.Lock()
 				if fq.lenLocked() > 0 {
@@ -483,7 +488,7 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 				}
 				fq.mu.Unlock()
 				bytebuf.ReleaseBuffer(blk)
-				return false, werr
+				return pumped > 0, false, werr
 			}
 			bytebuf.ReleaseBuffer(blk)
 			fq.mu.Lock()
@@ -501,7 +506,7 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 			}
 			fq.mu.Unlock()
 			if nw < int(blen) {
-				return false, io.ErrShortWrite
+				return pumped > 0, false, io.ErrShortWrite
 			}
 			pumped += nw
 			continue
@@ -518,13 +523,13 @@ func (l *layerNode) pumpFiles() (more bool, err error) {
 			_ = closeMe.Close()
 		}
 		if drainedAll {
-			return false, nil
+			return pumped > 0, false, nil
 		}
 	}
 
 	// Hit per-turn budget; if more remains and lower still has room, ask for
 	// another turn once this one leaves.
-	return fq.pending.Load() > 0 && l.lowerHeldAndQueued() < maxLower, nil
+	return pumped > 0, fq.pending.Load() > 0 && l.lowerHeldAndQueued() < maxLower, nil
 }
 
 func (l *layerNode) closeFiles() {

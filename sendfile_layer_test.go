@@ -1159,3 +1159,79 @@ func TestSendFileLayeredFromOnOpen(t *testing.T) {
 		t.Fatalf("got %d bytes, want %d bytes", len(got), len(want))
 	}
 }
+
+// TestSendFileLayeredNotifiesWriteWatchAfterPump verifies that writecontrol
+// watchers on a layered connection receive a notification after pumpFiles
+// retires layerFileQueue accounting (even if the lower socket already drained
+// and fired OnBytesWritten before fq.pending dropped to zero).
+func TestSendFileLayeredNotifiesWriteWatchAfterPump(t *testing.T) {
+	const fileSize = 512 << 10
+	path, want := patternFile(t, fileSize)
+
+	connCh := make(chan Conn, 1)
+	ev := &Events{MaxOutboundBuffered: 1 << 20}
+	ev.Handler = FuncHandler{
+		Open: func(c Conn) {
+			select {
+			case connCh <- c:
+			default:
+			}
+		},
+	}
+
+	cli := dialServed(t, ev, WithLayers(PassThroughLayer))
+	_ = cli.SetDeadline(time.Now().Add(10 * time.Second))
+	srvConn := <-connCh
+
+	drained := make(chan struct{}, 1)
+	writecontrol.Watch(srvConn, func(int) {
+		if srvConn.OutboundBuffered() == 0 {
+			select {
+			case drained <- struct{}{}:
+			default:
+			}
+		}
+	})
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	// Send 4 back-to-back file pieces, waiting on writecontrol for
+	// OutboundBuffered() == 0 between pieces (matching uhttp/blockio writeGate).
+	const pieces = 4
+	readErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len(want))
+		for range pieces {
+			if _, rerr := io.ReadFull(cli, buf); rerr != nil {
+				readErr <- rerr
+				return
+			}
+			if !bytes.Equal(buf, want) {
+				readErr <- errors.New("payload mismatch")
+				return
+			}
+		}
+		readErr <- nil
+	}()
+
+	for i := range pieces {
+		if n, err := SendFile(srvConn, f, 0, int64(len(want))); err != nil || n != int64(len(want)) {
+			t.Fatalf("piece %d SendFile = (%d, %v)", i, n, err)
+		}
+		deadline := time.After(5 * time.Second)
+		for srvConn.OutboundBuffered() != 0 {
+			select {
+			case <-drained:
+			case <-deadline:
+				t.Fatalf("piece %d: writecontrol watcher missed drain (OutboundBuffered=%d)", i, srvConn.OutboundBuffered())
+			}
+		}
+	}
+	if err := <-readErr; err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+}

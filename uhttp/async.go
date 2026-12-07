@@ -24,6 +24,7 @@ import (
 
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/readcontrol"
+	"github.com/urpc/uio/internal/writecontrol"
 )
 
 // streamWindow bounds the request body an async handler has not read yet. The
@@ -408,6 +409,14 @@ func (g *writeGate) wait(conn uio.Conn, n int) error {
 	}
 	g.waiting.Add(1)
 	g.hc.srv.activeWriteWaiters.Add(1)
+	if g.hc.layered && g.hc.gateWatched.CompareAndSwap(false, true) {
+		// On layered connections, layer-held output (e.g. reliable layers or
+		// stdio layered SendFile accounting) may retire on a stack turn after
+		// the underlying socket's OnBytesWritten already fired. Bind
+		// writecontrol lazily only when a layered writer actually parks so
+		// plain and un-stalled requests pay zero cost.
+		writecontrol.Watch(conn, func(int) { g.signal() })
+	}
 	defer func() {
 		g.waiting.Add(-1)
 		g.hc.srv.activeWriteWaiters.Add(-1)

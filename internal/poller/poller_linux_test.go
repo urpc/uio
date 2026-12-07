@@ -69,9 +69,18 @@ func TestLateWaiterLeavesDescriptorsToRegisteredWaiters(t *testing.T) {
 		returned := make(chan struct{})
 		waitErr := make(chan error, 1)
 		go func() {
-			_, err := p.WaitBatch(&Batch{}, make([]Event, 8), -1)
-			waitErr <- err
-			close(returned)
+			var batch Batch
+			events := make([]Event, 8)
+			for {
+				_, err := p.WaitBatch(&batch, events, -1)
+				if err != nil || p.Closed() {
+					waitErr <- err
+					close(returned)
+					return
+				}
+				// EINTR (e.g. Go async preemption SIGURG) returns (0, nil)
+				// while open; re-enter as real event loops do.
+			}
 		}()
 		// The waiter registers before it enters the kernel. One that returned
 		// first met an error where it registers — no descriptor for its wake

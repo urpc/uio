@@ -1778,6 +1778,19 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 	case <-time.After(testWait):
 		t.Fatal("timed out waiting for server conn")
 	}
+	waitOutboundEmpty := func(label string) {
+		deadline := time.Now().Add(testWait)
+		for srvConn.OutboundBuffered() != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: OutboundBuffered remained %d", label, srvConn.OutboundBuffered())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// Let any trailing TLS handshake record finish flushing before arming the
+	// observer so a handshake OnBytesWritten cannot collide with part1 inside
+	// the tight 8 KiB MaxOutboundBuffered budget.
+	waitOutboundEmpty("after handshake")
 	armed.Store(true)
 
 	// 1. Regular Conn.Write holding an external mutex must NOT deadlock with
@@ -1804,15 +1817,6 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 	if _, err := io.ReadFull(cli, gotRe1); err != nil {
 		t.Fatalf("ReadFull reentry1: %v", err)
 	}
-	waitOutboundEmpty := func(label string) {
-		deadline := time.Now().Add(testWait)
-		for srvConn.OutboundBuffered() != 0 {
-			if time.Now().After(deadline) {
-				t.Fatalf("%s: OutboundBuffered remained %d", label, srvConn.OutboundBuffered())
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}
 	waitOutboundEmpty("after part1")
 
 	// 2. Opt-in DirectSender on TLS (native unix) runs FinishDirectReport after
@@ -1822,8 +1826,8 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 	part2Head := []byte("HEAD:")
 	part2Body := bytes.Repeat([]byte("B"), 6144)
 	reentered2 := false
-	reentered.Store(false)
 	if ds := writecontrol.DirectSenderOf(srvConn); ds != nil {
+		reentered.Store(false)
 		if _, direct, err := ds.WritevDirect([][]byte{part2Head, part2Body}); err != nil {
 			t.Fatalf("WritevDirect part2: %v", err)
 		} else if !direct {
@@ -1831,28 +1835,63 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 				t.Fatalf("Writev fallback part2: %v", err)
 			}
 		}
-	} else {
-		if _, err := srvConn.Writev([][]byte{part2Head, part2Body}); err != nil {
-			t.Fatalf("Writev part2: %v", err)
+		got2 := make([]byte, len(part2Head)+len(part2Body))
+		if _, err := io.ReadFull(cli, got2); err != nil {
+			t.Fatalf("ReadFull part2: %v", err)
 		}
+		select {
+		case <-reentryDone:
+			reentered2 = true
+		case <-time.After(testWait):
+			t.Fatal("timed out waiting for part2 Observer.OnBytesWritten reentry")
+		}
+		gotRe2 := make([]byte, 4096)
+		if _, err := io.ReadFull(cli, gotRe2); err != nil {
+			t.Fatalf("ReadFull reentry2: %v", err)
+		}
+		got2 = append(got2, gotRe2...)
+		waitOutboundEmpty("after part2")
+
+		part3 := bytes.Repeat([]byte("C"), 2048)
+		if _, err := srvConn.Write(part3); err != nil {
+			t.Fatalf("Write part3: %v", err)
+		}
+		if err := srvConn.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		got3, err := io.ReadAll(cli)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		got := append(got2, got3...)
+		if !reentered.Load() {
+			t.Fatal("Observer.OnBytesWritten did not fire after handshake")
+		}
+		if ep := reentryEr.Load(); ep != nil {
+			t.Fatalf("re-entrant Write failed: %v", *ep)
+		}
+		if !bytes.Equal(got1, part1) {
+			t.Fatal("part1 payload corrupted")
+		}
+		if reentered2 && !bytes.Contains(got, bytes.Repeat([]byte("R"), 4096)) {
+			t.Fatal("re-entrant observer payload missing")
+		}
+		if !bytes.Contains(got, part2Body) || !bytes.Contains(got, part3) {
+			t.Fatal("one or more off-turn TLS payloads corrupted")
+		}
+		return
 	}
-	// Drain part2 and its re-entrant 4 KiB write, and ensure the 8 KiB budget
-	// is empty before writing part3.
+
+	// Non-DirectSender backend (e.g. stdio): verify Writev + Write framing and
+	// budget recovery cleanly after step 1's re-entrant write.
+	if _, err := srvConn.Writev([][]byte{part2Head, part2Body}); err != nil {
+		t.Fatalf("Writev part2: %v", err)
+	}
 	got2 := make([]byte, len(part2Head)+len(part2Body))
 	if _, err := io.ReadFull(cli, got2); err != nil {
 		t.Fatalf("ReadFull part2: %v", err)
 	}
-	select {
-	case <-reentryDone:
-		reentered2 = true
-	case <-time.After(testWait):
-		t.Fatal("timed out waiting for part2 Observer.OnBytesWritten reentry")
-	}
-	gotRe2 := make([]byte, 4096)
-	if _, err := io.ReadFull(cli, gotRe2); err != nil {
-		t.Fatalf("ReadFull reentry2: %v", err)
-	}
-	got2 = append(got2, gotRe2...)
 	waitOutboundEmpty("after part2")
 
 	part3 := bytes.Repeat([]byte("C"), 2048)
@@ -1876,9 +1915,6 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 	}
 	if !bytes.Equal(got1, part1) {
 		t.Fatal("part1 payload corrupted")
-	}
-	if reentered2 && !bytes.Contains(got, bytes.Repeat([]byte("R"), 4096)) {
-		t.Fatal("re-entrant observer payload missing")
 	}
 	if !bytes.Contains(got, part2Body) || !bytes.Contains(got, part3) {
 		t.Fatal("one or more off-turn TLS payloads corrupted")

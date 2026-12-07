@@ -109,7 +109,7 @@ func (h *stackDriver) OnOpen(socket Conn) {
 	c.enterTurnOwner()
 	defer c.leaveTurnOwner()
 	c.openUpTo()
-	c.finishTurn()
+	c.finishTurn(false)
 }
 
 func (h *stackDriver) OnRead(socket Conn) error {
@@ -310,7 +310,7 @@ func (c *stack) turn() error {
 		_, _ = c.socket.Discard(c.socket.InboundBuffered())
 		if c.filePumps.Load() > 0 && c.state.Load()&stackPhaseMask == stackDraining {
 			c.enterTurnOwner()
-			more, err := c.pumpFiles()
+			_, more, err := c.pumpFiles()
 			c.runTurnEnds()
 			c.leaveTurnOwner()
 			if err != nil {
@@ -341,17 +341,18 @@ func (c *stack) turn() error {
 		c.leaveTurnOwner() // the failed callback is the last this turn runs
 		return c.failTurn(err)
 	}
+	pumped := false
 	pumpMore := false
 	if c.filePumps.Load() > 0 && (!c.over() || c.state.Load()&stackPhaseMask == stackDraining) {
 		var perr error
-		pumpMore, perr = c.pumpFiles()
+		pumped, pumpMore, perr = c.pumpFiles()
 		if perr != nil {
 			c.releaseEmptyDeliveries()
 			c.leaveTurnOwner()
 			return c.failTurn(perr)
 		}
 	}
-	c.finishTurn()
+	c.finishTurn(pumped)
 	if pumpMore {
 		c.requestTurn()
 	}
@@ -571,10 +572,10 @@ func (c *stack) releaseEmptyDeliveries() {
 	}
 }
 
-func (c *stack) finishTurn() {
+func (c *stack) finishTurn(filePumped bool) {
 	c.releaseEmptyDeliveries()
 	c.runTurnEnds()
-	c.noteQueueRoom()
+	c.noteQueueRoom(filePumped)
 	c.leaveTurnOwner()
 	if c.shutsPending.Load() > 0 || c.over() {
 		c.settle()
@@ -604,6 +605,13 @@ func (c *stack) notifyWrite(sent int) {
 		}
 		c.requestTurn()
 	}
+	c.notifyLayerWriteControls(sent)
+}
+
+func (c *stack) notifyLayerWriteControls(sent int) {
+	if c.closedStack() {
+		return
+	}
 	for _, layer := range c.layers {
 		if ctrl := layer.writeControl.Load(); ctrl != nil {
 			ctrl.Notify(sent)
@@ -613,13 +621,16 @@ func (c *stack) notifyWrite(sent int) {
 
 // noteQueueRoom notifies write-control watchers when the connection's queue
 // may have room again where no socket write reports it: the output the layers
-// hold shrank — a reliable transport's queue its peer acknowledged — or a
-// write was refused for capacity since the last turn ended.
-func (c *stack) noteQueueRoom() {
+// hold shrank — a reliable transport's queue its peer acknowledged — queued
+// layered SendFile accounting retired after the socket may already have
+// drained (e.g. stdio's concurrent writeLoop), or a write was refused for
+// capacity since the last turn ended.
+func (c *stack) noteQueueRoom(filePumped bool) {
 	if !c.writeWatched.Load() || c.over() || !c.topOpen.Load() {
 		return
 	}
-	room := c.layers[len(c.layers)-1].writers.Load() > 0 ||
+	room := filePumped ||
+		c.layers[len(c.layers)-1].writers.Load() > 0 ||
 		c.writeRefused.Load() && c.writeRefused.Swap(false)
 	if c.holders {
 		held := int64(c.heldOutput())
@@ -628,7 +639,7 @@ func (c *stack) noteQueueRoom() {
 		}
 	}
 	if room {
-		c.notifyWrite(0)
+		c.notifyLayerWriteControls(0)
 	}
 }
 

@@ -99,9 +99,10 @@ type httpConn struct {
 	// reach — the driver of a hijacked or tunneled connection — so its close
 	// leaves it to the garbage collector rather than to connPool. Atomic:
 	// Hijack/SwitchProtocols set it from the handler goroutine.
-	retained  atomic.Bool
-	customWD  atomic.Bool // true while an active handler holds a custom SetWriteDeadline
-	poolKeyed atomic.Bool // true while counted in srv.pool via AddKey
+	retained    atomic.Bool
+	customWD    atomic.Bool // true while an active handler holds a custom SetWriteDeadline
+	poolKeyed   atomic.Bool // true while counted in srv.pool via AddKey
+	gateWatched atomic.Bool // true once writecontrol.Watch is bound for layered writeGate wakeups
 
 	// prev, next and registered place the connection in its shard of the
 	// server's registry while it serves HTTP; see connRegistry.
