@@ -197,15 +197,16 @@ type stack struct {
 	// indefinitely before socketClose installs its own linger bound.
 	fileDrain atomic.Pointer[stackDrainBound]
 
-	// turnPhase tracks the turn lifecycle: turnIdle outside a turn, turnActive
-	// while layer/handler callbacks run (DeferTurnFlush / InOwnTurn may return
-	// true), and turnEnding while OnTurnEnd and post-turn notifications run
-	// (DeferTurnFlush returns false, while requestTurn still sees the turn
-	// running and leaves deferred work to settle). When the underlying socket
-	// already tracks its own turn owner (socketTurn != nil), turns skip the
-	// redundant currentGoroutineID lookup and turnOwner store. turnAsked marks
-	// a turn requestTurn asked for and no turn has begun since: one is enough
-	// for any number of requests.
+	// turnPhase tracks the turn lifecycle in its low bits (turnPhaseMask):
+	// turnIdle outside a turn, turnActive while layer/handler callbacks run
+	// (DeferTurnFlush / InOwnTurn may return true), and turnEnding while
+	// OnTurnEnd and post-turn notifications run. The turnWakePending bit
+	// latches a requestTurn that arrived while the turn was active or ending so
+	// leaveTurnOwner issues the Wake atomically as the turn leaves. When the
+	// underlying socket already tracks its own turn owner (socketTurn != nil),
+	// turns skip the redundant currentGoroutineID lookup and turnOwner store.
+	// turnAsked marks a turn requestTurn asked for and no turn has begun since:
+	// one is enough for any number of requests.
 	socketTurn interface{ InOwnTurn() bool }
 	turnPhase  atomic.Uint32
 	turnOwner  atomic.Int64
@@ -361,6 +362,14 @@ const (
 	turnIdle uint32 = iota
 	turnActive
 	turnEnding
+
+	turnPhaseMask uint32 = 0x3
+	// turnWakePending records a requestTurn that arrived while a turn was
+	// active or ending. leaveTurnOwner observes it atomically when returning
+	// to turnIdle and issues the deferred Wake so concurrent SendFile pumps,
+	// notifyWrite drain notifications, or close/CloseWrite transitions cannot
+	// lose a wakeup across the turn boundary.
+	turnWakePending uint32 = 1 << 2
 )
 
 func (c *stack) enterTurnOwner() {
@@ -370,15 +379,30 @@ func (c *stack) enterTurnOwner() {
 	c.turnPhase.Store(turnActive)
 }
 
+func (c *stack) markTurnEnding() {
+	for {
+		phase := c.turnPhase.Load()
+		next := (phase &^ turnPhaseMask) | turnEnding
+		if phase == next || c.turnPhase.CompareAndSwap(phase, next) {
+			return
+		}
+	}
+}
+
 func (c *stack) leaveTurnOwner() {
-	c.turnPhase.Store(turnIdle)
+	if c.turnPhase.Load() == turnIdle {
+		return
+	}
 	if c.socketTurn == nil {
 		c.turnOwner.Store(0)
+	}
+	if c.turnPhase.Swap(turnIdle)&turnWakePending != 0 && !c.noLayerCalls() {
+		c.requestTurn()
 	}
 }
 
 func (c *stack) inTurnOwner() bool {
-	if c.turnPhase.Load() != turnActive {
+	if c.turnPhase.Load()&turnPhaseMask != turnActive {
 		return false
 	}
 	if c.socketTurn != nil {
@@ -525,7 +549,7 @@ const (
 // finishTurn ends a turn: outbound room changes are reported and deferred
 // close or CloseWrite work settles once no layer callback is on the stack.
 func (c *stack) runTurnEnds() {
-	c.turnPhase.Store(turnEnding)
+	c.markTurnEnding()
 	if c.socketTurn == nil {
 		c.turnOwner.Store(0)
 	}
@@ -659,14 +683,26 @@ func (c *stack) settle() {
 	c.finishShuts()
 }
 
-// requestTurn asks for a turn to settle what waits for one; a turn running
-// now settles it as it ends. Requests made before the asked-for turn begins
-// share it: that turn settles everything any of them waits for, so writes
-// refused while turns are held up schedule one wake, not one each.
+// requestTurn asks for a turn to settle what waits for one. If a turn is
+// currently active or ending, turnWakePending is latched in turnPhase so
+// leaveTurnOwner issues the Wake atomically as the turn leaves; otherwise one
+// Wake is coalesced via turnAsked until the requested turn begins.
 func (c *stack) requestTurn() {
-	if c.turnPhase.Load() == turnIdle && !c.turnAsked.Load() && c.turnAsked.CompareAndSwap(false, true) {
-		if c.socket.Wake() != nil {
-			c.turnAsked.Store(false)
+	for {
+		phase := c.turnPhase.Load()
+		if phase&turnPhaseMask == turnIdle {
+			if !c.turnAsked.Load() && c.turnAsked.CompareAndSwap(false, true) {
+				if c.socket.Wake() != nil {
+					c.turnAsked.Store(false)
+				}
+			}
+			return
+		}
+		if phase&turnWakePending != 0 {
+			return
+		}
+		if c.turnPhase.CompareAndSwap(phase, phase|turnWakePending) {
+			return
 		}
 	}
 }

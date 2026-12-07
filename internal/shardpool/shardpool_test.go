@@ -948,10 +948,10 @@ func TestPoolStatsSnapshotZeroAlloc(t *testing.T) {
 		t.Fatalf("Stats while busy = %+v", st)
 	}
 	close(block)
-	waitFor(t, "workers idle", func() bool { return pool.Stats().RunningWorkers == 0 && pool.Stats().Queued == 0 })
-	if pool.Stats().IdleWorkers < 1 {
-		t.Fatalf("expected parked worker in Stats = %+v", pool.Stats())
-	}
+	waitFor(t, "workers idle", func() bool {
+		st := pool.Stats()
+		return st.RunningWorkers == 0 && st.Queued == 0 && st.IdleWorkers >= 1
+	})
 	if allocs := testing.AllocsPerRun(100, func() { _ = pool.Stats() }); allocs != 0 {
 		t.Fatalf("Pool.Stats allocs = %v, want 0", allocs)
 	}

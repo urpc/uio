@@ -1468,6 +1468,7 @@ func TestDirectSenderWriteAndCloseOrder(t *testing.T) {
 	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
 
 	c := <-connCh
+	waitOffOpenTurn(t, c)
 	if onTurnDirect.Load() {
 		t.Fatal("WriteDirect must return direct=false when called on connection turn")
 	}
@@ -1588,6 +1589,7 @@ func TestDirectSenderEAGAINPreservesWritableEdge(t *testing.T) {
 				t.Fatal(err)
 			}
 			c := <-opened
+			waitOffOpenTurn(t, c)
 			ds := writecontrol.DirectSenderOf(c)
 			if ds == nil {
 				t.Fatal("DirectSenderOf returned nil")
@@ -1680,6 +1682,7 @@ func TestDirectSenderObserverPanicReleasesClaimAndIO(t *testing.T) {
 	_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
 
 	c := <-connCh
+	waitOffOpenTurn(t, c)
 	ds := writecontrol.DirectSenderOf(c)
 
 	for _, vectored := range []bool{false, true} {
@@ -1707,5 +1710,22 @@ func TestDirectSenderObserverPanicReleasesClaimAndIO(t *testing.T) {
 	}
 	if string(got) != "efghabcdok" {
 		t.Fatalf("peer read = %q, want efghabcdok", string(got))
+	}
+}
+
+// waitOffOpenTurn waits until c's OnOpen turn has released its write hold and
+// published writeOpenedFlag so subsequent off-turn DirectSender assertions do
+// not race the tail of OnOpen.
+func waitOffOpenTurn(t *testing.T, c Conn) {
+	t.Helper()
+	fdc := socketOfConn(c)
+	if fdc == nil {
+		return
+	}
+	for deadline := time.Now().Add(2 * time.Second); fdc.writeState.Load()&writeOpenedFlag == 0 || fdc.ioOwner.Load() != 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("OnOpen turn did not finish")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

@@ -1709,10 +1709,11 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 		ln        uio.Listener
 		listenErr error
 		appMu     sync.Mutex
-		armed     atomic.Bool
-		reentered atomic.Bool
-		reentryEr atomic.Pointer[error]
-		reported  atomic.Int64
+		armed       atomic.Bool
+		reentered   atomic.Bool
+		reentryEr   atomic.Pointer[error]
+		reentryDone = make(chan struct{}, 4)
+		reported    atomic.Int64
 	)
 	srvEvents := &uio.Events{
 		MaxOutboundBuffered: 8 << 10,
@@ -1742,6 +1743,10 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 						// released before FinishDirectReport.
 						if _, err := c.Write(bytes.Repeat([]byte("R"), 4096)); err != nil {
 							reentryEr.Store(&err)
+						}
+						select {
+						case reentryDone <- struct{}{}:
+						default:
 						}
 					}
 				}
@@ -1784,19 +1789,31 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 		t.Fatalf("Write part1: %v", err)
 	}
 	appMu.Unlock()
-	// Drain part1 on the client so the 8 KiB outbound budget is clear before
-	// testing the tight-budget direct write + 4 KiB re-entrant observer write.
+	// Drain part1 and its re-entrant 4 KiB observer write, then wait for the
+	// 8 KiB outbound budget to drain to zero before testing step 2.
 	got1 := make([]byte, len(part1))
 	if _, err := io.ReadFull(cli, got1); err != nil {
 		t.Fatalf("ReadFull part1: %v", err)
 	}
-	// Drain any re-entrant payload triggered by part1's write turn.
-	if reentered.Load() {
-		gotRe1 := make([]byte, 4096)
-		if _, err := io.ReadFull(cli, gotRe1); err != nil {
-			t.Fatalf("ReadFull reentry1: %v", err)
+	select {
+	case <-reentryDone:
+	case <-time.After(testWait):
+		t.Fatal("timed out waiting for part1 Observer.OnBytesWritten reentry")
+	}
+	gotRe1 := make([]byte, 4096)
+	if _, err := io.ReadFull(cli, gotRe1); err != nil {
+		t.Fatalf("ReadFull reentry1: %v", err)
+	}
+	waitOutboundEmpty := func(label string) {
+		deadline := time.Now().Add(testWait)
+		for srvConn.OutboundBuffered() != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: OutboundBuffered remained %d", label, srvConn.OutboundBuffered())
+			}
+			time.Sleep(time.Millisecond)
 		}
 	}
+	waitOutboundEmpty("after part1")
 
 	// 2. Opt-in DirectSender on TLS (native unix) runs FinishDirectReport after
 	// both utls.writeMu and layerNode.leave release: tight MaxOutboundBuffered
@@ -1805,8 +1822,8 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 	part2Head := []byte("HEAD:")
 	part2Body := bytes.Repeat([]byte("B"), 6144)
 	reentered2 := false
+	reentered.Store(false)
 	if ds := writecontrol.DirectSenderOf(srvConn); ds != nil {
-		reentered.Store(false)
 		if _, direct, err := ds.WritevDirect([][]byte{part2Head, part2Body}); err != nil {
 			t.Fatalf("WritevDirect part2: %v", err)
 		} else if !direct {
@@ -1814,23 +1831,30 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 				t.Fatalf("Writev fallback part2: %v", err)
 			}
 		}
-		reentered2 = reentered.Load()
 	} else {
 		if _, err := srvConn.Writev([][]byte{part2Head, part2Body}); err != nil {
 			t.Fatalf("Writev part2: %v", err)
 		}
 	}
-
-	// 3. Drain part2 (+ step-2 re-entrant 4 KiB if triggered) before writing
-	// part3 under the 8 KiB bound.
-	wantPart2 := len(part2Head) + len(part2Body)
-	if reentered2 {
-		wantPart2 += 4096
-	}
-	got2 := make([]byte, wantPart2)
+	// Drain part2 and its re-entrant 4 KiB write, and ensure the 8 KiB budget
+	// is empty before writing part3.
+	got2 := make([]byte, len(part2Head)+len(part2Body))
 	if _, err := io.ReadFull(cli, got2); err != nil {
 		t.Fatalf("ReadFull part2: %v", err)
 	}
+	select {
+	case <-reentryDone:
+		reentered2 = true
+	case <-time.After(testWait):
+		t.Fatal("timed out waiting for part2 Observer.OnBytesWritten reentry")
+	}
+	gotRe2 := make([]byte, 4096)
+	if _, err := io.ReadFull(cli, gotRe2); err != nil {
+		t.Fatalf("ReadFull reentry2: %v", err)
+	}
+	got2 = append(got2, gotRe2...)
+	waitOutboundEmpty("after part2")
+
 	part3 := bytes.Repeat([]byte("C"), 2048)
 	if _, err := srvConn.Write(part3); err != nil {
 		t.Fatalf("Write part3: %v", err)

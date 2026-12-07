@@ -562,7 +562,14 @@ func (c *conn) CloseWrite(ctx uio.LayerContext) error {
 	if err != nil {
 		return err
 	}
-	return ctx.Lower().CloseWrite()
+	// Once close_notify has been flushed below, a non-half-open peer may
+	// immediately reply with its own close_notify and FIN, closing the lower
+	// socket before this call reaches lower.CloseWrite. That race is benign:
+	// the lower write half is already shut.
+	if err := ctx.Lower().CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	return nil
 }
 
 // State reports what the handshake settled on; before it settles, the zero

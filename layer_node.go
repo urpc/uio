@@ -232,7 +232,7 @@ func (l *layerNode) waitingBelow() int {
 // immediately.
 func (l *layerNode) reclaim() {
 	if l.at == len(l.delivered) && (l.deliveryBuf != nil || l.delivered != nil) {
-		if l.stack.turnPhase.Load() == turnIdle {
+		if l.stack.turnPhase.Load()&turnPhaseMask == turnIdle {
 			l.releaseDelivery()
 			return
 		}

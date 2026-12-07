@@ -857,22 +857,29 @@ func TestLoggerCapturesFieldsSkipSendFileSharedAndHijack(t *testing.T) {
 	if len(entries) != 6 {
 		t.Fatalf("logged %d entries, want 6: %+v", len(entries), entries)
 	}
-	if entries[0].Path != "/implicit" || entries[0].RawQuery != "a=1&b=2" ||
-		entries[0].Status != 200 || entries[0].BytesWritten != 2 ||
-		entries[0].RequestID != "req-log-1" || !entries[0].RemoteAddr.IsValid() {
-		t.Fatalf("entry[0] = %+v", entries[0])
+	byPath := make(map[string]middleware.LogEntry, len(entries))
+	for _, e := range entries {
+		byPath[e.Path] = e
 	}
-	if entries[1].Method != "POST" || entries[1].Status != 201 || entries[1].BytesWritten != 8 {
-		t.Fatalf("entry[1] = %+v", entries[1])
+	if e, ok := byPath["/implicit"]; !ok || e.RawQuery != "a=1&b=2" ||
+		e.Status != 200 || e.BytesWritten != 2 ||
+		e.RequestID != "req-log-1" || !e.RemoteAddr.IsValid() {
+		t.Fatalf("/implicit entry = %+v (ok=%v)", e, ok)
 	}
-	if entries[2].Path != "/file" || entries[2].BytesWritten != 128 {
-		t.Fatalf("entry[2] = %+v", entries[2])
+	if e, ok := byPath["/explicit"]; !ok || e.Method != "POST" || e.Status != 201 || e.BytesWritten != 8 {
+		t.Fatalf("/explicit entry = %+v (ok=%v)", e, ok)
 	}
-	if entries[3].Path != "/shared" || entries[3].BytesWritten != 12 {
-		t.Fatalf("entry[3] = %+v", entries[3])
+	if e, ok := byPath["/file"]; !ok || e.BytesWritten != 128 {
+		t.Fatalf("/file entry = %+v (ok=%v)", e, ok)
 	}
-	if !entries[4].Hijacked || !entries[5].Hijacked {
-		t.Fatalf("expected Hijacked=true for upgrade/hijack: %+v %+v", entries[4], entries[5])
+	if e, ok := byPath["/shared"]; !ok || e.BytesWritten != 12 {
+		t.Fatalf("/shared entry = %+v (ok=%v)", e, ok)
+	}
+	if up, ok := byPath["/upgrade"]; !ok || !up.Hijacked {
+		t.Fatalf("/upgrade entry = %+v (ok=%v), want Hijacked=true", up, ok)
+	}
+	if hj, ok := byPath["/hijack"]; !ok || !hj.Hijacked {
+		t.Fatalf("/hijack entry = %+v (ok=%v), want Hijacked=true", hj, ok)
 	}
 }
 

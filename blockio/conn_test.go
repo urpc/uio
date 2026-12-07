@@ -816,17 +816,37 @@ func TestReadFromRegularFileAndFallbacks(t *testing.T) {
 		_ = bc1.SetWriteDeadline(time.Time{})
 
 		// Fallback write error during chunked transfer on TLS when deadline expires.
+		// Bound outbound and socket buffers so a stalled peer deterministically
+		// triggers backpressure before the 60ms deadline fires even on fast hosts.
 		srvCfg, cliCfg := makeTestTLSConfigs(t)
-		tc1, tc2, tstop, err := makeTCPPipe(
-			false,
-			[]uio.Layer{utls.ServerLayer(utls.LayerOptions{TLSConfig: srvCfg})},
-			[]uio.Layer{utls.ClientLayer(utls.LayerOptions{TLSConfig: cliCfg})},
-		)
+		tlsAccepted := make(chan *blockio.Conn, 1)
+		tlsEv := &uio.Events{
+			MaxOutboundBuffered: 128 << 10,
+			Handler:             &blockio.Handler{Accept: func(c *blockio.Conn) { tlsAccepted <- c }},
+		}
+		stopTLSEv, err := startEvents(tlsEv)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer tstop()
-		_ = tc2 // intentionally stalled reader
+		defer stopTLSEv()
+		tlsLn, err := tlsEv.Listen("tcp://127.0.0.1:0", uio.WithLayers(utls.ServerLayer(utls.LayerOptions{TLSConfig: srvCfg})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tlsLn.Close()
+		tc1, err := blockio.Dial(context.Background(), tlsEv, "tcp://"+tlsLn.Addr().String(), uio.WithLayers(utls.ClientLayer(utls.LayerOptions{TLSConfig: cliCfg})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tc1.Close()
+		tc2 := <-tlsAccepted
+		defer tc2.Close()
+		if sc, ok := uio.SocketOf(tc1.Unwrap()); ok {
+			_ = sc.SetWriteBuffer(32 << 10)
+		}
+		if sc, ok := uio.SocketOf(tc2.Unwrap()); ok {
+			_ = sc.SetReadBuffer(32 << 10)
+		}
 		bigPath := makeFile("big_timeout.bin", 6<<20, 0x99)
 		bf, err := os.Open(bigPath)
 		if err != nil {
@@ -834,7 +854,7 @@ func TestReadFromRegularFileAndFallbacks(t *testing.T) {
 		}
 		defer bf.Close()
 		_ = tc1.SetWriteDeadline(time.Now().Add(60 * time.Millisecond))
-		if _, err := tc1.(*blockio.Conn).ReadFrom(bf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		if _, err := tc1.ReadFrom(bf); !errors.Is(err, os.ErrDeadlineExceeded) {
 			t.Fatalf("ReadFrom TLS stalled = %v, want ErrDeadlineExceeded", err)
 		}
 	})

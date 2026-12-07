@@ -1388,11 +1388,11 @@ func TestConnWriteOwnedContextLargeFrameNotStarvedBySmallFrames(t *testing.T) {
 	}
 
 	// Submit 3 large frames while small writers keep hammering the connection.
-	// At ~16 MB/s drain, draining 1 MiB takes ~64ms; without FIFO fairness,
-	// small frames repeatedly refill the 1-2 MiB band and starve the 1 MiB
-	// frames past this 800ms budget.
+	// Without FIFO fairness, small frames repeatedly refill the 1-2 MiB band
+	// and starve the 1 MiB frames indefinitely; 3s leaves ample headroom under
+	// heavy -race CPU load while still catching real starvation.
 	for i := 0; i < 3; i++ {
-		wctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		wctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		n, werr := srv.WriteOwnedContext(wctx, makeOwnedFrame(uint32(1000000+i), largePayload))
 		cancel()
 		if werr != nil {

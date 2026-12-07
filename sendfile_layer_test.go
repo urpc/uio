@@ -51,6 +51,9 @@ func TestSendFileLayeredTrailingWritevAndWriteOwned(t *testing.T) {
 	// WriteOwned, and second-file SendFile calls enqueue while pending > 0.
 	inFirstWrite := make(chan struct{})
 	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	t.Cleanup(unblockFirst)
 	var once sync.Once
 	gateLayer := trailingHookLayerFactory(func(ctx LayerContext, p []byte) (int, error) {
 		once.Do(func() {
@@ -65,7 +68,10 @@ func TestSendFileLayeredTrailingWritevAndWriteOwned(t *testing.T) {
 	ev.Handler = FuncHandler{
 		Read: func(c Conn) error {
 			_, _ = c.Discard(-1)
-			connCh <- c
+			select {
+			case connCh <- c:
+			default:
+			}
 			return nil
 		},
 	}
@@ -120,7 +126,7 @@ func TestSendFileLayeredTrailingWritevAndWriteOwned(t *testing.T) {
 		}
 	}
 
-	close(releaseFirst)
+	unblockFirst()
 	if err := srvConn.Close(); err != nil {
 		t.Fatalf("srvConn.Close: %v", err)
 	}
@@ -724,8 +730,22 @@ func TestDirectSenderPlainAndLayeredEdges(t *testing.T) {
 			t.Fatalf("below threshold WriteDirect = (direct=%v, err=%v)", direct, err)
 		}
 		// Above WriteBufferedThreshold with no OnBytesWritten callback sends directly.
+		// Retry briefly if the OnOpen turn is still releasing writeTurnHeldFlag
+		// right after connCh <- c (direct=false writes zero bytes).
 		msg1 := bytes.Repeat([]byte("A"), 32)
-		if n, direct, err := ds.WriteDirect(msg1); !direct || err != nil || n != len(msg1) {
+		var (
+			n      int
+			direct bool
+			err    error
+		)
+		for deadline := time.Now().Add(2 * time.Second); ; {
+			n, direct, err = ds.WriteDirect(msg1)
+			if direct || err != nil || n != 0 || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if !direct || err != nil || n != len(msg1) {
 			t.Fatalf("WriteDirect = (%d, %v, %v)", n, direct, err)
 		}
 		msg2 := bytes.Repeat([]byte("B"), 16)
@@ -762,7 +782,19 @@ func TestDirectSenderPlainAndLayeredEdges(t *testing.T) {
 		if n, direct, err := ds.WritevDirect(nil); !direct || err != nil || n != 0 {
 			t.Fatalf("WritevDirect(nil) = (%d, %v, %v)", n, direct, err)
 		}
-		if n, direct, err := ds.WriteDirect([]byte("hello-")); !direct || err != nil || n != 6 {
+		var (
+			n      int
+			direct bool
+			err    error
+		)
+		for deadline := time.Now().Add(2 * time.Second); ; {
+			n, direct, err = ds.WriteDirect([]byte("hello-"))
+			if direct || err != nil || n != 0 || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if !direct || err != nil || n != 6 {
 			t.Fatalf("layered WriteDirect = (%d, %v, %v)", n, direct, err)
 		}
 		if n, direct, err := ds.WritevDirect([][]byte{[]byte("vec"), []byte("!")}); !direct || err != nil || n != 4 {
@@ -1090,4 +1122,40 @@ func TestHalfOpenProbeAfterEOFAndIPv6UDP(t *testing.T) {
 			t.Fatalf("unix stream echo = (%q, %v)", buf[:n], err)
 		}
 	})
+}
+
+// TestSendFileLayeredFromOnOpen verifies that queuing a file range during
+// OnOpen (while turnPhase is turnActive and OnOpen does not run pumpFiles)
+// does not lose its wakeup and streams the full file without peer input.
+func TestSendFileLayeredFromOnOpen(t *testing.T) {
+	const fileSize = 512 << 10
+	path, want := patternFile(t, fileSize)
+
+	ev := &Events{MaxOutboundBuffered: 64 << 10}
+	ev.Handler = FuncHandler{
+		Open: func(c Conn) {
+			f, err := os.Open(path)
+			if err != nil {
+				t.Errorf("open: %v", err)
+				_ = c.Close()
+				return
+			}
+			n, err := SendFile(c, f, 0, -1)
+			_ = f.Close()
+			if err != nil || n != int64(len(want)) {
+				t.Errorf("SendFile in OnOpen = (%d, %v), want (%d, nil)", n, err, len(want))
+			}
+			_ = c.Close()
+		},
+	}
+
+	cli := dialServed(t, ev, WithLayers(PassThroughLayer))
+	_ = cli.SetDeadline(time.Now().Add(5 * time.Second))
+	got, err := io.ReadAll(cli)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got %d bytes, want %d bytes", len(got), len(want))
+	}
 }

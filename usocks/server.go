@@ -362,7 +362,6 @@ func (s *Server) completeHandshake(c uio.Conn, st *connState) {
 	if s.dialSem != nil {
 		select {
 		case s.dialSem <- struct{}{}:
-			defer func() { <-s.dialSem }()
 		default:
 			s.dialFailures.Add(1)
 			_, _ = c.Write(failureReply(RepGeneralFailure))
@@ -371,9 +370,17 @@ func (s *Server) completeHandshake(c uio.Conn, st *connState) {
 		}
 	}
 
-	dctx, cancel := context.WithTimeout(ctx, s.opts.dialTimeout())
-	defer cancel()
-	target, err := s.dialTarget(dctx, req.Target())
+	// Release dialSem as soon as dialTarget completes — before writing the
+	// reply — so a client retrying immediately upon receiving a failure reply
+	// does not race ahead of semaphore release.
+	target, err := func() (uio.Conn, error) {
+		if s.dialSem != nil {
+			defer func() { <-s.dialSem }()
+		}
+		dctx, cancel := context.WithTimeout(ctx, s.opts.dialTimeout())
+		defer cancel()
+		return s.dialTarget(dctx, req.Target())
+	}()
 	if err != nil {
 		s.dialFailures.Add(1)
 		_, _ = c.Write(failureReply(repForDialError(err)))

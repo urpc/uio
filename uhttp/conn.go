@@ -884,6 +884,10 @@ func (hc *httpConn) drainInbound() {
 func (hc *httpConn) finishClose() {
 	hc.closed = true
 	hc.lingering = false
+	// Pause inbound reads while the graceful close drains any queued error
+	// reply, so a flooding peer cannot keep pumping bytes through native
+	// readRound or stdio readLoop before the socket closes.
+	_ = readcontrol.NewPause(hc.conn).Pause()
 	_ = hc.conn.Close()
 }
 

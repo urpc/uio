@@ -597,9 +597,48 @@ func TestRegressionInlinePathPauseCloseAndDetach(t *testing.T) {
 // against a peer that stopped reading rather than handing the entire file to
 // the transport up front.
 func TestReadFromWriteDeadlineStopsLargeSendFile(t *testing.T) {
-	c1, c2, stop := startInternalPair(t)
-	defer stop()
-	_ = c2 // peer intentionally never reads
+	accepted := make(chan *Conn, 1)
+	started := make(chan struct{})
+	ev := &uio.Events{
+		MaxOutboundBuffered: 128 << 10,
+		Handler: &Handler{
+			Accept: func(c *Conn) { accepted <- c },
+		},
+		Hooks: uio.FuncHandler{
+			Start: func(*uio.Events) { close(started) },
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- ev.Serve() }()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("serve: %v", err)
+	}
+	ln, err := ev.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		_ = ev.Close(nil)
+		<-done
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = ev.Close(nil)
+		<-done
+	}()
+	c1, err := Dial(context.Background(), ev, "tcp://"+ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c1.Close()
+	c2 := <-accepted
+	defer c2.Close()
+	if sc, ok := uio.SocketOf(c1.Unwrap()); ok {
+		_ = sc.SetWriteBuffer(32 << 10)
+	}
+	if sc, ok := uio.SocketOf(c2.Unwrap()); ok {
+		_ = sc.SetReadBuffer(32 << 10)
+	}
 
 	const fileSize = 8 << 20
 	path := t.TempDir() + "/large.bin"

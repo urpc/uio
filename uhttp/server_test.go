@@ -324,7 +324,18 @@ func TestServerStats(t *testing.T) {
 		io.ReadAll(resp.Body)
 		resp.Body.Close()
 	}
-	st := srv.Stats()
+	var st Stats
+	statsDeadline := time.Now().Add(2 * time.Second)
+	for {
+		st = srv.Stats()
+		if st.TotalRequests >= 3 && st.TotalResponses >= 3 && st.BytesRead > 0 && st.BytesWritten > 0 {
+			break
+		}
+		if time.Now().After(statsDeadline) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 	if st.TotalRequests < 3 || st.TotalResponses < 3 {
 		t.Fatalf("stats = %+v", st)
 	}

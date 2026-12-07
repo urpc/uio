@@ -430,7 +430,8 @@ func TestServerAndDialerStatsAuthAndUpgradeErrors(t *testing.T) {
 		// Verify Server.Stats and Dialer.Stats reflect traffic.
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
-			if srv.Stats().TotalUpgrades >= 1 && dialer.Stats().TotalUpgrades >= 1 && srv.Stats().HandshakeFailures >= 1 {
+			if srv.Stats().TotalUpgrades >= 1 && dialer.Stats().TotalUpgrades >= 1 &&
+				srv.Stats().HandshakeFailures >= 1 && dialer.Stats().HandshakeFailures >= 1 {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)

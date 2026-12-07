@@ -2045,6 +2045,40 @@ func TestRequestedTurnsCoalesce(t *testing.T) {
 	}
 }
 
+func TestRequestTurnDuringActiveAndEndingTurnIsNotLost(t *testing.T) {
+	socket := &wakeCounter{}
+	c := &stack{socket: socket}
+
+	// Request arriving during turnActive must survive markTurnEnding and
+	// trigger exactly one Wake when leaveTurnOwner returns to turnIdle.
+	c.enterTurnOwner()
+	c.requestTurn()
+	c.requestTurn()
+	if n := socket.wakes.Load(); n != 0 {
+		t.Fatalf("wakes during active turn = %d, want 0", n)
+	}
+	c.markTurnEnding()
+	if n := socket.wakes.Load(); n != 0 {
+		t.Fatalf("wakes during ending turn = %d, want 0", n)
+	}
+	c.leaveTurnOwner()
+	if n := socket.wakes.Load(); n != 1 {
+		t.Fatalf("wakes after leaving turn = %d, want 1", n)
+	}
+
+	// Simulate the scheduled turn starting (clears turnAsked), then a
+	// request arriving specifically during turnEnding (e.g. off-turn SendFile
+	// or notifyWrite racing finishTurn).
+	c.turnAsked.Store(false)
+	c.enterTurnOwner()
+	c.markTurnEnding()
+	c.requestTurn()
+	c.leaveTurnOwner()
+	if n := socket.wakes.Load(); n != 2 {
+		t.Fatalf("wakes after ending-phase request = %d, want 2", n)
+	}
+}
+
 func TestDialerConcurrentDials(t *testing.T) {
 	addr, _ := serveLayered(t, []Layer{PassThroughLayer}, func(ev *Events) {
 		ev.Handler = FuncHandler{Open: func(Conn) {

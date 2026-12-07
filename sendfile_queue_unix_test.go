@@ -78,13 +78,26 @@ func servePairOpts(t *testing.T, ev *Events, opts []ListenOption, sockBuf int, s
 	orig := ev.Handler
 	ev.Handler = FuncHandler{
 		Open: func(c Conn) {
-			if fdc := socketOfConn(c); fdc != nil && sockBuf > 0 {
+			fdc := socketOfConn(c)
+			if fdc != nil && sockBuf > 0 {
 				_ = syscall.SetsockoptInt(int(fdc.fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, sockBuf)
 			}
 			if orig != nil {
 				orig.OnOpen(c)
 			}
-			go server(c)
+			go func() {
+				// Wait for OnOpen's turn to finish and publish writeOpenedFlag
+				// so server runs genuinely off-turn (direct SendFile eligible).
+				if fdc != nil {
+					for deadline := time.Now().Add(2 * time.Second); fdc.writeState.Load()&writeOpenedFlag == 0 || fdc.ioOwner.Load() != 0; {
+						if time.Now().After(deadline) {
+							break
+						}
+						time.Sleep(time.Millisecond)
+					}
+				}
+				server(c)
+			}()
 		},
 		Read: func(c Conn) error {
 			if orig != nil {
