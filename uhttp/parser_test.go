@@ -92,9 +92,22 @@ func TestHostValidation(t *testing.T) {
 		wantErr error
 	}{
 		{"one-host", "GET / HTTP/1.1\r\nHost: x\r\n\r\n", nil},
+		{"host-port", "GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n", nil},
+		{"host-ipv6", "GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", nil},
+		{"host-ipv6-zone", "GET / HTTP/1.1\r\nHost: [fe80::1%25eth0]:8080\r\n\r\n", nil},
 		{"missing-host", "GET / HTTP/1.1\r\n\r\n", ErrBadRequest},
 		{"two-hosts", "GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n", ErrBadRequest},
 		{"empty-host", "GET / HTTP/1.1\r\nHost:\r\n\r\n", ErrBadRequest},
+		{"host-userinfo", "GET / HTTP/1.1\r\nHost: user@example.com\r\n\r\n", ErrBadRequest},
+		{"host-path", "GET / HTTP/1.1\r\nHost: example.com/path\r\n\r\n", ErrBadRequest},
+		{"host-comma", "GET / HTTP/1.1\r\nHost: a.com, b.com\r\n\r\n", ErrBadRequest},
+		{"host-bad-port", "GET / HTTP/1.1\r\nHost: example.com:abc\r\n\r\n", ErrBadRequest},
+		{"host-empty-before-port", "GET / HTTP/1.1\r\nHost: :8080\r\n\r\n", ErrBadRequest},
+		{"host-unclosed-ipv6", "GET / HTTP/1.1\r\nHost: [::1\r\n\r\n", ErrBadRequest},
+		{"host-lowercase-userinfo", "GET / HTTP/1.1\r\nhost: user@example.com\r\n\r\n", ErrBadRequest},
+		{"options-asterisk", "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n", nil},
+		{"get-asterisk", "GET * HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"post-asterisk", "POST * HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
 		{"http10-no-host", "GET / HTTP/1.0\r\n\r\n", nil},
 		{"http10-one-host", "GET / HTTP/1.0\r\nHost: x\r\n\r\n", nil},
 	}

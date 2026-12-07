@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://pkg.go.dev/github.com/urpc/uio/uhttp"><img src="https://pkg.go.dev/badge/github.com/urpc/uio/uhttp.svg" alt="Go Reference"></a>
+  <a href="http11probe/README.md"><img src="https://img.shields.io/badge/Http11Probe-170%2F170%20passed-22D3EE" alt="Http11Probe"></a>
   <a href="https://github.com/urpc/uio/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"></a>
 </p>
 
@@ -19,7 +20,8 @@ straight from the connection's pooled head buffer without a copy.
 - **Standards first.** RFC 9110 / 9112 message framing with request-smuggling
   defenses, `Host` validation, `Expect: 100-continue` and 417, `Upgrade` / 101
   switching, `CONNECT` tunneling, `HEAD` and 1xx/204/304 body suppression, and
-  chunked bodies with trailers.
+  chunked bodies with trailers — validated against the
+  [Http11Probe conformance suite](http11probe/README.md).
 - **Zero-alloc fast path.** Header keys and values alias the head buffer; the
   head and response buffers are pooled and reused across keep-alive requests;
   the `Date` header is cached per second; the response head and the first body

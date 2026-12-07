@@ -175,6 +175,9 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 			case 1:
 				hostCount++
 				hostEmpty = len(value) == 0
+				if !validHostHeader(value) {
+					return 0, false, ErrBadRequest
+				}
 			case 2:
 				if clCount == 0 {
 					clFirst = value
@@ -207,6 +210,9 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 				if equalFoldLower(key, "host") {
 					hostCount++
 					hostEmpty = len(value) == 0
+					if !validHostHeader(value) {
+						return 0, false, ErrBadRequest
+					}
 				}
 			case 6:
 				if equalFoldLower(key, "expect") {
@@ -314,6 +320,10 @@ func parseRequestLine(line []byte, req *Request, lim limits) error {
 		return nil
 	}
 	if !validTarget(target) {
+		return ErrBadRequest
+	}
+	// RFC 9112 §3.2.4: asterisk-form ("*") is only valid for OPTIONS.
+	if len(target) == 1 && target[0] == '*' && method != MethodOptions {
 		return ErrBadRequest
 	}
 	req.URI = parseURI(target, method)
@@ -574,6 +584,80 @@ var invalidToken = func() (t [256]uint8) {
 	}
 	return t
 }()
+
+// invalidHostChar marks bytes that cannot appear in an RFC 9110 §7.2 Host
+// header reg-name or port (1 = invalid, 0 = valid). Commas are rejected to
+// prevent ambiguous multi-host smuggling, and '@'/'/' reject userinfo/path.
+var invalidHostChar = func() (t [256]uint8) {
+	for i := range t {
+		t[i] = 1
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = 0
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] = 0
+	}
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] = 0
+	}
+	for _, c := range []byte("-._~!$&'()*+;=%:") {
+		t[c] = 0
+	}
+	return t
+}()
+
+// validHostHeader reports whether b conforms to RFC 9110 §7.2
+// (Host = uri-host [ ":" port ]), rejecting userinfo ('@'), path ('/'),
+// comma-separated multi-host values, whitespace, and non-numeric ports.
+// Empty values return true so resolveFraming applies HTTP/1.1 vs HTTP/1.0 rules.
+func validHostHeader(b []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	if b[0] == '[' {
+		end := bytes.IndexByte(b, ']')
+		if end <= 1 {
+			return false
+		}
+		for i := 1; i < end; i++ {
+			if invalidHostChar[b[i]] != 0 {
+				return false
+			}
+		}
+		rest := b[end+1:]
+		if len(rest) == 0 {
+			return true
+		}
+		if rest[0] != ':' {
+			return false
+		}
+		for i := 1; i < len(rest); i++ {
+			if rest[i] < '0' || rest[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if invalidHostChar[c] != 0 {
+			return false
+		}
+		if c == ':' {
+			if i == 0 {
+				return false
+			}
+			for j := i + 1; j < len(b); j++ {
+				if b[j] < '0' || b[j] > '9' {
+					return false
+				}
+			}
+			return true
+		}
+	}
+	return true
+}
 
 // validToken reports whether b is an RFC 9110 token (no separators/controls).
 func validToken(b []byte) bool {
