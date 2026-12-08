@@ -51,9 +51,7 @@ func Writev(fd int, buffers [][]byte) (int, error) {
 			iovecs[index].Base = &buffer[0]
 		}
 	}
-	// Keep the runtime's syscall enter/exit accounting. These sockets are
-	// non-blocking, but a send can still contend in the kernel under load and
-	// hiding that interval from the scheduler hurts CPU efficiency.
+	// Uses sendmsgIovecs (raw syscall when GOMAXPROCS >= 8; see stream_linux.go).
 	written, err := sendmsgIovecs(fd, iovecs)
 	runtime.KeepAlive(buffers)
 	return written, err

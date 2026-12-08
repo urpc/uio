@@ -62,7 +62,8 @@ type ResponseWriter interface {
 	Hijack() (uio.Conn, error)
 	// SwitchProtocols answers 101 Switching Protocols for an Upgrade request
 	// (RFC 9110 §7.8) and hands over the raw connection, which then speaks the
-	// named protocol. Must be called before any response body is written.
+	// named protocol. Must be called before WriteHeader or any write on an
+	// Upgrade request; otherwise returns ErrUnsupported.
 	SwitchProtocols(protocol string) (uio.Conn, error)
 }
 
@@ -327,7 +328,7 @@ func (w *responseWriter) flushHeadWire() error {
 
 // resetAsync resets per-request fields for a reused connection whose
 // connection-scoped fields (hc, conn, req, direct, layered, useOwned) were
-// bound once in newHTTPConn.
+// bound once in acquireAsyncState.
 func (w *responseWriter) resetAsync(buf []byte, window int) {
 	if w.ownedBuf != nil {
 		w.releaseOwned()
@@ -1873,8 +1874,8 @@ func (w *responseWriter) finish() (retErr error) {
 	return nil
 }
 
-// cachedDate returns an RFC1123 GMT date string, refreshed at most once a
-// second, shared across responses (no per-request allocation).
+// dateCache caches the current RFC1123 GMT Date header strings, refreshed at
+// most once a second and shared across responses (no per-request allocation).
 var dateCache atomic.Pointer[cachedDateValue]
 
 type cachedDateValue struct {

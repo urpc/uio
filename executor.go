@@ -35,9 +35,10 @@ import (
 // (the turn mark is a connection turn's own concern, not the scheduler's), so
 // they may block without holding up a connection's I/O.
 //
-// The pool manages itself: workers park while idle and exit after a quiet
-// period, so the returned Executor needs no explicit close. Its lifecycle is
-// the caller's; share one across the servers that use it.
+// Excess workers park while idle and exit after a quiet period, while one
+// parked worker per active shard (and the idle-reaping janitor once started)
+// remain for the pool's lifetime; share one Executor across the servers that
+// use it.
 func NewExecutor(procs int) Executor {
 	if procs <= 0 {
 		procs = runtime.GOMAXPROCS(0)

@@ -80,7 +80,8 @@ func Compress() Middleware {
 // MinSize bytes before committing; responses smaller than MinSize, responses
 // that already declare Content-Encoding or Content-Range, 204/304 responses,
 // excluded Content-Types, and hijacked connections pass through uncompressed
-// (preserving zero-copy SendFile/WriteShared).
+// (preserving zero-copy SendFile for small/bypassed responses and zero-copy
+// WriteShared for bypassed responses).
 func CompressWith(cfg CompressConfig) Middleware {
 	level := cfg.Level
 	if level == 0 {

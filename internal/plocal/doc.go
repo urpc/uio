@@ -32,8 +32,8 @@
 // lookup of the P's pool shard, the boxing into an interface and the type
 // assertion back, and the shared and victim lists on a miss; and a GC, which
 // empties a sync.Pool over two cycles, leaves the slots alone. A slot holds
-// its value until a Put on its P finds it empty, so a cache retains up to one
-// value per P while idle.
+// a value placed by Put until a Get on its P takes it, so a cache retains up
+// to one value per P while idle.
 //
 // The race detector cannot see that pinning orders the accesses to a slot, so
 // race-enabled builds use the pool alone.

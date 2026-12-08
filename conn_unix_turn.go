@@ -310,7 +310,7 @@ func (conn *fdConn) handleIOSubmitFailure(err error) {
 // runIOTask performs one serialized connection turn. Ordering matters: close
 // is terminal, writable readiness drains old output before new input is read,
 // read callbacks may enqueue corked replies, and one final flush publishes the
-// complete round before the loop updates interest. The deferred epilogue is
+// complete round before the turn finishes. The deferred epilogue is
 // the only way out, so a callback panic that an Executor recovers ends the
 // turn like a return does: the claim goes back and the loop learns what the
 // turn left behind.

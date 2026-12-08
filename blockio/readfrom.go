@@ -31,6 +31,9 @@ import (
 // range (for example on layered TLS, multiplexed streams, portable stdio, or a
 // small MaxOutboundBuffered). Non-file readers copy through [Conn.Write].
 func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
+	if c.onTurn() {
+		return 0, ErrOnTurn
+	}
 	file, limit := fileOf(r)
 	if file == nil {
 		return io.Copy(writerOnly{c}, r)
@@ -57,9 +60,6 @@ func (c *Conn) ReadFrom(r io.Reader) (int64, error) {
 		}
 	}
 
-	if c.onTurn() {
-		return 0, ErrOnTurn
-	}
 	c.gate.wmu.Lock()
 	defer c.gate.wmu.Unlock()
 

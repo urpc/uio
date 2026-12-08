@@ -34,14 +34,6 @@ import (
 
 func (fc *fdConn) moreInUDPBatch() bool { return false }
 
-// fdConn uses one blocking reader and one blocking writer per stream. mux
-// protects producer admission and counters; writeMu protects the detached
-// batch while the writer performs blocking net.Conn writes; callbackMu keeps
-// OnRead, Wake, and OnClose serialized for the connection.
-// stdUDPState carries the datagram fields off the stream connections, which
-// are the vast majority: sock is the shared packet socket of a server's peers
-// or a connected client's socket, svr links a logical peer back to its
-// server, and peers is the server's logical-peer map.
 // stdPacketConn is the packet socket surface shared by *net.UDPConn and *net.UnixConn.
 type stdPacketConn interface {
 	net.Conn
@@ -49,6 +41,10 @@ type stdPacketConn interface {
 	syscall.Conn
 }
 
+// stdUDPState carries the datagram fields off the stream connections, which
+// are the vast majority: sock is the shared packet socket of a server's peers
+// or a connected client's socket, svr links a logical peer back to its
+// server, and peers is the server's logical-peer map.
 type stdUDPState struct {
 	sock      stdPacketConn
 	svr       *fdConn
@@ -245,7 +241,7 @@ func (fc *fdConn) checkPeerAddr(addr netip.AddrPort) error {
 }
 
 // writeToPeer sends one datagram to addr from a UDP server's socket; see
-// Listener.WriteTo.
+// PacketListener.WriteTo.
 func (fc *fdConn) writeToPeer(b []byte, addr netip.AddrPort) (int, error) {
 	if err := fc.checkPeerAddr(addr); err != nil {
 		return 0, err

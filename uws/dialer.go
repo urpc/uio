@@ -164,10 +164,7 @@ func (d *Dialer) Dial(ctx context.Context, addr string, userdata any) error {
 
 // sendRequest writes the upgrade request once the stack under it has
 // settled — with a TLS layer, its OnOpen runs after that layer's handshake,
-// and the request must not go out in the clear before it. The request's
-// transportSent retires pending bytes like any frame's, so it must be counted,
-// or it would retire the bytes of a later Close frame and let the graceful
-// close drop that frame.
+// and the request must not go out in the clear before it.
 func (d *Dialer) sendRequest(raw uio.Conn, setup *dialSetup) {
 	conn := setup.conn
 	if conn == nil {

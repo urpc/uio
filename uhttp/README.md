@@ -116,7 +116,7 @@ read when the server starts.
 | `Executor` | shared `uio.NewExecutor(0)` | Runs each handler as a task off the turn: large/chunked bodies stream with backpressure, and writes wait while the client lags. Override with a custom `uio.Executor` if desired. |
 | `BaseContext` | nil (`context.Background()`) | Optional hook `func() context.Context` providing the base context for incoming requests; values, deadlines, and cancellation propagate into `Request.Context()` without allocating per connection when nil. |
 | `ConnContext` | nil | Optional hook `func(ctx context.Context, c uio.Conn) context.Context` that derives a per-connection base context from `BaseContext` (matching `net/http.Server.ConnContext`). |
-| `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers), and the cap on a chunked body's trailer section; larger is answered 431. |
+| `MaxHeaderBytes` | 64 KiB | Head section cap (request line + headers; larger is answered 431), and the cap on a chunked body's trailer section (larger fails `Body.Read` with `ErrHeaderTooLarge`). |
 | `MaxHeaderCount` | 100 | Header field count cap; more is answered 431. |
 | `MaxBodyBytes` | 8 MiB | Request body cap; a larger declared body is answered 413, and an oversize chunked body fails `Body.Read` with `ErrBodyTooLarge`. Streamed bodies hold only the 256 KiB window in memory. |
 | `MaxConns` | 0 | Concurrent connection cap; 0 is unlimited. A connection past the cap is refused at accept. |
@@ -173,8 +173,8 @@ srv := uhttp.NewServer(uhttp.Options{Handler: mux})
   `307` for other methods, preserving query strings). Unmatched routes invoke
   `NotFound` (default `404`) or `MethodNotAllowed` after setting `Allow`
   (default `405`).
-- **Helpers & request accessors**: `StripPrefix`, `Error`, `NotFound`,
-  `Redirect`, and `SetCookie` mirror `net/http`'s convenience helpers. On
+- **Helpers & request accessors**: `StripPrefix`, `Error`, `Redirect`, and
+  `SetCookie` mirror `net/http`'s convenience helpers. On
   `Request`, `Query` / `QueryValue`, `Cookies` / `Cookie`, `BasicAuth`, `TLS`,
   and `Context` / `WithContext` / `SetContext` provide stdlib-compatible
   accessors without forcing per-request map allocations on the hot path.
@@ -428,7 +428,7 @@ dependencies or modifying the transport:
 - `Logger` / `LoggerWith` — pooled access logging with `Skip` support.
 - `Compress` / `CompressWith` — pooled gzip compression with minimum-size
   buffering, `Accept-Encoding` q-value negotiation, MIME exclusions, and
-  zero-copy passthrough for small/excluded `SendFile` and `WriteShared`.
+  zero-copy passthrough for small/excluded `SendFile` and excluded/bypassed `WriteShared`.
 - `CORS` / `CORSWith` — precompiled Fetch/CORS origin and preflight handling.
 - `RequestID` / `RequestIDWith` / `GetRequestID` — incoming validation,
   lock-free ID generation, and context propagation via `Request.SetContext`.
@@ -453,18 +453,22 @@ srv := uhttp.NewServer(uhttp.Options{Handler: h})
 Framing is resolved strictly, and ambiguous input is rejected before the handler
 runs (RFC 9112 §6):
 
-- `Content-Length` together with `Transfer-Encoding`, disagreeing or duplicate
-  `Content-Length`, and duplicate `Transfer-Encoding` fields → 400.
+- `Content-Length` together with `Transfer-Encoding`, disagreeing
+  `Content-Length` values (repeated fields or comma-separated), and duplicate
+  `Transfer-Encoding` fields → 400.
 - `Transfer-Encoding` must end in `chunked`; chunked not final → 400, an
   unsupported coding → 501.
 - obs-fold continuation lines and whitespace before a field's colon → 400;
   control characters in the target or a value → 400.
 - HTTP/1.1 requires exactly one non-empty `Host` → else 400.
-- Trailer fields are validated like headers (token name, no obs-fold,
-  control-free value) and framing fields such as `Content-Length` and
-  `Transfer-Encoding` are forbidden in trailers → 400.
-- A chunk-size line, extensions included, longer than 4 KiB → 400; a trailer
-  section longer than `MaxHeaderBytes` → 431.
+- For streamed chunked bodies, framing/trailer violations are reported by
+  `Request.Body.Read` (rather than sending an automatic 400/431 before the
+  handler runs):
+  - Trailer fields are validated like headers (token name, no obs-fold,
+    control-free value) and framing fields such as `Content-Length` and
+    `Transfer-Encoding` are forbidden in trailers → `ErrBadRequest` / `ErrSmuggling`.
+  - A chunk-size line, extensions included, longer than 4 KiB → `ErrChunked`;
+    a trailer section longer than `MaxHeaderBytes` → `ErrHeaderTooLarge`.
 - An unknown `Expect` → 417; `Expect` on HTTP/1.0 is ignored (no 1xx to a 1.0
   client).
 

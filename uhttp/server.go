@@ -62,7 +62,7 @@ type Server struct {
 }
 
 // NewServer builds a Server. Configure transport layers (TLS/KCP/WS) through
-// Events().Listen(addr, uio.WithLayers(...)) for "http over X".
+// Server.Listen(addr, uio.WithLayers(...)) for "http over X".
 func NewServer(opts Options) *Server {
 	s := &Server{opts: opts, h: resolveHandler(opts), exec: opts.Executor}
 	if s.exec == nil {

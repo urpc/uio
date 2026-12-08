@@ -442,7 +442,7 @@ func (server *fdConn) dialPeerContext(ctx context.Context, addr netip.AddrPort, 
 }
 
 // writeToPeer sends one datagram to addr from a UDP server's socket; see
-// Listener.WriteTo.
+// PacketListener.WriteTo.
 func (server *fdConn) writeToPeer(b []byte, addr netip.AddrPort) (int, error) {
 	key, err := socket.UDPAddressFor(server.udp.family, addr)
 	if err != nil {

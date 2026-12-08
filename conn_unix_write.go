@@ -405,14 +405,11 @@ func (conn *fdConn) writevOnLoop(vec [][]byte, total int) (int, error) {
 // writeOwnedOnLoop consumes owned on every return path except
 // ErrOutboundOverflow, which accepts nothing and returns the buffer to the
 // caller; a partial direct write that cannot queue its suffix reports
-// io.ErrShortWrite and consumes the buffer instead. A corked read round's
-// first output goes straight to the socket when the write is one the
-// threshold sends directly anyway — a batch handed over mid-round leaves
-// without waiting for the round's end, and the threshold's promise for
-// smaller writes (join the outbound batch) holds in the first position too.
-// The frames that follow keep zero-copy ownership as outbound's first
-// segment or are coalesced into pooled blocks, to keep the final writev batch
-// short; see coalesceOwned for which are copied.
+// io.ErrShortWrite and consumes the buffer instead. Inside a corked read round
+// writes always queue (joining the outbound batch until a mid-round or
+// end-of-round flush). The frames that follow keep zero-copy ownership as
+// outbound's first segment or are coalesced into pooled blocks, to keep the
+// final writev batch short; see coalesceOwned for which are copied.
 func (conn *fdConn) writeOwnedOnLoop(owned *bytebuf.Buffer, size int) (int, error) {
 	threshold := conn.events().WriteBufferedThreshold
 	// A corked read round never sends directly, exactly as writevOnLoop does

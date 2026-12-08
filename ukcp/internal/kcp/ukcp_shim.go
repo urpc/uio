@@ -15,7 +15,7 @@
  */
 
 // This file is ukcp's own; the vendored files beside it are xtaci/kcp-go's
-// (MIT) and carry their headers. See README.md for the two patches made to
+// (MIT) and carry their headers. See README.md for the patches made to
 // kcp.go and for the origin of every file.
 
 package kcp

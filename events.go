@@ -110,9 +110,10 @@ type Events struct {
 	// Pollers is the number of event loops. On Unix each loop is one
 	// epoll or kqueue instance that a few goroutines wait on: they collect
 	// readiness for the connections and listeners registered with it and hand
-	// runnable connections to the Executor, and never run a callback. The
-	// default is one loop per four Ps, between one and eight, so a
-	// connection's events stay within one cluster of cores. The count
+	// runnable connections to the Executor, and never run a callback. On native
+	// Unix the default is one loop per four Ps, between one and eight, so a
+	// connection's events stay within one cluster of cores (on stdio/Windows the
+	// default is max(2, GOMAXPROCS/4), clamped to GOMAXPROCS). The count
 	// follows GOMAXPROCS rather than NumCPU, so a process whose Ps are fewer
 	// than the machine's CPUs — a prefork child or a cgroup-limited container
 	// — sizes its loops to the Ps it runs on. An explicit value is clamped to
@@ -187,12 +188,11 @@ type Events struct {
 	// reads, so a delivery passes it by one callback's write at most;
 	// DefaultDeliverBound stands in when this is zero. A connection holds at
 	// most twice the limit, and a layer's one delivery more.
-	// While the Handler's input is paused the bound is DefaultDeliverBound
-	// regardless of this limit — for the layers' deliveries and the socket's
-	// buffer alike — so a paused consumer lets TCP flow control slow the peer
-	// instead of buffering up to a large limit. When this is zero, an explicitly
-	// consumer-paused layer stack likewise uses DefaultDeliverBound for its
-	// retained socket input until that hold drains.
+	// While the Handler's input is paused the bound is capped at
+	// DefaultDeliverBound (min(MaxInboundBuffered, DefaultDeliverBound) when
+	// set, or DefaultDeliverBound when zero) — for the layers' deliveries and
+	// the socket's buffer alike — so a paused consumer lets TCP flow control
+	// slow the peer instead of buffering up to a large limit.
 	//
 	// A packet connection has no socket buffer to hold and is never paced by
 	// this limit: its bottom [PacketLayer] carries whatever backpressure its

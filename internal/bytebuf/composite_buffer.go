@@ -404,8 +404,7 @@ func (b *CompositeBuffer) WriteTo(w io.Writer) (n int64, err error) {
 
 // Read reads the next len(p) bytes from the buffer or until the buffer
 // is drained. The return value n is the number of bytes read. If the
-// buffer has no data to return, err is io.EOF (unless len(p) is zero);
-// otherwise it is nil.
+// buffer has no data to return, err is io.EOF; otherwise it is nil.
 func (b *CompositeBuffer) Read(p []byte) (n int, err error) {
 	if 0 == len(b.bufList) {
 		return 0, io.EOF
@@ -433,7 +432,7 @@ func (b *CompositeBuffer) Read(p []byte) (n int, err error) {
 	return
 }
 
-// Peek returns the next len(b) bytes without advancing the buffer.
+// Peek returns the next len(p) bytes without advancing the buffer.
 func (b *CompositeBuffer) Peek(p []byte) []byte {
 	if 0 == len(b.bufList) || 0 == len(p) {
 		return nil

@@ -380,9 +380,6 @@ func (conn *fdConn) pendingSocketError() error {
 	return nil
 }
 
-// RemoteAddr builds the net.Addr on demand: the connection keeps only the
-// 32-byte value, so an accepted connection allocates nothing for its peer
-// address. Datagram connections report it as a UDP address, streams as TCP.
 func (conn *fdConn) connRemoteAddrPort() (netip.AddrPort, bool) {
 	if conn == nil || !conn.remoteAddr.IsValid() {
 		return netip.AddrPort{}, false
@@ -390,6 +387,9 @@ func (conn *fdConn) connRemoteAddrPort() (netip.AddrPort, bool) {
 	return conn.remoteAddr, true
 }
 
+// RemoteAddr builds the net.Addr on demand: the connection keeps only the
+// 32-byte value, so an accepted connection allocates nothing for its peer
+// address. Datagram connections report it as a UDP address, streams as TCP.
 func (conn *fdConn) RemoteAddr() net.Addr {
 	if conn.remoteAddr.IsValid() {
 		if conn.isDatagram() {

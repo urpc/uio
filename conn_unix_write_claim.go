@@ -239,8 +239,8 @@ func (conn *fdConn) runWriteTurn() {
 	defer func() {
 		// Every exit but the hand-on ends the turn here, including a panic in
 		// OnBytesWritten, which runs after a flush may have left the socket
-		// blocked: the claim and the count go back and writable interest is
-		// armed whether or not the flush returned.
+		// blocked: the claim and the count go back whether or not the flush
+		// returned.
 		if !handedOn {
 			conn.finishWriteTurn()
 		}

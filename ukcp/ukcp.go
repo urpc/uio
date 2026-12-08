@@ -29,7 +29,8 @@
 //		ukcp.ClientLayer(opts), utls.ClientLayer(utls.LayerOptions{TLSConfig: cfg})))
 //
 // Nothing costs a goroutine: every session runs on the connection's turns,
-// its clock is the layer's timer, and an idle session wakes for nothing.
+// its clock is the layer's timer, and an idle session wakes only for KeepAlive
+// (or for nothing when KeepAlive is negative).
 //
 // A KCP layer above another one is a stream above a stream: the segment
 // framing carries it, so nesting composes like any other stream layer. A

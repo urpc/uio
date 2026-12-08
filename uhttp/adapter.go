@@ -39,8 +39,8 @@ type httpAdapter struct {
 //	srv := uhttp.NewServer(uhttp.Options{Handler: uhttp.AdaptHandler(mux)})
 //
 // The adapter rebuilds a net/http.Request and adapts the ResponseWriter, so it
-// allocates per request; prefer a native Handler for hot routes. A nil h yields
-// a Handler that answers 404.
+// allocates per request; prefer a native Handler for hot routes. A nil h
+// returns nil (which answers 404 when used as Options.Handler).
 func AdaptHandler(h http.Handler) Handler {
 	if h == nil {
 		return nil

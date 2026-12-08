@@ -604,10 +604,10 @@ const (
 )
 
 // pauseAccept stops watching l after an accept ran out of something the next
-// connection needs as well, descriptors or memory: the level-triggered
-// listener would report the waiting connection again at once and spin its
-// waiters. It watches l again after a pause that doubles while the shortage
-// lasts; the other listeners and connections carry on meanwhile.
+// connection needs as well, descriptors or memory, so incoming connections do
+// not keep re-triggering the accept runner during backoff. It watches l again
+// after a pause that doubles while the shortage lasts; the other listeners and
+// connections carry on meanwhile.
 func (loop *eventLoop) pauseAccept(l *listener) {
 	if !l.acceptPaused.CompareAndSwap(false, true) {
 		return

@@ -84,7 +84,7 @@ func Wrap(raw uio.Conn) (*Conn, error) {
 }
 
 // Dial dials addr through ev, whose Handler must dispatch to this package's
-// userdata driver (typically [&Handler{}]), and returns a bound [*Conn].
+// userdata driver (typically a [*Handler]), and returns a bound [*Conn].
 func Dial(ctx context.Context, ev *uio.Events, addr string, opts ...uio.DialOption) (*Conn, error) {
 	if ev == nil {
 		return nil, uio.ErrUnsupported

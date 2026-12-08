@@ -85,9 +85,9 @@ func UnmaskASCII(payload []byte, key [4]byte) bool {
 }
 
 // unmask applies the repeating four-byte mask starting at the frame-relative
-// offset. The word-at-a-time body handles native endian order explicitly while
-// prefix and suffix loops cover unaligned bytes. On amd64 with AVX2 the bulk
-// of a larger payload is masked 32 bytes at a time.
+// offset. The word-at-a-time body performs unaligned little-endian 64-bit word
+// loads/stores from byte 0 while a suffix loop covers trailing bytes. On amd64
+// with AVX2 the bulk of a larger payload is masked 32 bytes at a time.
 func unmask(payload []byte, key [4]byte, offset int) {
 	offset &= 3
 	if len(payload) < wordUnmaskThreshold {

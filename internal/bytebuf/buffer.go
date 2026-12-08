@@ -151,7 +151,8 @@ func (b *Buffer) Truncate(n int) {
 
 // Reset resets the buffer to be empty,
 // but it retains the underlying storage for use by future writes.
-// Reset is the same as [Buffer.Truncate](0).
+// On writable buffers Reset is the same as [Buffer.Truncate](0); on read-only
+// shared views it clears the view without panicking.
 func (b *Buffer) Reset() {
 	if b.poolKind == sharedViewPool {
 		b.buf = nil

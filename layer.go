@@ -50,7 +50,7 @@ import (
 //     delivered, so their timers and wakes work through any stack.
 //   - Each layer has a timer of its own ([LayerContext.SetTimer] and
 //     [LayerContext.SetTimerInterval]), and the Handler's
-//     [Conn.SetWakeDeadline] is a slot of its own too: no layer replaces
+//     [Lower.SetWakeDeadline] is a slot of its own too: no layer replaces
 //     another's.
 //   - OnOpen, OnRead, OnTimer, OnClosing and OnClose run on the
 //     connection's turns, which never overlap one another or the callbacks
@@ -79,9 +79,10 @@ import (
 //   - What the layers hold for the layers above counts against
 //     MaxInboundBuffered with the socket's own buffer: a stack whose layers
 //     hold the limit pulls nothing more from below until a read above makes
-//     room. While the Handler's input is paused the bound is DefaultDeliverBound
-//     instead, so a paused consumer's stack lets TCP flow control slow the peer
-//     rather than buffering up to a large limit. A packet connection keeps no
+//     room. While the Handler's input is paused the bound is capped at
+//     DefaultDeliverBound (or MaxInboundBuffered if smaller), so a paused
+//     consumer's stack lets TCP flow control slow the peer rather than
+//     buffering up to a large limit. A packet connection keeps no
 //     buffer to hold and is never paced: its PacketLayer carries whatever
 //     backpressure its protocol provides.
 //   - Layers carry streams. A packet connection — UDP, IP, unixgram,
@@ -196,7 +197,7 @@ type CloseWriter interface {
 // the layers' close frames included: the socket's queue drains, bounded by
 // LingerTimeout without progress, before the connection releases — the
 // socket's own Close carries it, and leftover output reaches OnClose as
-// UnflushedError. Nothing reaches the layers or the Handler meanwhile, and
+// UnflushedError on native Unix. Nothing reaches the layers or the Handler meanwhile, and
 // what arrives is discarded. An abort closes at once after the walk. A layer
 // that closes the connection itself, through LayerContext.Close or Abort, ends
 // it for the layers above too: what they hold is dropped, and its own
@@ -280,9 +281,10 @@ type LayerContext interface {
 
 // Upper is the inbound delivery buffer feeding the layer (or Handler) above.
 // Write always takes all of p and never fails. The framework paces the layer,
-// not its writes: once a layer's delivery reaches DefaultDeliverBound —
-// Events.MaxInboundBuffered, when set, but DefaultDeliverBound while the
-// Handler's input is paused — the framework stops calling that layer's OnRead
+// not its writes: once a layer's delivery reaches its bound —
+// Events.MaxInboundBuffered when set (capped at DefaultDeliverBound while the
+// Handler's input is paused), or DefaultDeliverBound when zero — the framework
+// stops calling that layer's OnRead
 // until the layer above reads. What one write adds is not capped: the write
 // that crosses the bound, and any made from OnOpen, takes the delivery past it
 // by that write's size. Its methods run on the connection's turn — in OnOpen,
@@ -380,8 +382,6 @@ func (PassThrough) OnTimer(LayerContext) error { return nil }
 // OnClose does nothing.
 func (PassThrough) OnClose(LayerContext, error) {}
 
-// stackHandler puts the installed layers between the socket's callbacks and
-// handler. It runs under ev.mux, in Serve's initialization.
 // newEntry builds what one endpoint's connections run: the callbacks
 // resolved for its chain, with the stack driver over the Events' Handler. A
 // chain of no layers resolves the plain callbacks — the same the Events use.

@@ -18,6 +18,7 @@ package blockio_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -186,5 +187,113 @@ func TestConnReadFromUMuxUserspaceFallback(t *testing.T) {
 	want := append(bytes.Repeat([]byte("W"), 240<<10), payload...)
 	if !bytes.Equal(got, want) {
 		t.Fatalf("got %d bytes, want %d bytes", len(got), len(want))
+	}
+}
+
+type blockingReader struct{ unblock <-chan struct{} }
+
+func (b blockingReader) Read([]byte) (int, error) {
+	<-b.unblock
+	return 0, io.EOF
+}
+
+// TestConnReadFromOnTurnImmediateErr verifies that Conn.ReadFrom called on the
+// connection's own turn fails immediately with blockio.ErrOnTurn, even for an
+// empty file, a zero-limit LimitedReader, or a blocking non-file reader.
+func TestConnReadFromOnTurnImmediateErr(t *testing.T) {
+	dir := t.TempDir()
+	emptyPath := filepath.Join(dir, "empty.bin")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonEmptyPath := filepath.Join(dir, "data.bin")
+	if err := os.WriteFile(nonEmptyPath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	resultCh := make(chan error, 1)
+	var h blockio.Handler
+	var bound *blockio.Conn
+	ev := &uio.Events{}
+	started := make(chan struct{})
+	ev.Hooks = uio.FuncHandler{Start: func(*uio.Events) { close(started) }}
+	ev.Handler = uio.FuncHandler{
+		Open: func(raw uio.Conn) {
+			h.OnOpen(raw)
+			c := blockio.Of(raw)
+			if c == nil {
+				resultCh <- errors.New("blockio.Of returned nil after OnOpen")
+				return
+			}
+			bound = c
+		},
+		Read: func(raw uio.Conn) error {
+			emptyFile, err := os.Open(emptyPath)
+			if err != nil {
+				resultCh <- err
+				return err
+			}
+			defer emptyFile.Close()
+			if n, err := bound.ReadFrom(emptyFile); n != 0 || !errors.Is(err, blockio.ErrOnTurn) {
+				resultCh <- errors.New("empty file ReadFrom on turn did not return ErrOnTurn")
+				return nil
+			}
+
+			dataFile, err := os.Open(nonEmptyPath)
+			if err != nil {
+				resultCh <- err
+				return err
+			}
+			defer dataFile.Close()
+			if n, err := bound.ReadFrom(&io.LimitedReader{R: dataFile, N: 0}); n != 0 || !errors.Is(err, blockio.ErrOnTurn) {
+				resultCh <- errors.New("zero-limit LimitedReader ReadFrom on turn did not return ErrOnTurn")
+				return nil
+			}
+
+			if n, err := bound.ReadFrom(blockingReader{unblock: unblock}); n != 0 || !errors.Is(err, blockio.ErrOnTurn) {
+				resultCh <- errors.New("blocking non-file ReadFrom on turn did not return ErrOnTurn")
+				return nil
+			}
+
+			resultCh <- nil
+			_ = raw.Close()
+			return nil
+		},
+		Close: func(raw uio.Conn, err error) {
+			h.OnClose(raw, err)
+		},
+	}
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- ev.Serve() }()
+	<-started
+	t.Cleanup(func() {
+		_ = ev.Close(nil)
+		<-serveDone
+	})
+
+	ln, err := ev.Listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := net.DialTimeout("tcp", ln.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	if _, err := cli.Write([]byte("trigger")); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-resultCh:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for on-turn ReadFrom checks")
 	}
 }

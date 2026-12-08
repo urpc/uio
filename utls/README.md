@@ -184,10 +184,12 @@ connection through the layer with `ErrInvalidOptions`. The layer form is the
 only form: a `utls` layer is built only for `uio.WithLayers`.
 
 **Size the transport's reads to the record.** A TLS record carries up to
-16 KiB, and a socket read smaller than that splits one record across several
+16 KiB of plaintext (~16.4 KiB on the wire with record header and AEAD
+overhead), and a socket read smaller than that splits one record across several
 rounds. On uio that is `uio.Events.ReadBufferSize`, whose default of 4 KiB
-turns one record into four reads; set it to at least 16 KiB — bulk transfers
-speed up measurably from it, and 64 KiB measured fastest on the hosts we ran.
+turns one full record into five reads; set it to at least 16 KiB (or 32–64 KiB
+to fit whole records with framing) — bulk transfers speed up measurably from
+it, and 64 KiB measured fastest on the hosts we ran.
 
 Everything else — certificates, `ClientAuth`, `NextProtos`, ticket keys — is
 `crypto/tls`'s configuration, applied exactly as `crypto/tls` applies it.

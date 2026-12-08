@@ -82,9 +82,10 @@ type Authenticator interface {
 }
 
 // Policy decides whether a parsed request may proceed, after the handshake and
-// before the target dial. A non-nil error denies it (reply: connection not
-// allowed). It runs on the connection's turn, so it must return promptly. A
-// nil Policy allows all.
+// before the target dial, and also gates each client UDP target datagram. A
+// non-nil error denies it (CONNECT/UDP ASSOCIATE reply: connection not
+// allowed; UDP datagrams are silently dropped). It runs on the connection's
+// turn, so it must return promptly. A nil Policy allows all.
 type Policy interface {
 	Allow(ctx context.Context, req *Request) error
 }

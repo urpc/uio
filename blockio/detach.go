@@ -32,7 +32,8 @@ import (
 // [Conn.Close] afterward does not close raw.
 //
 // The caller installs the next consumer as raw's userdata and wakes raw
-// (ubridge.Bridge.Pair does both).
+// (for example, call raw.SetUserdata(bridge) before ubridge.Bridge.Pair,
+// which wakes both legs).
 func (c *Conn) Detach() (raw uio.Conn, buffered []byte, err error) {
 	if c.onTurn() {
 		return nil, nil, ErrOnTurn

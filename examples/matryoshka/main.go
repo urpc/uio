@@ -100,7 +100,7 @@ func serve(ev *uio.Events) {
 
 // answer is the innermost doll: what arrives leaves with " world!". A ws
 // shell cannot half-close, so the request is framed by its content — the
-// doll answers once the whole "hello" climbed up, and the Discard leaves
+// doll answers once the whole "hello" climbed up, and Read leaves
 // nothing for a later callback to answer again.
 func answer(c uio.Conn) error {
 	if c.InboundBuffered() < len("hello") {

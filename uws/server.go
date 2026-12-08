@@ -66,7 +66,18 @@ type Server struct {
 // NewServer returns a Server using opts. http.Server-style: the exported
 // fields are the configuration, this constructor only fills them in.
 func NewServer(opts Options) *Server {
-	return &Server{Options: opts, readyCh: make(chan struct{})}
+	return &Server{Options: opts}
+}
+
+func (s *Server) readyChannel() chan struct{} {
+	s.closeMu.Lock()
+	ch := s.readyCh
+	if ch == nil {
+		ch = make(chan struct{})
+		s.readyCh = ch
+	}
+	s.closeMu.Unlock()
+	return ch
 }
 
 // Ready returns a channel closed once Serve has brought the transport up: the
@@ -74,7 +85,7 @@ func NewServer(opts Options) *Server {
 // Serve failed to bind, or Close came first — never closes it, so a caller
 // waiting on it must bound the wait. Mounting behind net/http, wait on this
 // before taking traffic: an upgrade that arrives earlier gets HTTP 500.
-func (s *Server) Ready() <-chan struct{} { return s.readyCh }
+func (s *Server) Ready() <-chan struct{} { return s.readyChannel() }
 
 // Serve starts the event loops and listens on each supplied address. Calling
 // Serve without an address prepares the Server for use as an http.Handler.
@@ -138,7 +149,7 @@ func (s *Server) Serve(addrs ...string) error {
 				hook()
 			}
 			if s.ready.Load() {
-				s.readyOnce.Do(func() { close(s.readyCh) })
+				s.readyOnce.Do(func() { close(s.readyChannel()) })
 			}
 		},
 		Open:  s.onOpen,

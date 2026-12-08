@@ -567,7 +567,7 @@ func (l *layerNode) Read(b []byte) (int, error) {
 // holds, if it holds any, and what the layers below and the socket queue.
 func (l *layerNode) OutboundBuffered() int {
 	// What this layer holds is read before what the socket does: a layer
-	// moves bytes down with Down().Write and then drops its hold, so the
+	// moves bytes down with Lower().Write and then drops its hold, so the
 	// reverse order can read the socket before the move and the hold after
 	// it, and miss the bytes in flight between the two reads. Counting a
 	// byte twice is safe for admission and completion checks; a hole is

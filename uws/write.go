@@ -66,7 +66,7 @@ func (state *connCloseProgress) phase() uint32 {
 }
 
 // setPhaseLocked changes only the transport claim bits. All flag writes hold
-// transitionMu; reads on the normal send path need just one atomic load.
+// aux.mu; reads on the normal send path need just one atomic load.
 func (state *connCloseProgress) setPhaseLocked(phase uint32) {
 	flags := state.flags.Load()
 	state.flags.Store((flags &^ transportPhaseMask) | phase<<transportPhaseShift)
@@ -232,7 +232,7 @@ func (c *Conn) Ping(payload []byte) error {
 }
 
 // sendHeartbeatPing queues a heartbeat Ping unless one is outstanding. It
-// records queue time now, while markPingSent / noteLayeredProgress starts the
+// records queue time now, while armPing / noteSendProgress starts the
 // Pong timeout only after transport progress proves the Ping frame left UIO's queue.
 func (c *Conn) sendHeartbeatPing(now time.Time) error {
 	heartbeat := c.heartbeat
@@ -257,8 +257,6 @@ func (c *Conn) sendHeartbeatPing(now time.Time) error {
 		return nil
 	}
 	ping := frame.Frame{Fin: true, Opcode: frame.Ping, Payload: payload[:]}
-	// The heartbeat speaks first: its Ping is no reply, even when a pull
-	// Client runs it from inside a read round.
 	_, _, err := c.queueFrameLocked(ping)
 	if err == nil {
 		err = c.flushLocked()
@@ -343,8 +341,7 @@ func (c *Conn) Close(code uint16, reason string) error {
 }
 
 // closePayload builds and checks the Close frame payload for code and reason.
-// A Close that fails it changes nothing on the connection, which is what lets
-// Client.Close run it before committing to end reading.
+// A Close that fails validation changes nothing on the connection.
 func (c *Conn) closePayload(code uint16, reason string) ([]byte, error) {
 	if len(reason) > 123 || !utf8.ValidString(reason) {
 		return nil, frame.ErrInvalidUTF8
@@ -680,10 +677,9 @@ func (c *Conn) queueFrameLocked(f frame.Frame) (wireSize int, batched bool, err 
 	return wireSize, false, c.finishFrameWrite(f.Opcode, n, wireSize, err)
 }
 
-// writeFrameOwned encodes f into a buffer the transport takes over. The caller
-// has already tracked wireSize. A frame the outbound limit refuses is refused
-// before it is built: building copies and masks the whole payload, for
-// nothing when the transport turns it away.
+// writeFrameOwned encodes f into a buffer the transport takes over. A frame
+// the outbound limit refuses is refused before it is built: building copies
+// and masks the whole payload, for nothing when the transport turns it away.
 func (c *Conn) writeFrameOwned(f frame.Frame, maskKey [4]byte, wireSize int) error {
 	if c.outboundRefuses(wireSize) {
 		return c.finishFrameWrite(f.Opcode, 0, wireSize, uio.ErrOutboundOverflow)
@@ -742,12 +738,10 @@ func (c *Conn) outboundRefusesWithin(limit, wireSize int) bool {
 // small, uncompressed, from a server with no heartbeat or close in progress.
 // It makes send's checks and appends the frame to the batch in one step. It
 // reports false, having done nothing, for any message it does not cover.
-// round is the round word send loaded; see countReply.
 //
-// The frame's bytes join the pending count when the batch is handed over, in
-// one addition for the whole batch. Until then they cannot retire, and no
-// graceful close can claim the transport: its Close frame is counted, and it
-// either follows them in the batch or hands the batch over first.
+// Graceful close cannot claim the transport before the batch drains: its Close
+// frame either follows these bytes in the batch or flushes the batch first, and
+// transport close waits for OutboundBuffered() == 0.
 func (c *Conn) batchMessageLocked(opcode frame.OpCode, payload []byte) (bool, error) {
 	config := c.config
 	if config == nil || c.heartbeat != nil || c.compression != nil ||
@@ -989,7 +983,7 @@ func (c *Conn) endRound(st uint32) {
 }
 
 // unlockWrite hands over a batch no read round will close any more, releases
-// the lock, and claims a transport close that a rolled-back write completed.
+// the lock, and retries a pending graceful transport close once drained.
 func (c *Conn) unlockWrite() {
 	if c.batch != nil && c.state.Load()&stateBatching == 0 {
 		_ = c.flushBatchLocked()

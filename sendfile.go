@@ -48,8 +48,10 @@ const (
 // On a native stream connection SendFile sends with sendfile(2), behind the
 // bytes written before it and ahead of those written after it. Outside the
 // connection's turns, a range that finds nothing queued goes straight to the
-// socket, and what the socket does not take is queued; inside a turn, the
-// range queues behind the turn's replies and leaves with them. A queued range
+// socket, and what the socket does not take is queued; inside a turn, short
+// ranges (up to 16 KiB) queue behind any pending replies, while longer ranges
+// flush pending replies first and send directly via sendfile(2) (queueing only
+// any unsent tail). A queued range
 // holds a duplicate of file's descriptor, not memory — one of 16 KiB or less
 // is read into memory instead — so the caller may close file as soon as
 // SendFile returns. It is admitted whole, however long, while the queue is

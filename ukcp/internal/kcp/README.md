@@ -13,7 +13,7 @@ upstream module keeps in `sess.go`, `fec.go` and friends.
 | `kcp_trace_off.go`, `kcp_trace_on.go` | upstream, verbatim (`-tags debug`) |
 | `ukcp_shim.go` | ours: the small additions listed below |
 
-Only stdlib is imported; `go.mod` gains no dependency.
+Only stdlib and `internal/plocal` are imported; `go.mod` gains no external dependency.
 
 ## Patches to `kcp.go`
 
@@ -31,12 +31,18 @@ All three are marked `ukcp:` where they appear.
    answer-only flush must not hand bytes down without sending them, because
    the layer above counts a moved segment as handed to the socket.
 
+In addition, `kcp.go` tracks `queuedBytes` (O(1) buffered byte count),
+`hasFastAck`/`hasResendTs`/`nextResendTs` (O(1) next-resend scheduling), and
+splits `inputCore` out of `Input` for batched input.
+
 ## Additions in `ukcp_shim.go`
 
 Accessors upstream keeps on `UDPSession` or does not expose: `SetStreamMode`,
 `Flush` (one full flush, returns the next due), `FlushAckOnly`, `AskWindow`,
 `IsDead`, `SetDeadLink`, `Queued`, `QueuedBytes`, `Inflight`, `Conv`, `RTT`,
-`CWnd`, `RemoteWnd`, and the `mtuLimit` constant upstream keeps in `sess.go`.
+`CWnd`, `RemoteWnd`, `InputBatch`, `HasPendingAckOrProbe`, `PendingAckCount`,
+`PopStreamSegment`, `ReleasePayload`, and the `mtuLimit` constant upstream
+keeps in `sess.go`.
 
 ## Updating
 

@@ -447,7 +447,7 @@ func (hc *httpConn) onReadLoop() error {
 	return nil
 }
 
-// accumulateHead copies inbound head bytes into hc.head until CRLFCRLF,
+// accumulateHead copies inbound head bytes into hc.pending.head until CRLFCRLF,
 // discarding only the head bytes from inbound (body bytes that share a chunk
 // stay). It scans each chunk for the terminator before copying, so a large read
 // chunk full of pipelined requests is not re-appended per request and a small
@@ -748,8 +748,7 @@ func (hc *httpConn) armWriteDeadline() {
 }
 
 // holdReadAhead pauses input while a response is pending and the client has
-// pipelined more than a head's worth beyond the need bytes the request still
-// takes. Those bytes wait for the response; reading them all would let a
+// pipelined more than a head's worth (maxHeaderBytes). Those bytes wait for the response; reading them all would let a
 // client hold MaxInboundBuffered per connection. done reports the response's
 // completion, checked again after the pause: a completion that came first has
 // already released it, and a paused turn runs no OnRead to finalize.
@@ -1117,7 +1116,7 @@ func (hc *httpConn) releasePoolKey() {
 
 // detachForHandoff detaches hc from HTTP ownership before handing the raw
 // uio.Conn to another protocol driver (Hijack, SwitchProtocols, or CONNECT):
-// mark retained so recycle leaves hc to GC, flag hasDrivers for Shutdown,
+// mark retained so recycle leaves hc to GC, flag hasDrivers for traffic-observer dispatch,
 // remove from Shutdown's HTTP registry, release the executor pool key, and
 // clear any sticky HTTP write deadline. Safe to call off-turn from a handler
 // goroutine (does not touch turn-only fields such as hc.closed).

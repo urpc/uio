@@ -34,9 +34,10 @@
 // callback under the wheel's lock. That is the only kernel
 // interaction, and a non-blocking one, so the lock never waits.
 //
-// The wheel carries no clock of its own: Arm and Advance take the current
-// time, wall-clock as UIO's deadlines are, and a due entry is reported with
-// its armed deadline untouched.
+// The wheel carries no clock of its own: New and Advance take the current time
+// (Arm takes the target deadline), wall-clock as UIO's deadlines are. A due
+// one-shot entry is reported with its armed deadline untouched; a periodic
+// entry has When advanced to its next deadline before being returned.
 package timewheel
 
 import (

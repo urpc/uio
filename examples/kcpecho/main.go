@@ -38,7 +38,7 @@ func main() {
 	pollers := flag.Int("pollers", 0, "event loop count; zero uses the uio default")
 	buffer := flag.Int("buffer", 2048, "maximum bytes read per socket read")
 	sockBuf := flag.Int("sockbuf", 4<<20, "kernel UDP socket read/write buffer size in bytes")
-	mtu := flag.Int("mtu", 1400, "KCP maximum transmission unit (24..1500)")
+	mtu := flag.Int("mtu", 1400, "KCP maximum transmission unit (25..1500)")
 	sndWnd := flag.Int("sndwnd", 1024, "KCP send window size in segments")
 	rcvWnd := flag.Int("rcvwnd", 1024, "KCP receive window size in segments")
 	noDelay := flag.Bool("nodelay", true, "enable KCP NoDelay (30ms min RTO)")

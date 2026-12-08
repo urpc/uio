@@ -488,8 +488,8 @@ paused connection does not close for its peer's end until it resumed and saw
 what it kept. A reset, a fatal error or a local close ends it regardless (on
 the portable stdio backend a reset behind a pause is seen once reading resumes
 or a read deadline passes: the socket is not read while paused). A layered
-stack keeps reading its socket into its bounds (`MaxInboundBuffered`, or
-64 KiB when that is zero) while its Handler is paused. A callback or socket
+stack keeps reading its socket into its bounds (at most `DefaultDeliverBound`,
+64 KiB, or `MaxInboundBuffered` if smaller) while its Handler is paused. A callback or socket
 read already in flight finishes, so a protocol handling several messages in
 one callback checks `ReadPaused()` between them. Raw datagram connections
 report `ErrUnsupported`: their peers share a socket.
@@ -513,12 +513,12 @@ connection, a store between the sides — drive the pause yourself, as above.
 
 These are optional. Plain `Read`, `Write` and `WriteTo` work on every backend.
 
-**Read a TLS record whole.** A TLS record carries up to 16 KiB, and crypto/tls
+**Read a TLS record whole.** A TLS record carries up to 16 KiB of plaintext
+(~16.4 KiB on the wire with record header and AEAD overhead), and crypto/tls
 reads a record per socket read: the default 4 KiB `ReadBufferSize` splits
-every record across four rounds, and each round carries its ciphertext
-through the stack again. At 16 KiB — the record size, the socket-read cadence
-the standard library runs at — a TLS layer moves about 1.4× the bytes of the
-4 KiB default and ahead of crypto/tls on the same wire; at 64 KiB, four
+every full record across five rounds, and each round carries its ciphertext
+through the stack again. At 16 KiB — the plaintext record size — a TLS layer moves about 1.4× the bytes of the
+4 KiB default and ahead of crypto/tls on the same wire; at 64 KiB, nearly four
 records per read, 1.4–1.8× the default across the hosts we ran, the fastest
 point on both. Smaller frames lose nothing to the bigger reads: `ReserveInbound`
 and `PeekChunk` read a frame from wherever in the buffer it lies.
@@ -576,11 +576,13 @@ file range in order with the connection's other output, on the native
 backend with `sendfile(2)` (Linux, macOS, FreeBSD, DragonFly). A regular file
 range the socket does not take at once is queued as a duplicate descriptor, not
 as memory, so `f` may be closed as soon as the call returns and memory stays
-O(1) — both on plain native sockets and through protocol layers, `stdio`, or
-platforms without `sendfile(2)` (which stream the range lazily in pooled 32 KiB
-chunks). Only short ranges (16 KiB or less) and unsized non-regular files are
-read into memory up front; a range is admitted whole while the queue is under
-`MaxOutboundBuffered`.
+O(1) — on plain native `sendfile(2)` sockets, through protocol layers, and on
+`stdio`/Windows (the latter two, along with per-file fallbacks on `sendfile(2)`
+platforms, stream the range lazily in pooled 32 KiB chunks). Only short ranges
+(16 KiB or less), unsized non-regular files, and native Unix platforms without
+`sendfile(2)` (OpenBSD, NetBSD) are read into memory up front; a regular range
+is admitted whole while the queue is under `MaxOutboundBuffered` (while
+buffered fallbacks are bounded by remaining room or 4 MiB).
 
 ```go
 func onRead(c uio.Conn) error {
@@ -608,7 +610,8 @@ and `Conn.Detach` hands a connection back to `ubridge.Bridge` after a blocking
 handshake; see [`examples/blocking`](examples/blocking).
 
 **Runtime telemetry.** `events.Stats()` returns a point-in-time, zero-allocation
-snapshot of active connections, accepted/closed totals, and transport traffic.
+snapshot of active and total connections, pollers, scheduler queues/shards/workers,
+and outbound overflows (for byte counters, install a `TrafficObserver`).
 
 ## Rules of the road
 
@@ -626,7 +629,7 @@ snapshot of active connections, accepted/closed totals, and transport traffic.
 - `Close` closes gracefully after everything accepted has been sent: writes are
   refused from the call, reads go on, and the connection releases once its
   queue is empty or `LingerTimeout` passes without progress, reporting
-  leftover output as `UnflushedError`. `Abort(cause)` cuts the wait short at
+  leftover output as `UnflushedError` on native Unix. `Abort(cause)` cuts the wait short at
   once and reports `cause` to `OnClose`.
 - `OnBytesWritten` can run concurrently with the connection's other callbacks,
   but never with or after `OnClose`: nothing of a connection runs once its

@@ -313,7 +313,7 @@ var (
 )
 
 // parseURI splits a request-target into its forms (RFC 9112 §3.2). It does not
-// percent-decode; Path/RawQuery alias raw. justAuthority is CONNECT's form.
+// percent-decode; Path/RawQuery alias raw. MethodConnect uses authority-form (Host).
 func parseURI(raw []byte, method string) URI {
 	u := URI{Raw: raw}
 	if len(raw) > 0 && raw[0] == '/' && method != MethodConnect {

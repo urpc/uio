@@ -51,7 +51,7 @@ var ErrTimers = errors.New("poller: no kernel timer")
 
 // Event is one normalized readiness notification. A backend may use level or
 // edge triggering; users must follow the registration contract of that fd.
-// Tag echoes the value set with SetTag when the fd was registered, so a
+// Tag echoes the value passed to Register, so a
 // consumer that races with descriptor reuse can recognize a stale event.
 // Backends that cannot carry it report zero.
 type Event struct {

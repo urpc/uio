@@ -27,7 +27,7 @@
 // Point any SOCKS5 client at it, e.g.:
 //
 //	curl --socks5-hostname 127.0.0.1:1080 https://example.com
-//	ssh -D 1080 ...   # or a browser's SOCKS proxy setting
+//	ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:1080 %h %p' ...   # or a browser's SOCKS5 proxy setting
 //
 //	client ── SOCKS5 handshake ──► usocks handler ── CONNECT(target) ──► dial
 //	client ◄══════════════ ubridge relay (backpressure) ══════════════► target

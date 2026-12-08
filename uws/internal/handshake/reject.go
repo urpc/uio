@@ -98,7 +98,6 @@ func checkHeader(h http.Header, reserved map[string]bool) error {
 	return nil
 }
 
-// writeHeader writes h in a stable order, one line per value.
 // headerHas reports a case-insensitive name, as http.Header.Get does but
 // over the keys as they are, without their canonical form.
 func headerHas(h http.Header, name string) bool {
@@ -110,6 +109,7 @@ func headerHas(h http.Header, name string) bool {
 	return false
 }
 
+// writeHeader writes h in a stable order, one line per value.
 func writeHeader(b *strings.Builder, h http.Header) {
 	names := make([]string, 0, len(h))
 	for name := range h {

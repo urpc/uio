@@ -45,8 +45,9 @@ const (
 //     acquire wmu, so concurrent framed callers each honor their own ctx
 //     independently (do not mix concurrent multi-chunk Write with
 //     WriteOwnedContext on one Writer when frame boundaries must stay intact).
-//   - mu is a leaf lock protecting only cause, wdl, and notify; nothing calls
-//     into the transport or waits on a channel while holding mu.
+//   - mu is a leaf lock protecting only cause, wdl, notify, dlNotify, and the
+//     owned-waiter queue (ownedHead/ownedTail); nothing calls into the
+//     transport or waits on a channel while holding mu.
 //   - The writecontrol watcher checks waiters atomically before acquiring mu
 //     to broadcast on notify (R1: non-blocking, zero alloc when idle).
 type ownedWaiter struct {

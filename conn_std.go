@@ -38,6 +38,10 @@ const stdOwnedWriteThreshold = 4 << 10
 
 const stdWriteVecLimit = 16
 
+// fdConn uses one blocking reader and one blocking writer per stream. mux
+// protects producer admission and counters; writeMu protects the detached
+// batch while the writer performs blocking net.Conn writes; callbackMu keeps
+// OnRead, Wake, and OnClose serialized for the connection.
 type fdConn struct {
 	readControlAccess
 	writeControlAccess
@@ -89,7 +93,7 @@ type fdConn struct {
 	wakesPending   atomic.Int32
 	cbOwner        atomic.Int64
 	// readLoopOwner is the goroutine running this connection's read loop (the
-	// UDP server's readUDPLoop for a packet listener), zero before it starts. A
+	// UDP server's listenUDP for a packet listener), zero before it starts. A
 	// packet child's callbacks run on its server's read loop, so the server's
 	// dial refusal tests this identity, not cbOwner.
 	readLoopOwner atomic.Int64
@@ -186,13 +190,6 @@ func (fc *fdConn) retainLifecycle() {
 	fc.lifecycle = true
 }
 
-// openOnReader runs OnOpen on the connection's read goroutine before its
-// first read, then starts the writer, so output written in OnOpen leaves after
-// it returns, as it did when OnOpen ran on the loop. Wakes that came first are
-// delivered right after, one OnRead each. It reports whether the connection is
-// still open. A connection closed before this goroutine ran still gets OnOpen
-// and then OnClose, as on the native backend: a Dial that returned it has
-// handed its caller a connection whose end only OnClose reports.
 func (fc *fdConn) directOwner() bool {
 	owner := fc.cbOwner.Load()
 	return owner != 0 && owner == currentGoroutineID()
@@ -210,6 +207,13 @@ func (fc *fdConn) unlockCallback() {
 	fc.callbackMu.Unlock()
 }
 
+// openOnReader runs OnOpen on the connection's read goroutine before its
+// first read, then starts the writer, so output written in OnOpen leaves after
+// it returns, as it did when OnOpen ran on the loop. Wakes that came first are
+// delivered right after, one OnRead each. It reports whether the connection is
+// still open. A connection closed before this goroutine ran still gets OnOpen
+// and then OnClose, as on the native backend: a Dial that returned it has
+// handed its caller a connection whose end only OnClose reports.
 func (fc *fdConn) openOnReader() bool {
 	fc.lockCallback()
 	fc.ensureOpenLocked()
@@ -261,7 +265,7 @@ func (fc *fdConn) fireOnOpen() {
 }
 
 // Control runs fn with the connection's descriptor, for the socket options
-// the dedicated setters do not carry; see Conn.Control. A UDP child's options
+// the dedicated setters do not carry; see SocketConn.Control. A UDP child's options
 // land on the socket it shares with its server.
 func (fc *fdConn) Control(fn func(fd uintptr)) error {
 	// A closed datagram peer shares a socket that stays open, but its own
@@ -362,10 +366,9 @@ func (fc *fdConn) armWake(when time.Time, every time.Duration) {
 	fc.wakeTimer = time.AfterFunc(delay, func() { fc.expireWake(generation) })
 }
 
-// clearWakeTimer disarms the timer.
 // fireWakeTimer runs the connection's own timer callback when its wake
-// deadline passed; see the Conn interface's OnTimer and the native
-// fireWakeTimer for skipRead's meaning.
+// deadline passed; see Handler.OnTimer and the native fireWakeTimer for
+// skipRead's meaning.
 func (fc *fdConn) fireWakeTimer() (skipRead bool, err error) {
 	if fc.callbacks().onTimer == nil {
 		return false, nil
@@ -395,6 +398,7 @@ func (fc *fdConn) fireWakeTimer() (skipRead bool, err error) {
 	return fc.isClosing(), nil
 }
 
+// clearWakeTimer disarms the timer.
 func (fc *fdConn) clearWakeTimer() {
 	fc.wakeMu.Lock()
 	fc.wakeArmed = false

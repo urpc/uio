@@ -190,6 +190,16 @@ func (fc *fdConn) enqueueClose(err error) error {
 
 func (fc *fdConn) requestClose(err error) { _ = fc.enqueueClose(err) }
 
+// closeOnLoop owns resource teardown and detaches UDP children. The user
+// callback is scheduled separately so a slow OnClose cannot block the logical
+// event loop or race an active OnRead callback.
+//
+// Closers arrive from several goroutines at once — a Listener.Close on its
+// caller's, Events.Close, a loop's close task — so fc.mux claims the close
+// exclusively: the first one in publishes the reason and tears down, and the
+// rest find the connection closed and return without touching anything. The
+// reason publishes before the closed flag: a reader that sees closed observes
+// err without further synchronization.
 func (fc *fdConn) closeOnLoop(err error) {
 	fc.stopWriteDeadline()
 	fc.mux.Lock()

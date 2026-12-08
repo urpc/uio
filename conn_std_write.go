@@ -44,14 +44,14 @@ func (fc *fdConn) WriteString(s string) (n int, err error) {
 	return fc.Write(data)
 }
 
-// Write copies tiny payloads into the shared outbound tail and transfers larger
-// payloads as owned blocks, keeping allocation and copying outside mux.
 // coalesceBlockSize is the block size queued writes pack into while the peer
 // is slow to drain: two read buffers' worth, capped at 64 KiB.
 func (fc *fdConn) coalesceBlockSize() int {
 	return min(64<<10, fc.events().readBufSize*2)
 }
 
+// Write copies tiny payloads into the shared outbound tail and transfers larger
+// payloads as owned blocks, keeping allocation and copying outside mux.
 func (fc *fdConn) Write(p []byte) (n int, err error) {
 	if fc.isClosing() {
 		return 0, net.ErrClosed

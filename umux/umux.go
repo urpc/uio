@@ -31,7 +31,8 @@ var (
 	ErrClosed = errors.New("umux: closed")
 	// ErrStreamReset reports a stream the peer reset with RST.
 	ErrStreamReset = errors.New("umux: stream reset")
-	// ErrGoAway reports an open attempted after the peer's GoAway.
+	// ErrGoAway reports an open attempted after GoAway (from the peer or local
+	// Shutdown).
 	ErrGoAway = errors.New("umux: session is going away")
 	// ErrShutdownTimeout reports a stream a graceful Shutdown stopped waiting
 	// for: it is reset with this cause once the shutdown context ends.
@@ -65,8 +66,9 @@ type MetadataHandler interface {
 
 // Config shapes one Session. Zero values take the defaults shown.
 type Config struct {
-	// Handler receives every accepted stream's callbacks; its Conn argument
-	// is the *Stream. When nil, streams are handed to Session.Accept.
+	// Handler receives every stream's callbacks (OnOpen for accepted streams;
+	// OnRead, OnTimer, and OnClose for all streams); its Conn argument is the
+	// *Stream. When nil, streams are handed to Session.Accept.
 	Handler uio.Handler
 	// Observer, when set, is told every stream's read and written bytes on
 	// top of the transport's own observation. OnBytesWritten also reports a

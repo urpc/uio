@@ -40,7 +40,7 @@ type Stats struct {
 	// Rejected is the cumulative number of connections/requests refused for limits
 	// (MaxConns, MaxHeaderBytes/431, MaxBodyBytes/413).
 	Rejected uint64
-	// Timeouts is the cumulative number of header, body, write, or idle timeouts.
+	// Timeouts is the cumulative number of header, body, or idle timeouts.
 	Timeouts uint64
 }
 

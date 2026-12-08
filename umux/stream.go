@@ -650,8 +650,8 @@ func (st *Stream) Writev(vec [][]byte) (int, error) {
 }
 
 // WriteOwned transfers ownership of buffer to the stream and enqueues its
-// payload without copying; on ErrOutboundOverflow ownership remains with the
-// caller.
+// payload as framed data (whole or refused whole); on ErrOutboundOverflow
+// ownership remains with the caller.
 func (st *Stream) WriteOwned(buffer *uio.Buffer) (int, error) {
 	if buffer == nil {
 		return 0, nil

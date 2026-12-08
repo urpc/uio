@@ -914,3 +914,57 @@ func signal[T any](ch chan<- T, v T) {
 	default:
 	}
 }
+
+func TestServerZeroValueReadyAndServe(t *testing.T) {
+	// Case 1: Ready() called before Serve() on a struct-literal Server.
+	s1 := &Server{Options: Options{Pollers: 1}}
+	readyBefore := s1.Ready()
+	if readyBefore == nil {
+		t.Fatal("Ready() returned nil channel")
+	}
+	done1 := make(chan error, 1)
+	go func() { done1 <- s1.Serve() }()
+	t.Cleanup(func() {
+		_ = s1.Close(nil)
+		select {
+		case <-done1:
+		case <-time.After(testIOTimeout()):
+			t.Error("s1.Serve did not stop")
+		}
+	})
+	select {
+	case <-readyBefore:
+	case <-time.After(testIOTimeout()):
+		t.Fatal("s1 Ready() channel did not close")
+	}
+	select {
+	case <-s1.Ready():
+	default:
+		t.Fatal("s1.Ready() after startup is not closed")
+	}
+
+	// Case 2: Serve() called before Ready() on a struct-literal Server.
+	s2 := &Server{Options: Options{Pollers: 1}}
+	started := make(chan struct{})
+	s2.startHook = func() { close(started) }
+	done2 := make(chan error, 1)
+	go func() { done2 <- s2.Serve() }()
+	t.Cleanup(func() {
+		_ = s2.Close(nil)
+		select {
+		case <-done2:
+		case <-time.After(testIOTimeout()):
+			t.Error("s2.Serve did not stop")
+		}
+	})
+	select {
+	case <-started:
+	case <-time.After(testIOTimeout()):
+		t.Fatal("s2.Serve did not start")
+	}
+	select {
+	case <-s2.Ready():
+	case <-time.After(testIOTimeout()):
+		t.Fatal("s2.Ready() called after Serve did not close")
+	}
+}

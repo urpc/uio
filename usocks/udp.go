@@ -120,7 +120,7 @@ func newUDPRelay(opts Options) *udpRelay {
 	return r
 }
 
-// start launches the relay's event loops and idle sweep once, under r.mu.
+// startLocked launches the relay's event loops and idle sweep once, under r.mu.
 func (r *udpRelay) startLocked() {
 	if r.started {
 		return

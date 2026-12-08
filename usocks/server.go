@@ -79,7 +79,7 @@ type connState struct {
 }
 
 // NewServer builds a SOCKS5 server. The zero Options is a no-auth, allow-all,
-// unlimited CONNECT proxy with default timeouts.
+// unlimited CONNECT and UDP ASSOCIATE proxy with default timeouts.
 func NewServer(opts Options) *Server {
 	s := &Server{opts: opts}
 	if opts.MaxConcurrentDials > 0 {
@@ -109,9 +109,10 @@ func NewServer(opts Options) *Server {
 	return s
 }
 
-// Serve runs the proxy. With an address it listens there and serves; with no
-// address it serves the listeners already added by Listen. It blocks until the
-// server stops, returning the cause.
+// Serve runs the proxy. With addresses it listens there and serves; with no
+// address it starts the event loops so listeners can be added afterward via
+// Listen (once OnStart has run). It blocks until the server stops, returning
+// the cause.
 func (s *Server) Serve(addrs ...string) error { return s.ev.Serve(addrs...) }
 
 // Events is the server's underlying Events, an escape hatch for advanced
@@ -145,7 +146,7 @@ type Stats struct {
 	Transport    ubridge.Stats // the relay bridge's snapshot (pairs, legs, paused)
 	Handshakes   uint64        // SOCKS5 requests (CONNECT and UDP ASSOCIATE) that completed the handshake
 	Connects     uint64        // relays successfully established
-	DialFailures uint64        // target dials that failed (or were refused for capacity)
+	DialFailures uint64        // target dials or UDP associations that failed (or were refused for capacity)
 	AuthFailures uint64        // authentication attempts that failed
 	Denied       uint64        // requests refused by the Limiter or Policy
 }

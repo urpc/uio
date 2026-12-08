@@ -28,8 +28,9 @@
 //	                 ▲       ▲   │
 //	                 │       │   │ both legs speak the same four callbacks:
 //	                 │       │   └── OnRead ── WriteTo(peer) ──►
-//	                 │       └────── OnBytesWritten: queue drained below
-//	                 │               half the limit → Wake the paused leg
+//	                 │       └────── write progress (writecontrol.Watch /
+//	                 │               OnBytesWritten): queue drained to ≤ half
+//	                 │               the limit → resume/Wake the paused leg
 //	                 └────────────── the other leg's OnRead, mirroring
 //
 // One client leg, one dialed upstream leg, paired as the client arrives:
@@ -40,8 +41,10 @@
 //                 peer's queue already holds InboundLimit bytes. Leaving
 //                 the bytes unconsumed pauses this leg's socket reads and
 //                 lets TCP slow the sender: that is the backpressure.
-// OnBytesWritten  once the queue drains below half the limit, wakes the
-//                 leg that paused on it and forwarding resumes.
+// Write progress  via writecontrol.Watch (with OnBytesWritten as fallback for
+//                 custom Conns), once the queue drains to half the limit or
+//                 below, resumes/wakes the paused partner leg and forwarding
+//                 resumes.
 // OnClose         a graceful end already traveled as a FIN from OnRead; an
 //                 abort travels as an RST, so the far end sees a reset.
 //

@@ -977,9 +977,8 @@ func (c *Conn) consumeClientHandshake() (int, error) {
 
 // rejectHandshake ends a connection whose handshake failed with err. A
 // server answers with the refusal err calls for (see rejectResponse) and
-// closes once the answer has left: the response is counted like any frame,
-// so the graceful close waits for it instead of dropping it. The returned
-// error is the one the read round reports.
+// closes gracefully once the answer has drained from OutboundBuffered. The
+// returned error is the one the read round reports.
 func (c *Conn) rejectHandshake(err error) error {
 	if c.state.Load()&(stateOpened|stateClosed) != 0 {
 		return err

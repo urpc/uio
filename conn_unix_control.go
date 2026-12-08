@@ -80,7 +80,7 @@ func (conn *fdConn) setSocketOption(kind socketOptionKind, value int) error {
 }
 
 // Control runs fn with the connection's descriptor, for the socket options
-// the dedicated setters do not carry; see Conn.Control. A UDP child's options
+// the dedicated setters do not carry; see SocketConn.Control. A UDP child's options
 // land on the socket it shares with its server.
 func (conn *fdConn) Control(fn func(fd uintptr)) error {
 	if conn.isClosing() {

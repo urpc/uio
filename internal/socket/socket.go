@@ -24,7 +24,6 @@ import (
 	"syscall"
 )
 
-// SockaddrToAddr returns a go/net friendly address
 // SockaddrToAddrPort converts a sockaddr to the value form, with no
 // allocation; an unsupported or empty address returns the zero value.
 func SockaddrToAddrPort(sa syscall.Sockaddr) netip.AddrPort {
@@ -47,6 +46,7 @@ func SockaddrToAddrPort(sa syscall.Sockaddr) netip.AddrPort {
 	return netip.AddrPort{}
 }
 
+// SockaddrToAddr returns a go/net friendly address.
 func SockaddrToAddr(sa syscall.Sockaddr, udpAddr bool) net.Addr {
 	var addr net.Addr
 	switch sa := sa.(type) {

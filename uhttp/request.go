@@ -197,7 +197,7 @@ var (
 	}()
 	errReqCanceled error = context.Canceled
 	// closedReqCtx is an immutable already-canceled sentinel stored into
-	// asyncState.reqCtx on connection close so lazy r.Context() creation
+	// httpConn.reqCtx on connection close so lazy r.Context() creation
 	// linearizes against onClose via a single atomic CAS.
 	closedReqCtx = func() *reqContext {
 		c := &reqContext{done: closedCtxChan}

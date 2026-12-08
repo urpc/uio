@@ -341,9 +341,9 @@ func SocketOf(c Lower) (SocketConn, bool) {
 }
 
 // ErrUnsupported reports a method this connection cannot carry: CloseWrite on
-// a datagram or stdio connection, or on a layered one whose layers do not
-// implement CloseWriter; a deadline or an option the backend has no way to
-// honor.
+// a datagram connection, on a stdio connection whose net.Conn cannot shut one
+// half, or on a layered one whose layers do not implement CloseWriter; a
+// deadline or an option the backend has no way to honor.
 var ErrUnsupported = readcontrol.ErrUnsupported
 
 var (
@@ -356,8 +356,9 @@ var (
 	// ErrUnflushedData reports that a connection closed with accepted outbound
 	// bytes still unsent; unwrap via UnflushedError for the remaining byte count.
 	ErrUnflushedData = errors.New("uio: connection closed with unflushed data")
-	// ErrDialOnEventLoop reports Dial, DialPeer, or layered Adopt called from
-	// an event loop or connection turn goroutine.
+	// ErrDialOnEventLoop reports Dial or layered Adopt called from a stdio
+	// event loop goroutine, or layered DialPeer called from its own listener's
+	// turn or read-loop goroutine.
 	ErrDialOnEventLoop = errors.New("uio: Dial cannot run on an event loop")
 	// ErrFirstTurnRefused reports an Executor that declined to run a dialed
 	// or adopted connection's first turn, so the connection closed without
@@ -379,8 +380,8 @@ func (err UnflushedError) Error() string {
 
 func (err UnflushedError) Unwrap() error { return ErrUnflushedData }
 
-// ConnState reports where a connection's streams stand, as [Conn.State] and
-// [Lower.State] report it. The bits are independent: a read-ended connection
+// ConnState reports where a connection's streams stand, as [Lower.State]
+// reports it. The bits are independent: a read-ended connection
 // still writes, and a write-ended one still reads.
 type ConnState uint32
 
@@ -398,7 +399,7 @@ const (
 	StateClosed
 )
 
-// LingerTimeout bounds how long a graceful close — [Conn.Close] — waits for
+// LingerTimeout bounds how long a graceful close (Conn.Close) waits for
 // its output without progress before it closes with what remains.
 const LingerTimeout = 5 * time.Second
 

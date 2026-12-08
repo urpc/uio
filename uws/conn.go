@@ -160,7 +160,7 @@ type connWriteState struct {
 
 // These fields represent independent obligations rather than one phase: a
 // Close frame can wait for outbound room while earlier bytes are still
-// retiring. The cold closeAux (holding transitionMu and any deferred Close
+// retiring. The cold closeAux (holding aux.mu and any deferred Close
 // payload) is allocated lazily so normal connections keep their compact size class.
 type connCloseProgress struct {
 	aux   atomic.Pointer[closeAux]
@@ -262,8 +262,7 @@ type closeTimerState struct {
 // connMetadata groups infrequently used negotiated and close information so a
 // normal connection does not pay for separate synchronization fields.
 type connMetadata struct {
-	// The transport pauses of the application and of the reply watermark,
-	// allocated when a pause is first needed.
+	// The application read pause, allocated when PauseRead is first used.
 	readPauses  atomic.Pointer[connReadPauses]
 	mu          sync.Mutex
 	protocol    string
@@ -414,9 +413,10 @@ func (c *Conn) SetNoDelay(noDelay bool) error {
 }
 
 // Request returns the HTTP upgrade request during OnOpen for server
-// connections, whether accepted by Server.Serve or adopted through
-// Server.ServeHTTP. It returns nil afterward — handlers that need it beyond
-// OnOpen must keep it — and for client connections. The request is read-only.
+// connections, whether accepted by Server.Serve, adopted through
+// Server.ServeHTTP, or upgraded via Server.UpgradeConn. It returns nil
+// afterward — handlers that need it beyond OnOpen must keep it — and for
+// client connections. The request is read-only.
 func (c *Conn) Request() *http.Request {
 	if c == nil {
 		return nil

@@ -190,11 +190,6 @@ queue nothing, so the caller decides to drop, retry later or close.
 For a relay or an application work queue, `Conn.PauseRead()`,
 `Conn.ResumeRead()` and `Conn.ReadPaused()` provide a concurrency-safe read
 switch across plain TCP, TLS (`wss://`) and layer stacks alike.
-
-**Broadcast & telemetry.** `NewPreparedMessage(msgType, data)` encodes a
-broadcast message once into a shared zero-copy buffer (with lazy one-time
-compression when needed) for fan-out via `Conn.SendPrepared(pm)`. `Server.Stats()`
-and `Dialer.Stats()` return zero-allocation runtime snapshots.
 Pause from `OnMessage` stops before the next frame, including frames in the
 same socket read; an already running callback may finish. The frames wait in
 the transport, which stops reading the socket once `MaxInboundBuffered` is
@@ -234,6 +229,11 @@ and closes is answered after `ResumeRead`, so without a heartbeat or read
 deadline a paused connection whose peer left stays open until then.
 A custom layer stack uses its configured `Events.MaxInboundBuffered`, or UIO's
 default receive bound while explicit reads are paused.
+
+**Broadcast & telemetry.** `NewPreparedMessage(msgType, data)` encodes a
+broadcast message once into a shared zero-copy buffer (with lazy one-time
+compression when needed) for fan-out via `Conn.SendPrepared(pm)`. `Server.Stats()`
+and `Dialer.Stats()` return zero-allocation runtime snapshots.
 
 **Traffic metrics.** A `Handler` that also implements `TrafficObserver` sees
 transport bytes in both directions. Both callbacks are observation only: do

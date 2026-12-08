@@ -37,10 +37,11 @@
 // bytes the round read; a record that arrives across several rounds stays
 // cut in crypto/tls's buffer until it is whole.
 //
-// Size the transport's reads to the record: a TLS record carries up to 16 KiB,
+// Size the transport's reads to the record: a TLS record carries up to 16 KiB
+// of plaintext (~16.4 KiB on the wire with record header and AEAD overhead),
 // so a socket read smaller than that splits one record across several rounds,
 // each costing a syscall. Set [uio.Events.ReadBufferSize] to at least 16 KiB
-// (or 64 KiB for bulk transfers) instead of the 4 KiB default.
+// (or 32–64 KiB to read whole records with framing) instead of the 4 KiB default.
 //
 // The handshake is bounded by the layer's own timer, whose expiry closes the
 // connection. A connection opens

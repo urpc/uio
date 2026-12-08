@@ -449,7 +449,7 @@ func (c *stack) inTurnOwner() bool {
 
 // failTurn ends a connection whose turn failed — a layer's callback returned
 // an error, or a layer's flush did as the turn ended, the open stage
-// included. A stream's own end (io.EOF, io.ErrUnexpectedEOF) closes
+// included. A stream's own end (io.EOF) closes
 // gracefully, so what was queued still leaves; anything else aborts, and the
 // goodbyes are told the cause. Either way nothing reaches a layer after this
 // point, and the walk runs here, off the failing callback. An abort reports
@@ -581,8 +581,6 @@ const (
 	stackPhaseMask = 1<<stackPhaseBits - 1
 )
 
-// finishTurn ends a turn: outbound room changes are reported and deferred
-// close or CloseWrite work settles once no layer callback is on the stack.
 func (c *stack) runTurnEnds() {
 	c.markTurnEnding()
 	if c.socketTurn == nil {
@@ -606,6 +604,8 @@ func (c *stack) releaseEmptyDeliveries() {
 	}
 }
 
+// finishTurn ends a turn: outbound room changes are reported and deferred
+// close or CloseWrite work settles once no layer callback is on the stack.
 func (c *stack) finishTurn(filePumped bool) {
 	c.releaseEmptyDeliveries()
 	c.runTurnEnds()
@@ -1042,7 +1042,7 @@ func (c *stack) inboundFullNow() bool {
 }
 
 // openUpTo opens every layer that may open now, and the Handler past the
-// top, iterating rather than recursing: a layer's Up().Open only records the
+// top, iterating rather than recursing: a layer's LayerContext.Open only records the
 // request, and the framework opens the layers above after the callback
 // returned — never from inside another callback. Turns run it after every
 // callback that may ask, so a handshake that settles mid-round still opens
@@ -1060,7 +1060,7 @@ func (c *stack) openUpTo() {
 			layer.opened.Store(true)
 			c.reaim() // a timer it armed before it opened
 			layer.conn.OnOpen(layerCtx{layer})
-			continue // an Up().Open it made opens the next layer here, after it returned
+			continue // a ctx.Open() it made opens the next layer here, after it returned
 		}
 		if c.topOpen.Load() {
 			return

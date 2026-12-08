@@ -90,8 +90,9 @@ type loopState struct {
 func (ev *Events) initLoops() (err error) {
 	// An injected Executor owns scheduling when present; otherwise UIO creates
 	// its own scheduler, shared by every loop. It keys a connection's turns by
-	// descriptor, not by loop: the loops exist to spread event collection, and
-	// a queue per loop measured slower than a shared one on a 64-core host.
+	// loop first and descriptor second (see fdConn.turnKey): the loops exist to
+	// spread event collection, and a queue per loop measured slower than a
+	// shared one on a 64-core host.
 	ev.ioPool = newIOTaskPool(ev.Executor)
 	ev.stopped = make(chan struct{})
 	ev.loops = make([]*eventLoop, ev.Pollers)

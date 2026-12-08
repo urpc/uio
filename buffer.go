@@ -25,14 +25,14 @@ import (
 )
 
 // Buffer is reusable byte storage that can be transferred to a connection
-// with [Conn.WriteOwned]. Newly acquired writable capacity is not zeroed; every
+// with [Lower.WriteOwned]. Newly acquired writable capacity is not zeroed; every
 // committed byte must be initialized. A Buffer must not be used after its
 // ownership is transferred or it is released.
 type Buffer = bytebuf.Buffer
 
 // SharedBuffer holds an immutable, read-only byte payload that can be sent to
 // many connections via [WriteShared] without copying payload bytes or
-// allocating per connection. Call [SharedBuffer.Release] once the broadcast
+// allocating per connection. Call Release on the [SharedBuffer] once the broadcast
 // loop finishes; the underlying pooled storage returns to the pool
 // automatically after all in-flight connection sends complete.
 type SharedBuffer = bytebuf.SharedBuffer

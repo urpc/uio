@@ -41,8 +41,8 @@ type closeItem struct {
 	err error
 }
 
-// Session multiplexes streams over one transport connection. It is the
-// transport's uio.Handler: frames arrive in the transport turn and stream
+// Session multiplexes streams over one transport connection. It is driven by
+// the transport's uio.Handler: frames arrive in the transport turn and stream
 // callbacks run there, synchronously.
 type Session struct {
 	cfg    Config

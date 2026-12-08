@@ -56,10 +56,6 @@ type acceptor struct {
 	closed    bool // close has run: Listen adds nothing more
 }
 
-// startMultiAcceptors exists for the shared Serve path. This backend has no
-// dedicated ReusePort acceptors.
-func (ld *acceptor) startMultiAcceptors() {}
-
 // addListen binds addr for Serve. Nothing accepts on it until
 // startAccepting, once OnStart has returned — a connection must not reach a
 // callback while the application is still initializing.
