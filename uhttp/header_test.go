@@ -112,8 +112,15 @@ func TestParseURIForms(t *testing.T) {
 		{"GET", "http://host/a?x=1", "/a", "host", "http", "x=1"},
 		{"GET", "https://host:8443/", "/", "host:8443", "https", ""},
 		{"GET", "http://host", "/", "host", "http", ""},
+		{"GET", "http://example.com?a=1/b", "/", "example.com", "http", "a=1/b"},
+		{"GET", "http://example.com?", "/", "example.com", "http", ""},
+		{"GET", "http://?a=1", "/", "", "http", "a=1"},
 		{"CONNECT", "host:443", "", "host:443", "", ""},
 		{"OPTIONS", "*", "*", "", "", ""},
+		{"GET", "*/.?", "*/.", "", "", ""},
+		{"GET", "*/foo?x=1", "*/foo", "", "", "x=1"},
+		{"GET", "*?a=1", "*", "", "", "a=1"},
+		{"OPTIONS", "*?a=1", "*", "", "", "a=1"},
 	}
 	for _, c := range cases {
 		u := parseURI([]byte(c.target), c.method)

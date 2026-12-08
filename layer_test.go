@@ -3669,6 +3669,90 @@ func TestWriteControlAccessOnConnAndStack(t *testing.T) {
 	}
 }
 
+type blockingWatchTransport struct {
+	writeControlAccess
+	*contractTransport
+	ctrl    *writecontrol.Control
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (t *blockingWatchTransport) connWriteControl() *writecontrol.Control {
+	select {
+	case t.entered <- struct{}{}:
+	default:
+	}
+	<-t.release
+	return t.ctrl
+}
+
+// TestLayerNodeEnsureWriteControlWaitsForEnableWriteWatch pins the race where a
+// second concurrent caller takes the l.writeControl fast path while the first
+// caller is still inside l.stack.enableWriteWatch().
+func TestLayerNodeEnsureWriteControlWaitsForEnableWriteWatch(t *testing.T) {
+	transport := &blockingWatchTransport{
+		contractTransport: &contractTransport{},
+		ctrl:              writecontrol.New(false),
+		entered:           make(chan struct{}, 1),
+		release:           make(chan struct{}),
+	}
+	(&stackDriver{layers: []Layer{PassThroughLayer}, top: FuncHandler{}}).OnOpen(transport)
+	top := stackOf(transport).layers[0]
+
+	firstDone := make(chan *writecontrol.Control, 1)
+	go func() {
+		firstDone <- writecontrol.ControlOf(top)
+	}()
+
+	select {
+	case <-transport.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first ensureWriteControl to enter enableWriteWatch")
+	}
+
+	if top.writeControl.Load() != nil {
+		close(transport.release)
+		t.Fatal("l.writeControl was published before enableWriteWatch completed")
+	}
+
+	var hits atomic.Int64
+	secondDone := make(chan *writecontrol.Control, 1)
+	go func() {
+		c := writecontrol.ControlOf(top)
+		c.Watch(func(n int) { hits.Add(int64(n)) })
+		secondDone <- c
+	}()
+
+	// The second caller must wait on enableWriteWatch rather than bypassing it.
+	select {
+	case <-secondDone:
+		close(transport.release)
+		t.Fatal("second caller returned before socket write watcher was installed")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(transport.release)
+
+	var c1, c2 *writecontrol.Control
+	select {
+	case c1 = <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first caller")
+	}
+	select {
+	case c2 = <-secondDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second caller")
+	}
+	if c1 == nil || c1 != c2 {
+		t.Fatalf("concurrent ensureWriteControl returned mismatched controls: %p vs %p", c1, c2)
+	}
+	transport.ctrl.Notify(7)
+	if got := hits.Load(); got != 7 {
+		t.Fatalf("socket notify delivered %d, want 7", got)
+	}
+}
+
 type connDecorator struct{ Conn }
 
 func (d *connDecorator) Unwrap() Conn {

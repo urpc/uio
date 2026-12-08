@@ -337,11 +337,10 @@ func parseURI(raw []byte, method string) URI {
 		j := bytes.IndexByte(rest, '/')
 		if j >= 0 && (q < 0 || j < q) {
 			u.Host = rest[:j]
-			path := rest[j:]
-			if pq := bytes.IndexByte(path, '?'); pq >= 0 {
-				u.Path, u.RawQuery = path[:pq], path[pq+1:]
+			if q >= 0 {
+				u.Path, u.RawQuery = rest[j:q], rest[q+1:]
 			} else {
-				u.Path = path
+				u.Path = rest[j:]
 			}
 		} else if q >= 0 {
 			u.Host = rest[:q]

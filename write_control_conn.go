@@ -67,6 +67,10 @@ func (l *layerNode) ensureWriteControl() *writecontrol.Control {
 	if c := l.writeControl.Load(); c != nil {
 		return c
 	}
+	// Wire the stack's socket watcher before publishing l.writeControl so a
+	// concurrent caller taking the fast path above cannot register a watcher
+	// and check OutboundBuffered before the socket watch is live.
+	l.stack.enableWriteWatch()
 	inexact := l.stack.firstHeld >= 0 && l.stack.firstHeld <= l.index
 	limit := 0
 	if l.isTop() {
@@ -77,7 +81,6 @@ func (l *layerNode) ensureWriteControl() *writecontrol.Control {
 	if !l.writeControl.CompareAndSwap(nil, c) {
 		c = l.writeControl.Load()
 	}
-	l.stack.enableWriteWatch()
 	return c
 }
 
