@@ -129,7 +129,7 @@ func refDecode(buf []byte) []byte {
 		line := buf[:i]
 		buf = buf[i+2:]
 		if ext := bytes.IndexByte(line, ';'); ext >= 0 {
-			line = line[:ext]
+			line = trimTrailingBWS(line[:ext])
 		}
 		size, _ := parseHex(line)
 		if size == 0 {
@@ -145,16 +145,17 @@ func refDecode(buf []byte) []byte {
 func chunkOracle(buf []byte, maxTrailer int) (end int, ok bool) {
 	off := 0
 	for {
-		i := bytes.Index(buf[off:], crlf)
-		if i < 0 || i > maxChunkLine {
+		lf := bytes.IndexByte(buf[off:], '\n')
+		if lf <= 0 || buf[off+lf-1] != '\r' || lf-1 > maxChunkLine {
 			return 0, false
 		}
+		i := lf - 1
 		line := buf[off : off+i]
 		if ext := bytes.IndexByte(line, ';'); ext >= 0 {
-			if !validChunkExt(line[ext+1:]) {
+			if !validChunkExt(line[ext:]) {
 				return 0, false
 			}
-			line = line[:ext]
+			line = trimTrailingBWS(line[:ext])
 		}
 		size, valid := parseHex(line)
 		if !valid {
@@ -164,10 +165,11 @@ func chunkOracle(buf []byte, maxTrailer int) (end int, ok bool) {
 		if size == 0 {
 			trailStart := off
 			for {
-				j := bytes.Index(buf[off:], crlf)
-				if j < 0 {
+				lf := bytes.IndexByte(buf[off:], '\n')
+				if lf <= 0 || buf[off+lf-1] != '\r' {
 					return 0, false
 				}
+				j := lf - 1
 				field := buf[off : off+j]
 				off += j + 2
 				if off-trailStart > maxTrailer {

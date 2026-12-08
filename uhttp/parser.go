@@ -733,7 +733,7 @@ func scanOriginTarget(b []byte) (int, bool) {
 slow:
 	for ; i < len(b); i++ {
 		c := b[i]
-		if c <= 0x20 || c == 0x7f {
+		if c <= 0x20 || c >= 0x7f {
 			return -1, false
 		}
 		if c == '?' {
@@ -746,7 +746,8 @@ slow:
 	return -1, true
 }
 
-// validTarget rejects control characters and spaces in the request-target.
+// validTarget rejects control characters, spaces, and non-ASCII bytes in the
+// request-target (RFC 9112 §3.2 / RFC 3986: visible ASCII [0x21, 0x7e]).
 func validTarget(b []byte) bool {
 	i := 0
 	for ; i+8 <= len(b); i += 8 {
@@ -756,19 +757,11 @@ func validTarget(b []byte) bool {
 		// w < 0x80 per byte, w - 0x21 has bit 7 set iff byte <= 0x20,
 		// w + 0x01 has bit 7 set iff byte == 0x7f.
 		if ((w | (w - 0x2121212121212121) | (w + 0x0101010101010101)) & 0x8080808080808080) != 0 {
-			goto slow
+			return false
 		}
 	}
 	for ; i < len(b); i++ {
 		if byte(b[i]-0x21) >= 0x5e {
-			goto slow
-		}
-	}
-	return true
-slow:
-	for ; i < len(b); i++ {
-		c := b[i]
-		if c <= 0x20 || c == 0x7f {
 			return false
 		}
 	}

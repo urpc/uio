@@ -715,6 +715,98 @@ func TestEvilInboundGzipBombBounded(t *testing.T) {
 	})
 }
 
+// TestEvilRFC9112ComplianceProbe pins the RFC 9112 §3.2 / §7.1 / §7.1.1 edge
+// cases verified by Http11Probe: strict chunk extensions, no trailing OWS
+// without ';', immediate rejection of bare LF in trailers, non-ASCII /
+// overlong-UTF8 request-targets, and 400 (not 431) on oversized method tokens.
+func TestEvilRFC9112ComplianceProbe(t *testing.T) {
+	t.Run("chunked-framing-and-extensions", func(t *testing.T) {
+		srv, addr := startServerOf(t, HandlerFunc(func(w ResponseWriter, r *Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.Header().Set("Connection", "close")
+				w.WriteHeader(StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+			_, _ = w.Write(body)
+		}), Options{})
+
+		bad := []struct {
+			name    string
+			payload string
+		}{
+			{"bare-semicolon", "5;\r\nhello\r\n0\r\n\r\n"},
+			{"ext-invalid-token", "5;bad name=1\r\nhello\r\n0\r\n\r\n"},
+			{"ext-empty-val", "5;a=\r\nhello\r\n0\r\n\r\n"},
+			{"ext-trailing-bws-token", "5;a=1 \r\nhello\r\n0\r\n\r\n"},
+			{"ext-trailing-bws-quoted", "5;a=\"x\" \r\nhello\r\n0\r\n\r\n"},
+			{"ext-unterminated-quote", "5;k=\"unterminated\r\nhello\r\n0\r\n\r\n"},
+			{"size-trailing-ows-no-semi", "5 \r\nhello\r\n0\r\n\r\n"},
+			{"size-trailing-tab-no-semi", "5\t\r\nhello\r\n0\r\n\r\n"},
+			{"bare-lf-trailer-term", "0\r\n\n"},
+			{"bare-lf-in-trailer", "0\r\nX-T: v\n\r\n"},
+		}
+		for _, tc := range bad {
+			t.Run(tc.name, func(t *testing.T) {
+				c, br := dial(t, addr)
+				_, _ = io.WriteString(c, "POST /spec HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"+tc.payload)
+				resp := readResp(t, br, "POST")
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != StatusBadRequest {
+					t.Fatalf("%s: status = %d, want 400", tc.name, resp.StatusCode)
+				}
+				_ = c.Close()
+			})
+		}
+
+		// Valid chunk-ext with BWS around ';' and '=' and quoted-string value.
+		c, br := dial(t, addr)
+		_, _ = io.WriteString(c, "POST /spec HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5 ; k = \"v\\\"1\";flag\r\nhello\r\n0\r\n\r\n")
+		resp := readResp(t, br, "POST")
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != StatusOK || string(got) != "hello" {
+			t.Fatalf("valid chunk-ext: status=%d body=%q, want 200 \"hello\"", resp.StatusCode, got)
+		}
+		_ = c.Close()
+		waitConns(t, srv, 0)
+	})
+
+	t.Run("non-ascii-and-oversized-method", func(t *testing.T) {
+		srv, addr := startServerOf(t, HandlerFunc(func(w ResponseWriter, r *Request) {
+			w.WriteHeader(StatusOK)
+		}), Options{
+			MaxHeaderBytes: 4 << 10,
+		})
+
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{"non-ascii-utf8-path", "GET /caf\xc3\xa9 HTTP/1.1\r\nHost: x\r\n\r\n"},
+			{"non-ascii-utf8-query", "GET /p?q=\xc3\xa9 HTTP/1.1\r\nHost: x\r\n\r\n"},
+			{"overlong-utf8-slash", "GET /\xc0\xafetc/passwd HTTP/1.1\r\nHost: x\r\n\r\n"},
+			{"oversized-method", strings.Repeat("A", 8<<10) + " / HTTP/1.1\r\nHost: x\r\n\r\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c, br := dial(t, addr)
+				_, _ = io.WriteString(c, tc.raw)
+				resp := readResp(t, br, "GET")
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != StatusBadRequest {
+					t.Fatalf("%s: status = %d, want 400", tc.name, resp.StatusCode)
+				}
+				_ = c.Close()
+			})
+		}
+		waitConns(t, srv, 0)
+	})
+}
+
 // Sanity check that bufio.Reader/http.Response imports remain used cleanly.
 var _ = (*bufio.Reader)(nil)
 var _ = (*http.Response)(nil)

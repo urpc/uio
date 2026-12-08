@@ -18,13 +18,11 @@ package uhttp
 
 import "bytes"
 
-// parseHex parses a chunk-size token (1*HEXDIG with optional trailing BWS
-// before chunk-ext, RFC 9112 §7.1) without allocation. Leading whitespace is
-// rejected; ok is false on empty input, a non-hex digit, or overflow.
+// parseHex parses a chunk-size token (1*HEXDIG, RFC 9112 §7.1) without
+// allocation. Leading and trailing whitespace are rejected (BWS before a
+// chunk-ext ';' is trimmed by the caller only when ';' is present); ok is
+// false on empty input, a non-hex digit, or overflow.
 func parseHex(b []byte) (int64, bool) {
-	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
-		b = b[:len(b)-1]
-	}
 	if len(b) == 0 {
 		return 0, false
 	}

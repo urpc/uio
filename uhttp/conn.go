@@ -477,8 +477,9 @@ func (hc *httpConn) accumulateHead() (bool, error) {
 		}
 		if n >= 0 {
 			if len(a.head)+n > hc.lim.maxHeaderBytes {
+				status := hc.oversizeHeadStatus(a.head, chunk[:n])
 				hc.releasePending()
-				hc.replyError(StatusHeaderTooLarge)
+				hc.replyError(status)
 				return false, ErrHeaderTooLarge
 			}
 			a.head = append(a.head, chunk[:n]...)
@@ -487,13 +488,30 @@ func (hc *httpConn) accumulateHead() (bool, error) {
 		}
 		// No terminator yet: accumulate the whole chunk, bounded by the cap.
 		if len(a.head)+len(chunk) > hc.lim.maxHeaderBytes {
+			status := hc.oversizeHeadStatus(a.head, chunk)
 			hc.releasePending()
-			hc.replyError(StatusHeaderTooLarge)
+			hc.replyError(status)
 			return false, ErrHeaderTooLarge
 		}
 		a.head = append(a.head, chunk...)
 		_, _ = hc.conn.Discard(len(chunk))
 	}
+}
+
+// oversizeHeadStatus chooses the HTTP status when a head overflows
+// maxHeaderBytes: if the first line has not even finished a reasonable method
+// token (no SP or CRLF in the first 64 bytes), reply 400 (Bad Request) rather
+// than 431 (Request Header Fields Too Large).
+func (hc *httpConn) oversizeHeadStatus(head, next []byte) int {
+	var prefix [64]byte
+	k := copy(prefix[:], head)
+	if k < len(prefix) {
+		k += copy(prefix[k:], next)
+	}
+	if k == len(prefix) && bytes.IndexByte(prefix[:], ' ') < 0 && bytes.IndexByte(prefix[:], '\n') < 0 {
+		return StatusBadRequest
+	}
+	return StatusHeaderTooLarge
 }
 
 // indexHeadEnd returns the number of chunk bytes through the first CRLFCRLF in

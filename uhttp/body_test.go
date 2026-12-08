@@ -39,7 +39,7 @@ func TestParseHex(t *testing.T) {
 		{"FF", 255, true},
 		{"ff", 255, true},
 		{"AbC", 0xabc, true},
-		{"10 \t", 16, true},    // trailing BWS before chunk-ext is allowed (RFC 9112 §7.1.1)
+		{"10 \t", 0, false},   // trailing OWS without chunk-ext ';' is rejected (RFC 9112 §7.1)
 		{"  10 \t", 0, false}, // leading OWS before chunk-size is rejected (RFC 9112 §7.1)
 		{"", 0, false},
 		{"   ", 0, false},

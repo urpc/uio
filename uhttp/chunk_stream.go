@@ -48,7 +48,7 @@ func (d *chunkStream) feed(conn uio.Conn, body *streamBody) (progressed, full bo
 	for !d.done && d.err == nil {
 		switch d.state {
 		case chunkSize:
-			raw, ok, err := d.line(conn, maxChunkLine)
+			raw, ok, err := d.line(conn, maxChunkLine, ErrChunked)
 			if err != nil {
 				d.err = err
 				return
@@ -59,8 +59,8 @@ func (d *chunkStream) feed(conn uio.Conn, body *streamBody) (progressed, full bo
 			name := raw
 			extValid := true
 			if ext := bytes.IndexByte(name, ';'); ext >= 0 {
-				extValid = validChunkExt(raw[ext+1:])
-				name = name[:ext]
+				extValid = validChunkExt(raw[ext:])
+				name = trimTrailingBWS(name[:ext])
 			}
 			size, valid := parseHex(name)
 			_, _ = conn.Discard(len(raw) + 2)
@@ -122,13 +122,9 @@ func (d *chunkStream) feed(conn uio.Conn, body *streamBody) (progressed, full bo
 			d.state = chunkSize
 
 		case chunkTrailer:
-			raw, ok, err := d.line(conn, d.maxTrail)
+			raw, ok, err := d.line(conn, d.maxTrail, ErrHeaderTooLarge)
 			if err != nil {
-				if err == ErrChunked {
-					d.err = ErrHeaderTooLarge
-				} else {
-					d.err = err
-				}
+				d.err = err
 				return
 			}
 			if !ok {
@@ -166,13 +162,103 @@ func (d *chunkStream) feed(conn uio.Conn, body *streamBody) (progressed, full bo
 	return
 }
 
-// validChunkExt rejects bare CR/LF and control characters in chunk extensions
-// (RFC 9112 §7.1.1) to prevent request smuggling via proxies that split chunk
-// lines on bare LF.
+func trimTrailingBWS(b []byte) []byte {
+	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\t') {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
+// validChunkExt validates chunk-ext per RFC 9112 §7.1.1:
+//
+//	chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+//	chunk-ext-name = token
+//	chunk-ext-val  = token / quoted-string
+//
+// ext begins at the first ';'. Rejecting bare semicolons, non-token names,
+// unterminated quotes, and control characters closes chunk-extension smuggling
+// differentials.
 func validChunkExt(ext []byte) bool {
-	for _, b := range ext {
-		if (b < 0x20 && b != '\t') || b == 0x7f {
+	i := 0
+	for i < len(ext) {
+		for i < len(ext) && (ext[i] == ' ' || ext[i] == '\t') {
+			i++
+		}
+		if i >= len(ext) {
+			return false // trailing BWS without another ';'
+		}
+		if ext[i] != ';' {
 			return false
+		}
+		i++
+		for i < len(ext) && (ext[i] == ' ' || ext[i] == '\t') {
+			i++
+		}
+		nameStart := i
+		for i < len(ext) && invalidToken[ext[i]] == 0 {
+			i++
+		}
+		if i == nameStart {
+			return false // bare ';' or invalid chunk-ext-name
+		}
+		wsStart := i
+		for i < len(ext) && (ext[i] == ' ' || ext[i] == '\t') {
+			i++
+		}
+		if i >= len(ext) {
+			return i == wsStart // no trailing BWS after final chunk-ext-name
+		}
+		if ext[i] == ';' {
+			continue
+		}
+		if ext[i] != '=' {
+			return false
+		}
+		i++
+		for i < len(ext) && (ext[i] == ' ' || ext[i] == '\t') {
+			i++
+		}
+		if i >= len(ext) {
+			return false
+		}
+		if ext[i] == '"' {
+			i++
+			closed := false
+			for i < len(ext) {
+				c := ext[i]
+				if c == '\\' {
+					i++
+					if i >= len(ext) {
+						return false
+					}
+					q := ext[i]
+					if q != '\t' && (q < 0x20 || q == 0x7f) {
+						return false
+					}
+					i++
+					continue
+				}
+				if c == '"' {
+					i++
+					closed = true
+					break
+				}
+				if c != '\t' && (c < 0x20 || c == 0x7f) {
+					return false
+				}
+				i++
+			}
+			if !closed {
+				return false
+			}
+		} else {
+			valStart := i
+			for i < len(ext) && invalidToken[ext[i]] == 0 {
+				i++
+			}
+			if i == valStart {
+				return false
+			}
 		}
 	}
 	return true
@@ -196,10 +282,10 @@ func tryDecodeInlineChunked(src, dst []byte, maxBody int64) (out []byte, consume
 		raw := rem[:i]
 		name := raw
 		if ext := bytes.IndexByte(name, ';'); ext >= 0 {
-			if !validChunkExt(raw[ext+1:]) {
+			if !validChunkExt(raw[ext:]) {
 				return nil, 0, false
 			}
-			name = name[:ext]
+			name = trimTrailingBWS(name[:ext])
 		}
 		size, valid := parseHex(name)
 		if !valid {
@@ -229,26 +315,35 @@ func tryDecodeInlineChunked(src, dst []byte, maxBody int64) (out []byte, consume
 
 // line returns the next CRLF-terminated line without its terminator, gathering
 // across inbound blocks when the first block does not hold it whole. ok is
-// false when more bytes are needed; a line longer than limit is ErrChunked.
+// false when more bytes are needed; a bare LF is rejected immediately with
+// ErrChunked, and a line longer than limit returns tooLongErr.
 // The search is bounded to limit+2 bytes: the first block may be a short
 // fragment of the line with the body's data behind it in later blocks, so the
 // total inbound length says nothing about the line's length.
-func (d *chunkStream) line(conn uio.Conn, limit int) ([]byte, bool, error) {
+func (d *chunkStream) line(conn uio.Conn, limit int, tooLongErr error) ([]byte, bool, error) {
 	chunk := conn.PeekChunk()
-	if i := bytes.Index(chunk[:min(len(chunk), limit+2)], crlf); i >= 0 {
-		return chunk[:i], true, nil
+	win := chunk[:min(len(chunk), limit+2)]
+	if lf := bytes.IndexByte(win, '\n'); lf >= 0 {
+		if lf == 0 || win[lf-1] != '\r' {
+			return nil, false, ErrChunked
+		}
+		return win[:lf-1], true, nil
 	}
 	if len(chunk) >= limit+2 {
-		return nil, false, ErrChunked
+		return nil, false, tooLongErr
 	}
 	if n := conn.InboundBuffered(); n > len(chunk) {
 		_ = conn.ReserveInbound(min(n, limit+2))
 		chunk = conn.PeekChunk()
-		if i := bytes.Index(chunk[:min(len(chunk), limit+2)], crlf); i >= 0 {
-			return chunk[:i], true, nil
+		win = chunk[:min(len(chunk), limit+2)]
+		if lf := bytes.IndexByte(win, '\n'); lf >= 0 {
+			if lf == 0 || win[lf-1] != '\r' {
+				return nil, false, ErrChunked
+			}
+			return win[:lf-1], true, nil
 		}
 		if len(chunk) >= limit+2 {
-			return nil, false, ErrChunked
+			return nil, false, tooLongErr
 		}
 	}
 	return nil, false, nil
