@@ -250,6 +250,11 @@ func (w *responseWriter) flushBatch() error {
 	if w.writeErr != nil {
 		return w.writeErr
 	}
+	if w.direct != nil && !w.layered && (w.window <= 0 || len(b) <= w.window) {
+		if _, ok, err := w.direct.WriteDirect(b); ok {
+			return w.recordWriteErr(err)
+		}
+	}
 	if w.window > 0 {
 		if err := w.waitForRoom(len(b)); err != nil {
 			return w.recordWriteErr(err)
@@ -294,13 +299,18 @@ func (w *responseWriter) flushHead() error {
 		*w.batch = append(*w.batch, w.buf...)
 		return nil
 	}
+	w.headPending = false
+	if w.direct != nil && !w.layered && (w.window <= 0 || len(w.buf) <= w.window) {
+		if _, ok, err := w.direct.WriteDirect(w.buf); ok {
+			return w.recordWriteErr(err)
+		}
+	}
 	if w.window > 0 {
 		if err := w.waitForRoom(len(w.buf)); err != nil {
 			w.releaseOwned()
 			return w.recordWriteErr(err)
 		}
 	}
-	w.headPending = false
 	_, err := w.writeBuf()
 	return err
 }
@@ -393,7 +403,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return 0, w.writeErr
 	}
 	if !w.wroteHeader {
-		if w.tryBeginAutoCL(p) {
+		if (w.header.flags&(hdrHasCL|hdrHasTE|hdrHasTrailer) == 0 || w.header.flags&hdrDeleted != 0) && w.tryBeginAutoCL(p) {
 			return len(p), nil
 		}
 		if err := w.ensureHeader(); err != nil {
@@ -404,7 +414,9 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		if bodyLen+len(p) <= autoCLMax &&
 			(w.window <= 0 || len(w.buf)+len(p) <= w.window) &&
 			!w.connClosing() {
-			w.ensureOwnedCap(len(w.buf) + len(p))
+			if w.ownedBuf != nil {
+				w.ensureOwnedCap(len(w.buf) + len(p))
+			}
 			w.buf = append(w.buf, p...)
 			w.wrote += int64(len(p))
 			return len(p), nil
@@ -436,7 +448,9 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 	if w.headPending && !w.connClosing() {
 		limit := w.coalesceCap()
 		if need := len(w.buf) + len(p); need <= limit {
-			w.ensureOwnedCap(need)
+			if w.ownedBuf != nil {
+				w.ensureOwnedCap(need)
+			}
 			w.buf = append(w.buf, p...)
 			w.wrote += int64(len(p))
 			return len(p), nil
@@ -463,7 +477,9 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 			}
 			w.headPending = false
 			if len(piece) <= 384 {
-				w.ensureOwnedCap(len(w.buf) + len(piece))
+				if w.ownedBuf != nil {
+					w.ensureOwnedCap(len(w.buf) + len(piece))
+				}
 				w.buf = append(w.buf, piece...)
 				n, err := w.writeBuf()
 				n = max(n-head, 0)
@@ -1062,6 +1078,7 @@ func (w *responseWriter) ensureHeaderFastOK() bool {
 	if !hasCL {
 		w.chunked = true
 		w.header.kv = append(w.header.kv, headerKV{key: "Transfer-Encoding", value: "chunked"})
+		w.header.flags |= hdrHasTE
 		b = append(b, "Transfer-Encoding: chunked\r\n"...)
 	}
 	b = append(b, '\r', '\n')
@@ -1280,7 +1297,9 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 		w.buf = w.buf[:0]
 		return false
 	}
-	w.ensureOwnedCap(need)
+	if w.ownedBuf != nil {
+		w.ensureOwnedCap(need)
+	}
 	var gap [autoCLGap]byte
 	w.buf = append(w.buf, gap[:]...)
 	w.buf = append(w.buf, p...)

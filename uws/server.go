@@ -142,20 +142,20 @@ func (s *Server) Serve(addrs ...string) error {
 			}
 		},
 		Open:  s.onOpen,
-		Read:  s.onData,
+		Read:  serverOnData,
 		Close: s.onClose,
 	}
 	if s.config.heartbeatInterval > 0 || s.config.observeTraffic {
-		handler.BytesWritten = s.onOutbound
+		handler.BytesWritten = serverOnOutbound
 	}
 	if s.config.heartbeatInterval > 0 {
 		// Only the heartbeat needs a timer callback: OnRead ticks it on
 		// every data turn, and the timer reaches a connection whose reads
 		// are paused, which runs no OnRead.
-		handler.Timer = s.onTimer
+		handler.Timer = serverOnTimer
 	}
 	if s.config.observeTraffic {
-		handler.BytesRead = s.onInbound
+		handler.BytesRead = serverOnInbound
 	}
 	events.Handler = handler
 	events.Observer, events.Hooks = handler, handler
@@ -244,12 +244,17 @@ func (s *Server) newConnection(raw uio.Conn) *Conn {
 	if config.heartbeatInterval > 0 {
 		conn.heartbeat = &heartbeatState{}
 	}
-	conn.setRaw(raw)
-	conn.initFastSend()
+	if !conn.setRaw(raw) && config.fastSendBase {
+		conn.state.Store(stateFastSend)
+	}
 	return conn
 }
 
-func (s *Server) onData(raw uio.Conn) error {
+func (s *Server) onData(raw uio.Conn) error { return serverOnData(raw) }
+
+func (s *Server) onOutbound(raw uio.Conn, n int) { serverOnOutbound(raw, n) }
+
+func serverOnData(raw uio.Conn) error {
 	conn, ok := raw.Userdata().(*Conn)
 	if !ok || conn == nil {
 		return ErrClosed
@@ -264,15 +269,15 @@ func (s *Server) onData(raw uio.Conn) error {
 	return err
 }
 
-func (s *Server) onTimer(raw uio.Conn) error {
+func serverOnTimer(raw uio.Conn) error {
 	if conn, ok := raw.Userdata().(*Conn); ok && conn != nil {
 		conn.timerTick(time.Now(), raw.InboundBuffered() > 0)
 	}
 	return nil
 }
 
-// onInbound reports transport bytes to a Handler that observes traffic.
-func (s *Server) onInbound(raw uio.Conn, n int) {
+// serverOnInbound reports transport bytes to a Handler that observes traffic.
+func serverOnInbound(raw uio.Conn, n int) {
 	if conn, ok := raw.Userdata().(*Conn); ok && conn != nil {
 		if observer, ok := conn.handler.(TrafficObserver); ok {
 			observer.OnBytesRead(conn, n)
@@ -280,7 +285,7 @@ func (s *Server) onInbound(raw uio.Conn, n int) {
 	}
 }
 
-func (s *Server) onOutbound(raw uio.Conn, n int) {
+func serverOnOutbound(raw uio.Conn, n int) {
 	if conn, ok := raw.Userdata().(*Conn); ok && conn != nil {
 		conn.onTransportProgress(n)
 		conn.observeOutbound(n)

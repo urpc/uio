@@ -26,6 +26,7 @@ import (
 	"unsafe"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/plocal"
 	"github.com/urpc/uio/internal/userdata"
 	"github.com/urpc/uio/internal/writecontrol"
 	"github.com/urpc/uio/uws/internal/compress"
@@ -78,13 +79,14 @@ func (c *Conn) attachUserdata(raw uio.Conn) {
 }
 
 // setRaw installs the transport the connection runs on and subscribes to
-// writecontrol progress notifications on layered transports.
-func (c *Conn) setRaw(raw uio.Lower) {
+// writecontrol progress notifications on layered transports. It reports whether
+// the transport is layered or drives a layerSink.
+func (c *Conn) setRaw(raw uio.Lower) bool {
 	c.raw = raw
 	c.reserver, _ = raw.(writecontrol.TurnReserver)
 	_, asLayer := c.handler.(layerSink)
 	if !asLayer && uio.LayerOf(raw) == nil {
-		return
+		return false
 	}
 	c.state.And(^stateFastSend)
 	ctrl := writecontrol.ControlOf(raw)
@@ -101,6 +103,7 @@ func (c *Conn) setRaw(raw uio.Lower) {
 			}
 		})
 	}
+	return true
 }
 
 func (c *Conn) ensureCloseWatch() {
@@ -306,9 +309,13 @@ type serverHandshake struct {
 	request handshake.Request
 }
 
-var serverHandshakes = sync.Pool{New: func() any {
-	return &serverHandshake{state: handshakeState{pooled: true}}
-}}
+var serverHandshakes plocal.Cache[*serverHandshake]
+
+func init() {
+	serverHandshakes.Init(func() *serverHandshake {
+		return &serverHandshake{state: handshakeState{pooled: true}}
+	})
+}
 
 // maxPooledHandshakeData bounds the gathered header bytes a recycled
 // handshake keeps the buffer of: a split upgrade request is rare, and a large
@@ -316,7 +323,7 @@ var serverHandshakes = sync.Pool{New: func() any {
 const maxPooledHandshakeData = 4 << 10
 
 func newServerHandshake() *handshakeState {
-	return &serverHandshakes.Get().(*serverHandshake).state
+	return &serverHandshakes.Get().state
 }
 
 // requestSlot returns the request a parsed upgrade is kept in: the pooled

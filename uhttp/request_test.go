@@ -857,3 +857,114 @@ func TestRequestWithContext(t *testing.T) {
 		}
 	})
 }
+
+// TestStreamingSpliceToFixedChunkedAndExpect100 exercises asyncBody.WriteTo
+// through Request.SpliceTo for streaming fixed-length bodies (> streamWindow),
+// multi-chunk chunked bodies, Expect: 100-continue, and partial writer errors
+// with keep-alive recovery.
+func TestStreamingSpliceToFixedChunkedAndExpect100(t *testing.T) {
+	boom := errors.New("stream sink failed")
+	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		switch string(r.URI.Path) {
+		case "/echo":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if r.ContentLength >= 0 {
+				w.Header().Set("Content-Length", strconv.FormatInt(r.ContentLength, 10))
+			}
+			if _, err := r.SpliceTo(w); err != nil {
+				return
+			}
+		case "/fail-stream":
+			n, err := r.SpliceTo(&failingWriter{limit: 7, err: boom})
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = fmt.Fprintf(w, "%d|%v", n, errors.Is(err, boom))
+		case "/ping":
+			w.Header().Set("Content-Length", "4")
+			_, _ = w.WriteString("pong")
+		}
+	})
+	addr := startServer(t, h, Options{})
+
+	t.Run("fixed-over-window-and-keepalive", func(t *testing.T) {
+		c, br := dial(t, addr)
+		payload := bytes.Repeat([]byte("0123456789abcdef"), (streamWindow/16)+4096)
+		go func() {
+			_, _ = fmt.Fprintf(c, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", len(payload))
+			for off := 0; off < len(payload); off += 16 << 10 {
+				end := min(off+(16<<10), len(payload))
+				_, _ = c.Write(payload[off:end])
+			}
+		}()
+		resp := readResp(t, br, "POST")
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read echoed body: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("echoed len=%d, want %d", len(got), len(payload))
+		}
+		_, _ = io.WriteString(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp2 := readResp(t, br, "GET")
+		got2, _ := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if string(got2) != "pong" {
+			t.Fatalf("keep-alive /ping = %q, want pong", got2)
+		}
+	})
+
+	t.Run("chunked-multi-block-and-expect-100", func(t *testing.T) {
+		c, br := dial(t, addr)
+		chunkData := bytes.Repeat([]byte("chunk-data-"), 8000) // ~88 KiB > bodyBlockSize
+		_, _ = io.WriteString(c, "POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n")
+		line, err := br.ReadString('\n')
+		if err != nil || !strings.Contains(line, "100 Continue") {
+			t.Fatalf("expected 100 Continue, got %q (err=%v)", line, err)
+		}
+		if blank, err := br.ReadString('\n'); err != nil || blank != "\r\n" {
+			t.Fatalf("expected blank line after 100 Continue, got %q (err=%v)", blank, err)
+		}
+		go func() {
+			for range 2 {
+				_, _ = fmt.Fprintf(c, "%x\r\n", len(chunkData))
+				_, _ = c.Write(chunkData)
+				_, _ = io.WriteString(c, "\r\n")
+			}
+			_, _ = io.WriteString(c, "0\r\n\r\n")
+		}()
+		resp := readResp(t, br, "POST")
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read chunked echo: %v", err)
+		}
+		want := append(append([]byte(nil), chunkData...), chunkData...)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("chunked echo len=%d, want %d", len(got), len(want))
+		}
+	})
+
+	t.Run("streaming-writer-error-drains-for-keepalive", func(t *testing.T) {
+		c, br := dial(t, addr)
+		// Send headers and first chunk separately so the body takes streamBody/asyncBody.
+		_, _ = io.WriteString(c, "POST /fail-stream HTTP/1.1\r\nHost: x\r\nContent-Length: 40\r\n\r\n")
+		time.Sleep(10 * time.Millisecond)
+		_, _ = io.WriteString(c, "01234567890123456789")
+		time.Sleep(10 * time.Millisecond)
+		_, _ = io.WriteString(c, "abcdefghijabcdefghij")
+
+		resp := readResp(t, br, "POST")
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(got) != "7|true" {
+			t.Fatalf("/fail-stream = %q, want 7|true", got)
+		}
+		_, _ = io.WriteString(c, "GET /ping HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp2 := readResp(t, br, "GET")
+		got2, _ := io.ReadAll(resp2.Body)
+		resp2.Body.Close()
+		if string(got2) != "pong" {
+			t.Fatalf("keep-alive after stream error = %q, want pong", got2)
+		}
+	})
+}

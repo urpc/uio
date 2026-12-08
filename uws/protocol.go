@@ -325,7 +325,19 @@ func (c *Conn) readRound() error {
 			continue
 		}
 
-		consumed, err := c.consumeFrames(data)
+		var consumed int
+		var err error
+		if c.parser == nil && c.assembler == nil && c.heartbeat == nil && c.config != nil && c.config.shortFramesMax >= 0 {
+			var done bool
+			consumed, done, err = c.consumeShortFrames(data)
+			if !done && err == nil {
+				var n int
+				n, err = c.consumeFramesSlow(data[consumed:])
+				consumed += n
+			}
+		} else {
+			consumed, err = c.consumeFramesSlow(data)
+		}
 		if consumed > 0 {
 			_, _ = c.raw.Discard(consumed)
 		}
@@ -506,7 +518,7 @@ func (c *Conn) countFrame() error {
 // so its stack frame stays tiny and avoids spilling and reloading loop state
 // across every handler.OnMessage call.
 func (c *Conn) consumeFrames(data []byte) (int, error) {
-	if c.parser == nil && c.assembler == nil && c.heartbeat == nil && c.config != nil && c.config.shortReadLimit >= 0 {
+	if c.parser == nil && c.assembler == nil && c.heartbeat == nil && c.config != nil && c.config.shortFramesMax >= 0 {
 		consumed, done, err := c.consumeShortFrames(data)
 		if done || err != nil {
 			return consumed, err
@@ -526,11 +538,8 @@ func (c *Conn) consumeShortFrames(data []byte) (int, bool, error) {
 		return 0, true, errReadPaused
 	}
 	cfg := c.config
-	shortMax := min(cfg.shortReadLimit, frame.VectorUnmaskMin-1)
-	frameBudget := int32(minFramesPerDataEvent)
-	if cfg.maxFramesPerDataEvent > 0 {
-		frameBudget = int32(cfg.maxFramesPerDataEvent)
-	}
+	shortMax := cfg.shortFramesMax
+	frameBudget := cfg.frameBudget
 	validateUTF8 := cfg.assembler.ValidateUTF8
 	handler := c.handler
 	frames := c.readFrames

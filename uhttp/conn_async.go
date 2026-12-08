@@ -43,6 +43,76 @@ const (
 	outcomeLingerUnread
 )
 
+const (
+	deferArmed   uint64 = iota // Defer(w) called; ServeHTTP has not returned yet
+	deferWaiting               // ServeHTTP returned; worker freed, waiting for Deferred.Complete
+	deferCalled                // Deferred.Complete called before ServeHTTP returned
+	deferDone                  // completion claimed/sealed (prevents duplicate or late completion)
+)
+
+// Deferred is a zero-allocation completion handle returned by [Defer].
+// Call Complete exactly once after finishing all writes to the deferred
+// ResponseWriter; extra or stale calls are safe no-ops.
+type Deferred struct {
+	a   *asyncState
+	gen uint64
+}
+
+// Defer detaches the current request's completion from ServeHTTP so the handler
+// can return immediately — releasing its executor worker — and write/finish the
+// response later from a timer or callback. Ownership of w and r remains with
+// the caller until Complete is invoked, and only one goroutine may touch w at a
+// time. Returns ErrUnsupported inside a pipelined batch, after Hijack, or if
+// Defer was already called on w.
+func Defer(w ResponseWriter) (Deferred, error) {
+	rw := responseWriterOf(w)
+	if rw == nil || rw.req == nil || rw.req.async == nil || rw.hijacked || rw.batch != nil {
+		return Deferred{}, ErrUnsupported
+	}
+	a := rw.req.async
+	if a.deferred {
+		return Deferred{}, ErrUnsupported
+	}
+	gen := ((a.deferState.Load() >> 2) + 1) & ((1 << 62) - 1)
+	if gen == 0 {
+		gen = 1
+	}
+	a.deferState.Store((gen << 2) | deferArmed)
+	a.deferred = true
+	return Deferred{a: a, gen: gen}, nil
+}
+
+// Complete finishes a deferred response, flushing any buffered headers/body and
+// returning the connection to keep-alive (or closing it). It is safe to call
+// concurrently with ServeHTTP returning, and duplicate or stale calls are no-ops.
+func (d Deferred) Complete() {
+	a := d.a
+	if a == nil || d.gen == 0 {
+		return
+	}
+	for {
+		s := a.deferState.Load()
+		if s>>2 != d.gen {
+			return
+		}
+		switch s & 3 {
+		case deferArmed:
+			if a.deferState.CompareAndSwap(s, (d.gen<<2)|deferCalled) {
+				return
+			}
+		case deferWaiting:
+			if a.deferState.CompareAndSwap(s, (d.gen<<2)|deferDone) {
+				var finished bool
+				defer a.recoverRun(&finished)
+				a.finishRequest(a.deferAB, &finished)
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
 // maxPipelineBatch caps consecutive bodyless HTTP/1.1 keep-alive requests
 // folded into a single async task so pipelined bursts amortize goroutine
 // dispatch and socket writes without starving other connections on the shard.
@@ -67,6 +137,7 @@ type asyncState struct {
 	finished     bool // body fully produced (or no/inline body)
 	held         bool // the turn paused reads for a full window; the handler is behind, not the client
 	failed       bool // the body will not arrive whole (timeout, oversize, bad framing); reads held
+	deferred     bool // handler called Defer(w) on this request
 	consumed     atomic.Bool
 	head         []byte // pooled head accumulation buffer
 	respBuf      []byte // pooled response serialization buffer
@@ -83,6 +154,9 @@ type asyncState struct {
 	smallBody   []byte                   // reusable buffer for complete fixed-length bodies <= streamWindow
 	bodyView    []byte                   // active slice handed to smallReader (smallBody or bodyBuf view)
 	smallReader bytes.Reader
+	ab          asyncBody                // embedded streaming body reader (avoids per-request heap alloc)
+	deferAB     *asyncBody               // active ab saved across deferred ServeHTTP return
+	deferState  atomic.Uint64            // (gen<<2)|phase; gen is monotonic across recycles
 	batchOut    []byte                   // coalesced response buffer (allocated only when batchCount > 1)
 	probeKV     []headerKV               // lazy header scratch for pipeline batch probing (zero-alloc)
 	batchEnds   [maxPipelineBatch]uint32 // cumulative byte end offsets in head for batched requests
@@ -134,8 +208,8 @@ func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
 		cap(a.head) <= maxPooledBuffer &&
 		cap(a.respBuf) <= maxPooledBuffer &&
 		cap(a.rw.buf) <= maxPooledBuffer &&
-		cap(a.smallBody) <= maxPooledBuffer &&
-		cap(a.batchOut) <= maxPooledBuffer &&
+		(!a.hasSmallBody || cap(a.smallBody) <= maxPooledBuffer) &&
+		(a.batchCount <= 1 || cap(a.batchOut) <= maxPooledBuffer) &&
 		cap(a.req.Header.kv) <= 32 &&
 		cap(a.rw.header.kv) <= 16 &&
 		!hc.closedFlag.Load() {
@@ -144,6 +218,8 @@ func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
 		}
 		a.batchCount = 0
 		a.batchServed = 0
+		a.deferred = false
+		a.deferAB = nil
 		a.handler = nil
 		a.req.Body = nil
 		a.req.head = nil
@@ -205,6 +281,9 @@ func (a *asyncState) recycleToPool() {
 	a.smallReader.Reset(nil)
 	a.bodyView = nil
 	a.body = nil
+	a.ab = asyncBody{}
+	a.deferred = false
+	a.deferAB = nil
 	a.dec = nil
 	a.handler = nil
 	a.hc = nil
@@ -311,6 +390,19 @@ func (a *asyncState) abortRun(recovered any) {
 	// (unless already hijacked) so one panicking handler never crashes the
 	// process or stalls Shutdown.
 	hc := a.hc
+	if a.deferred {
+		for {
+			s := a.deferState.Load()
+			if s&3 == deferDone {
+				break
+			}
+			if a.deferState.CompareAndSwap(s, (s&^3)|deferDone) {
+				break
+			}
+		}
+		a.deferred = false
+		a.deferAB = nil
+	}
 	if recovered != nil && recovered != ErrAbortHandler {
 		const size = 64 << 10
 		buf := make([]byte, size)
@@ -370,7 +462,8 @@ func (a *asyncState) setupBody(req *Request) *asyncBody {
 		req.Body = &a.smallReader
 		return nil
 	}
-	ab := &asyncBody{src: a.body, remaining: req.ContentLength, consumed: &a.consumed}
+	a.ab = asyncBody{src: a.body, remaining: req.ContentLength, consumed: &a.consumed}
+	ab := &a.ab
 	if req.ExpectContinue {
 		conn := a.hc.conn
 		ab.send100 = func() {
@@ -488,6 +581,8 @@ func (a *asyncState) run() {
 	} else {
 		req.Body = noBody
 	}
+	a.deferred = false
+	a.deferAB = ab
 	a.rw.resetAsync(a.respBuf, a.window)
 	if a.handler == nil {
 		a.rw.WriteHeader(StatusNotFound)
@@ -495,6 +590,25 @@ func (a *asyncState) run() {
 	} else {
 		a.handler.ServeHTTP(&a.rw, req)
 	}
+	if a.deferred {
+		gen := a.deferState.Load() >> 2
+		if a.deferState.CompareAndSwap((gen<<2)|deferArmed, (gen<<2)|deferWaiting) {
+			finished = true
+			return
+		}
+		if !a.deferState.CompareAndSwap((gen<<2)|deferCalled, (gen<<2)|deferDone) {
+			finished = true
+			return
+		}
+	}
+	a.finishRequest(ab, &finished)
+}
+
+func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
+	hc := a.hc
+	req := &a.req
+	a.deferred = false
+	a.deferAB = nil
 	hc.cancelReqCtx()
 	if ab != nil {
 		a.drainUnreadBody(req, ab)
@@ -554,7 +668,7 @@ func (a *asyncState) run() {
 			hc.asyncOutcome.Store(outcomeClose)
 			hc.asyncPhase.Store(asyncDone)
 			hc.releaseReadAhead()
-			finished = true
+			*finished = true
 			hc.workerActive.Add(-1)
 			_ = conn.Close()
 			return
@@ -564,7 +678,7 @@ func (a *asyncState) run() {
 			// may immediately borrow a fresh asyncState, and once workerActive
 			// drops to 0 a concurrent onClose may recycle hc into connPool.
 			needTimerWake := due != 0 && (hc.wakeArmedDue.Load() == 0 || hc.wakeArmedDue.Load() > due)
-			finished = true
+			*finished = true
 			hc.workerActive.Add(-1)
 			if needTimerWake {
 				_ = conn.Wake()
@@ -576,12 +690,12 @@ func (a *asyncState) run() {
 		hc.asyncOutcome.Store(outcomeKeepAlive)
 		hc.asyncPhase.Store(asyncDone)
 		hc.releaseReadAhead()
-		finished = true
+		*finished = true
 		hc.workerActive.Add(-1)
 		_ = conn.Wake()
 		return
 	}
-	a.completeSlow(hc, outcome, &finished)
+	a.completeSlow(hc, outcome, finished)
 }
 
 // runBatch executes a pipelined batch of bodyless HTTP/1.1 keep-alive requests
@@ -704,6 +818,9 @@ func (hc *httpConn) dispatchAsync() error {
 	a.window = gateWindow(hc.srv.ev.MaxOutboundBuffered)
 	a.handler = hc.srv.handler()
 	a.body = nil
+	a.ab = asyncBody{}
+	a.deferred = false
+	a.deferAB = nil
 	a.dec = nil
 	a.remaining = req.ContentLength
 	a.finished = false
@@ -716,11 +833,26 @@ func (hc *httpConn) dispatchAsync() error {
 	hc.stream = nil
 	switch {
 	case req.Chunked:
+		if !req.ExpectContinue {
+			if chunk := hc.conn.PeekChunk(); len(chunk) > 0 {
+				if out, consumed, ok := tryDecodeInlineChunked(chunk, a.smallBody, hc.maxBody); ok {
+					a.progressAt.Store(0)
+					a.smallBody = out
+					a.bodyView = out
+					_, _ = hc.conn.Discard(consumed)
+					a.remaining = 0
+					a.finished = true
+					a.hasSmallBody = true
+					a.consumed.Store(true)
+					break
+				}
+			}
+		}
 		a.consumed.Store(false)
 		a.progressAt.Store(0)
 		a.remaining = -1 // length unknown; the decoder finds the end
 		a.dec = &chunkStream{max: hc.maxBody, maxTrail: hc.lim.maxHeaderBytes, trailer: &req.Trailer}
-		a.body = newStreamBody(hc.conn, func() { _ = hc.conn.Wake() })
+		a.body = newStreamBody(hc.conn)
 		hc.stream = a
 		if !req.ExpectContinue {
 			a.progressAt.Store(time.Now().UnixNano())
@@ -769,7 +901,7 @@ func (hc *httpConn) dispatchAsync() error {
 	default:
 		a.consumed.Store(false)
 		a.progressAt.Store(0)
-		a.body = newStreamBody(hc.conn, func() { _ = hc.conn.Wake() })
+		a.body = newStreamBody(hc.conn)
 		hc.stream = a
 		if !req.ExpectContinue && int64(hc.conn.InboundBuffered()) < a.remaining {
 			// Still arriving: the body timeout counts from here. A body

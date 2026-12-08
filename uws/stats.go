@@ -46,7 +46,7 @@ type Stats struct {
 	BackpressureDrops uint64
 }
 
-const wsStatsStripes = 16
+const wsStatsStripes = 64
 
 type wsStatsStripe struct {
 	active            atomic.Int64
@@ -63,7 +63,9 @@ type wsStatsCollector struct {
 }
 
 func (sc *wsStatsCollector) stripeFor(c *Conn) *wsStatsStripe {
-	idx := (uintptr(unsafe.Pointer(c)) >> 6) & (wsStatsStripes - 1)
+	// Golden-ratio mixing spreads Conn pointers uniformly across all 64
+	// stripes regardless of the allocator's size-class alignment stride.
+	idx := (uint64(uintptr(unsafe.Pointer(c))) * 0x9e3779b97f4a7c15) >> 58
 	return &sc.stripes[idx]
 }
 

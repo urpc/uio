@@ -92,29 +92,46 @@ func TestTLSDirectSenderEdges(t *testing.T) {
 	if n, direct, err := ds.WritevDirect([][]byte{nil, nil}); !direct || err != nil || n != 0 {
 		t.Fatalf("WritevDirect(empty) = (%d, %v, %v)", n, direct, err)
 	}
-	// 4. Oversize WriteDirect (> 16 KiB) and oversize WritevDirect fall back (direct=false).
-	big := bytes.Repeat([]byte("Z"), 20<<10)
+	// 4. Multi-record WriteDirect and WritevDirect (<= directMaxPlaintext) succeed directly.
+	multi := bytes.Repeat([]byte("M"), 20<<10)
+	if n, direct, err := ds.WriteDirect(multi); !direct || err != nil || n != len(multi) {
+		t.Fatalf("multi-record WriteDirect = (%d, %v, %v)", n, direct, err)
+	}
+	vecMulti := [][]byte{[]byte("HDR:"), bytes.Repeat([]byte("V"), 24<<10)}
+	wantVecLen := len(vecMulti[0]) + len(vecMulti[1])
+	if n, direct, err := ds.WritevDirect(vecMulti); !direct || err != nil || n != wantVecLen {
+		t.Fatalf("multi-record WritevDirect = (%d, %v, %v)", n, direct, err)
+	}
+	// 5. Truly oversize WriteDirect (> directMaxPlaintext) and WritevDirect fall back (direct=false).
+	big := bytes.Repeat([]byte("Z"), directMaxPlaintext+4096)
 	if _, direct, err := ds.WriteDirect(big); direct || err != nil {
 		t.Fatalf("oversize WriteDirect = (direct=%v, err=%v), want (false, nil)", direct, err)
 	}
-	if _, direct, err := ds.WritevDirect([][]byte{big[:10<<10], big[10<<10:]}); direct || err != nil {
+	half := len(big) / 2
+	if _, direct, err := ds.WritevDirect([][]byte{big[:half], big[half:]}); direct || err != nil {
 		t.Fatalf("oversize WritevDirect = (direct=%v, err=%v), want (false, nil)", direct, err)
 	}
-	// 5. Off-turn WritevDirect with multiple small segments.
+	// 6. Off-turn WritevDirect with multiple small segments.
 	if n, direct, err := ds.WritevDirect([][]byte{[]byte("two"), []byte("!")}); !direct || err != nil || n != 4 {
 		t.Fatalf("WritevDirect(2) = (%d, %v, %v)", n, direct, err)
 	}
 
-	want := "direct-one-two!"
+	var wantBuf bytes.Buffer
+	wantBuf.WriteString("direct-one-")
+	wantBuf.Write(multi)
+	wantBuf.Write(vecMulti[0])
+	wantBuf.Write(vecMulti[1])
+	wantBuf.WriteString("two!")
+	want := wantBuf.Bytes()
 	buf := make([]byte, len(want))
 	if _, err := io.ReadFull(cli, buf); err != nil {
 		t.Fatal(err)
 	}
-	if string(buf) != want {
-		t.Fatalf("got %q, want %q", buf, want)
+	if !bytes.Equal(buf, want) {
+		t.Fatalf("received payload mismatch (len=%d)", len(buf))
 	}
 
-	// 6. CloseWrite half-close delivers clean EOF to peer.
+	// 7. CloseWrite half-close delivers clean EOF to peer.
 	if cw, ok := srvConn.(interface{ CloseWrite() error }); ok {
 		if err := cw.CloseWrite(); err != nil {
 			t.Fatalf("CloseWrite: %v", err)
@@ -212,4 +229,103 @@ func TestTLSWritevMultiRecordAndCorruptRecord(t *testing.T) {
 	}
 	_, _ = srvConn.Writev([][]byte{bytes.Repeat([]byte("L"), 20<<10)})
 	_ = srvConn.Close()
+}
+
+// TestTLSDirectSenderSmallOutboundLimit verifies that single-record and
+// multi-record WriteDirect / WritevDirect respect tight MaxOutboundBuffered
+// limits without wedging, and that ciphertext staged above a lower layer with
+// OutboundLimit() < 16640 slices and drains cleanly.
+func TestTLSDirectSenderSmallOutboundLimit(t *testing.T) {
+	srvCfg, cliCfg := testConfigs(t)
+
+	connCh := make(chan uio.Conn, 1)
+	closedCh := make(chan error, 1)
+	ev := &uio.Events{MaxOutboundBuffered: 24 << 10}
+	started := make(chan struct{})
+	ev.Hooks = uio.FuncHandler{Start: func(*uio.Events) { close(started) }}
+	ev.Handler = uio.FuncHandler{
+		Open:  func(c uio.Conn) { connCh <- c },
+		Close: func(_ uio.Conn, err error) { closedCh <- err },
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- ev.Serve() }()
+	<-started
+	t.Cleanup(func() {
+		_ = ev.Close(nil)
+		<-serveDone
+	})
+
+	ln, err := ev.Listen("127.0.0.1:0", uio.WithLayers(ServerLayer(LayerOptions{TLSConfig: srvCfg})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := tls.Dial("tcp", ln.Addr().String(), cliCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	_ = cli.SetDeadline(time.Now().Add(5 * time.Second))
+
+	srvConn := <-connCh
+	ds := writecontrol.DirectSenderOf(srvConn)
+	if ds == nil {
+		return // stdio backend has no DirectSender
+	}
+
+	// 1. Oversize write past MaxOutboundBuffered is rejected cleanly at entry.
+	if _, direct, err := ds.WriteDirect(bytes.Repeat([]byte("X"), 28<<10)); !direct || err != uio.ErrOutboundOverflow {
+		t.Fatalf("oversize WriteDirect = (direct=%v, err=%v), want (true, ErrOutboundOverflow)", direct, err)
+	}
+
+	// 2. Single-record (12 KiB) and multi-record (20 KiB) WriteDirect drain cleanly.
+	p0 := bytes.Repeat([]byte("R"), 12<<10)
+	if n, direct, err := ds.WriteDirect(p0); !direct || err != nil || n != len(p0) {
+		t.Fatalf("single-record WriteDirect = (%d, %v, %v)", n, direct, err)
+	}
+	got0 := make([]byte, len(p0))
+	if _, err := io.ReadFull(cli, got0); err != nil {
+		t.Fatalf("read p0: %v", err)
+	}
+	if !bytes.Equal(got0, p0) {
+		t.Fatal("p0 mismatch")
+	}
+
+	p1 := bytes.Repeat([]byte("S"), 20<<10)
+	if n, direct, err := ds.WriteDirect(p1); !direct || err != nil || n != len(p1) {
+		t.Fatalf("multi-record WriteDirect = (%d, %v, %v)", n, direct, err)
+	}
+	got1 := make([]byte, len(p1))
+	if _, err := io.ReadFull(cli, got1); err != nil {
+		t.Fatalf("read p1: %v", err)
+	}
+	if !bytes.Equal(got1, p1) {
+		t.Fatal("p1 mismatch")
+	}
+
+	// 3. Multi-record WritevDirect within limit drains cleanly after p1 cleared.
+	for deadline := time.Now().Add(time.Second); srvConn.OutboundBuffered() > 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	p2a := []byte("HEAD:")
+	p2b := bytes.Repeat([]byte("T"), 20<<10)
+	if n, direct, err := ds.WritevDirect([][]byte{p2a, p2b}); !direct || err != nil || n != len(p2a)+len(p2b) {
+		t.Fatalf("multi-record WritevDirect = (%d, %v, %v)", n, direct, err)
+	}
+	if err := srvConn.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	want2 := append(append([]byte(nil), p2a...), p2b...)
+	got2, err := io.ReadAll(cli)
+	if err != nil {
+		t.Fatalf("read p2: %v", err)
+	}
+	if !bytes.Equal(got2, want2) {
+		t.Fatalf("p2 mismatch: got %d bytes, want %d", len(got2), len(want2))
+	}
+	select {
+	case <-closedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server connection did not close cleanly")
+	}
 }

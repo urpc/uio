@@ -31,20 +31,83 @@ type headerKV struct {
 	value string
 }
 
+const (
+	hdrHasCL      uint8 = 1 << iota // Content-Length was Set or Add'ed
+	hdrHasTE                        // Transfer-Encoding was Set or Add'ed
+	hdrHasTrailer                   // Trailer or Trailer:* was Set or Add'ed
+	hdrDeleted                      // Del was called; presence bits may be stale
+)
+
 // Header is an ordered list of header fields with case-insensitive lookup. It
 // is reused across requests on a connection (reset clears it without freeing).
 // The zero value is ready to use.
 type Header struct {
-	kv []headerKV
+	kv    []headerKV
+	flags uint8
 }
 
-func (h *Header) reset() { h.kv = h.kv[:0] }
+func (h *Header) reset() {
+	h.kv = h.kv[:0]
+	h.flags = 0
+}
 
 // release empties the header and drops every entry's strings, which may view
 // a closed connection's buffers, so a recycled array holds nothing of it.
 func (h *Header) release() {
 	clear(h.kv[:cap(h.kv)])
 	h.kv = h.kv[:0]
+	h.flags = 0
+}
+
+func (h *Header) noteKey(key string) {
+	switch len(key) {
+	case 14:
+		if key == "Content-Length" {
+			h.flags |= hdrHasCL
+			return
+		}
+		h.noteKeySlow(key)
+	case 17:
+		if key == "Transfer-Encoding" {
+			h.flags |= hdrHasTE
+			return
+		}
+		h.noteKeySlow(key)
+	case 7:
+		if key == "Trailer" {
+			h.flags |= hdrHasTrailer
+			return
+		}
+		h.noteKeySlow(key)
+	default:
+		if len(key) > len(TrailerPrefix) && key[0] == 'T' {
+			h.noteKeySlow(key)
+		}
+	}
+}
+
+//go:noinline
+func (h *Header) noteKeySlow(key string) {
+	switch len(key) {
+	case 7:
+		if equalFoldStrLower(key, "trailer") {
+			h.flags |= hdrHasTrailer
+			return
+		}
+	case 14:
+		if equalFoldStrLower(key, "content-length") {
+			h.flags |= hdrHasCL
+			return
+		}
+	case 17:
+		if equalFoldStrLower(key, "transfer-encoding") {
+			h.flags |= hdrHasTE
+			return
+		}
+	}
+	if len(key) > len(TrailerPrefix) && key[0] == 'T' && key[:len(TrailerPrefix)] == TrailerPrefix {
+		h.flags |= hdrHasTrailer
+	}
 }
 
 // Len reports the number of header fields.
@@ -85,6 +148,7 @@ func (h *Header) Values(key string) []string {
 
 // Set replaces all values for key with one. No copy of key/value.
 func (h *Header) Set(key, value string) {
+	h.noteKey(key)
 	if len(h.kv) == 0 {
 		h.kv = append(h.kv, headerKV{key: key, value: value})
 		return
@@ -109,11 +173,13 @@ func (h *Header) Set(key, value string) {
 
 // Add appends a field. No copy of key/value.
 func (h *Header) Add(key, value string) {
+	h.noteKey(key)
 	h.kv = append(h.kv, headerKV{key: key, value: value})
 }
 
 // Del removes all fields for key (case-insensitive).
 func (h *Header) Del(key string) {
+	h.flags |= hdrDeleted
 	out := h.kv[:0]
 	for _, kv := range h.kv {
 		if !equalFoldStr(kv.key, key) {

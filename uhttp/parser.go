@@ -88,6 +88,20 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 			if consumed > lim.maxHeaderBytes {
 				return 0, false, ErrHeaderTooLarge
 			}
+			// Fast path for the common bodyless request without Connection,
+			// Expect, or Upgrade headers: avoid spilling 13 arguments to
+			// resolveFraming.
+			if teCount|clCount|expectCnt|connCnt == 0 && !hasUpgrade {
+				req.ContentLength = 0
+				if req.ProtoMinor == 1 {
+					if hostCount != 1 || hostEmpty {
+						return 0, false, ErrBadRequest
+					}
+				} else {
+					req.Close = true
+				}
+				return consumed, true, nil
+			}
 			if err := resolveFraming(req, hostCount, hostEmpty, teCount, teFirst, clCount, clFirst, expectCnt, expectVal, connCnt, connVal, hasUpgrade, upgradeVal); err != nil {
 				return 0, false, err
 			}
@@ -159,7 +173,7 @@ func tryParseHead(buf []byte, req *Request, lim limits) (consumed int, complete 
 		if len(value) > 0 && (value[0] == ' ' || value[0] == '\t' || value[len(value)-1] == ' ' || value[len(value)-1] == '\t') {
 			value = trimOWS(value)
 		}
-		if !validHeaderValue(value) {
+		if protoKey != 1 && !validHeaderValue(value) {
 			return 0, false, ErrBadRequest
 		}
 		count++

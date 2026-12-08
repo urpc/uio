@@ -74,10 +74,10 @@ type streamBody struct {
 	phase   streamPhase
 	pausing bool  // the turn found the window full and pauses reads; the reader takes it back
 	err     error // streamFailed's cause
-	pause   *readcontrol.Pause
-	// wake asks for a turn when the connection has no pause owner. Defensive:
+	pause *readcontrol.Pause
+	// conn asks for a turn when the connection has no pause owner. Defensive:
 	// every connection uhttp serves comes from its Events, which have one.
-	wake func()
+	conn uio.Conn
 }
 
 // bodyBlock is one block of a streamBody; see streamBody for who writes what.
@@ -89,8 +89,8 @@ type bodyBlock struct {
 
 var bodyBlocks = sync.Pool{New: func() any { return &bodyBlock{buf: make([]byte, bodyBlockSize)} }}
 
-func newStreamBody(conn uio.Conn, wake func()) *streamBody {
-	s := &streamBody{pause: readcontrol.NewPause(conn), wake: wake}
+func newStreamBody(conn uio.Conn) *streamBody {
+	s := &streamBody{pause: readcontrol.NewPause(conn), conn: conn}
 	s.cond.L = &s.mu
 	return s
 }
@@ -265,8 +265,8 @@ func (s *streamBody) Read(p []byte) (int, error) {
 	if resume {
 		if s.pause != nil {
 			_ = s.pause.Resume()
-		} else if s.wake != nil {
-			s.wake()
+		} else if s.conn != nil {
+			_ = s.conn.Wake()
 		}
 	}
 	return n, nil
@@ -346,6 +346,118 @@ func (b *asyncBody) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// WriteTo implements io.WriterTo so io.Copy and Request.SpliceTo stream
+// pooled body blocks directly into w without allocating a 32 KiB copy buffer
+// or performing an intermediate memcpy.
+func (b *asyncBody) WriteTo(w io.Writer) (int64, error) {
+	if b.send100 != nil {
+		b.once.Do(b.send100)
+	}
+	if b.done {
+		return 0, nil
+	}
+	if b.remaining == 0 {
+		b.done = true
+		b.src.retire()
+		if b.consumed != nil {
+			b.consumed.Store(true)
+		}
+		return 0, nil
+	}
+	s := b.src
+	var written int64
+	for {
+		s.mu.Lock()
+		for s.unread == 0 && s.phase == streamOpen {
+			s.cond.Wait()
+		}
+		if s.unread == 0 {
+			phase, err := s.phase, s.err
+			s.mu.Unlock()
+			if phase == streamFailed {
+				return written, err
+			}
+			if b.remaining < 0 {
+				b.done = true
+				b.src.retire()
+				if b.consumed != nil {
+					b.consumed.Store(true)
+				}
+			}
+			return written, nil
+		}
+		h := s.head
+		var drained *bodyBlock
+		for h.r == h.w { // drained blocks ahead of the data; never the tail while unread > 0
+			next := h.next
+			h.next = drained
+			drained = h
+			h = next
+		}
+		s.head = h
+		view := h.buf[h.r:h.w:h.w]
+		if b.remaining >= 0 && int64(len(view)) > b.remaining {
+			view = view[:b.remaining:b.remaining]
+		}
+		s.mu.Unlock()
+		putBodyBlocks(drained)
+
+		n, werr := w.Write(view)
+		if n < 0 {
+			n = 0
+		} else if n > len(view) {
+			n = len(view)
+		}
+		written += int64(n)
+
+		s.mu.Lock()
+		h.r += n
+		s.unread -= n
+		drained = nil
+		if h.r == h.w && h != s.tail {
+			s.head = h.next
+			h.next = nil
+			drained = h
+		}
+		resume := s.pausing && s.unread <= streamWindow/2
+		if resume {
+			s.pausing = false
+		}
+		s.mu.Unlock()
+		putBodyBlocks(drained)
+		if resume {
+			if s.pause != nil {
+				_ = s.pause.Resume()
+			} else if s.conn != nil {
+				_ = s.conn.Wake()
+			}
+		}
+
+		if b.remaining >= 0 {
+			b.remaining -= int64(n)
+			if b.remaining == 0 {
+				b.done = true
+				b.src.retire()
+				if b.consumed != nil {
+					b.consumed.Store(true)
+				}
+				if werr != nil {
+					return written, werr
+				}
+				return written, nil
+			}
+		}
+		if werr != nil {
+			return written, werr
+		}
+		if n < len(view) {
+			return written, io.ErrShortWrite
+		}
+	}
+}
+
+var _ io.WriterTo = (*asyncBody)(nil)
 
 // writeGate holds a handler's writes while the connection's output is over the
 // window — responseWindow, or a smaller MaxOutboundBuffered. The server's write

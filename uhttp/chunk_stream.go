@@ -178,6 +178,55 @@ func validChunkExt(ext []byte) bool {
 	return true
 }
 
+// tryDecodeInlineChunked decodes a complete, trailer-free chunked body already
+// buffered in src into dst[:0] without allocating a chunkStream or streamBody.
+// Any incomplete framing, trailer section, oversize body, or syntax error
+// returns ok=false so the caller falls back to chunkStream with identical
+// streaming and error semantics.
+func tryDecodeInlineChunked(src, dst []byte, maxBody int64) (out []byte, consumed int, ok bool) {
+	out = dst[:0]
+	off := 0
+	for {
+		rem := src[off:]
+		scanLen := min(len(rem), maxChunkLine+2)
+		i := bytes.Index(rem[:scanLen], crlf)
+		if i < 0 {
+			return nil, 0, false
+		}
+		raw := rem[:i]
+		name := raw
+		if ext := bytes.IndexByte(name, ';'); ext >= 0 {
+			if !validChunkExt(raw[ext+1:]) {
+				return nil, 0, false
+			}
+			name = name[:ext]
+		}
+		size, valid := parseHex(name)
+		if !valid {
+			return nil, 0, false
+		}
+		off += i + 2
+		if size == 0 {
+			if off+2 <= len(src) && src[off] == '\r' && src[off+1] == '\n' {
+				return out, off + 2, true
+			}
+			return nil, 0, false
+		}
+		if size > maxBody-int64(len(out)) || int64(len(out))+size > streamWindow {
+			return nil, 0, false
+		}
+		need := int(size)
+		if need+2 > len(src)-off {
+			return nil, 0, false
+		}
+		if src[off+need] != '\r' || src[off+need+1] != '\n' {
+			return nil, 0, false
+		}
+		out = append(out, src[off:off+need]...)
+		off += need + 2
+	}
+}
+
 // line returns the next CRLF-terminated line without its terminator, gathering
 // across inbound blocks when the first block does not hold it whole. ok is
 // false when more bytes are needed; a line longer than limit is ErrChunked.

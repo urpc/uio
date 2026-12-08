@@ -97,7 +97,7 @@ func (c *fakeChunkConn) flush() {
 // whether the body completed, its error, and the decoded bytes on completion.
 func runChunkStream(buf []byte, step, maxTrail int) (done bool, err error, decoded []byte) {
 	fc := &fakeChunkConn{}
-	body := newStreamBody(nil, nil)
+	body := newStreamBody(nil)
 	var trailer Header
 	dec := &chunkStream{max: 1 << 30, maxTrail: maxTrail, trailer: &trailer}
 	for off := 0; off < len(buf); off += step {

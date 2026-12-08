@@ -176,9 +176,11 @@ func (a *httpRWAdapter) WriteHeader(code int) {
 		// the headers added by this interim copy so any outer middleware headers
 		// remain intact for the final response.
 		baseLen := len(a.w.Header().kv)
+		baseFlags := a.w.Header().flags
 		a.copyHeaders()
 		a.w.WriteHeader(code)
 		a.w.Header().kv = a.w.Header().kv[:baseLen]
+		a.w.Header().flags = baseFlags
 		return
 	}
 	a.wroteHeader = true

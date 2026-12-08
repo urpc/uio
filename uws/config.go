@@ -43,12 +43,15 @@ type connConfig struct {
 	shortSendLimit  int
 	shortSendDirect int
 	shortReadLimit  int
+	shortFramesMax  int
 	maxOutbound     int // MaxOutboundBuffered
 	batchBlockSize  int
 	// maxFramesPerDataEvent bounds the frames one read round consumes: at
 	// least minFramesPerDataEvent and always enough for one full read of the
 	// configured buffer, so a chunk of tiny frames never leaves a backlog.
 	maxFramesPerDataEvent int
+	frameBudget           int32
+	fastSendBase          bool
 	closeTimeout          time.Duration
 	handshakeTimeout      time.Duration
 
@@ -108,13 +111,26 @@ func newServerConnConfig(opts Options, checkOrigin func(*http.Request) bool, aut
 // none of the paths, since it masks what it sends and reads frames unmasked,
 // so every limit is -1 there.
 func (config *connConfig) settleShortLimits() {
+	budget := int32(minFramesPerDataEvent)
+	if config.maxFramesPerDataEvent > 0 {
+		budget = int32(config.maxFramesPerDataEvent)
+	}
+	config.frameBudget = budget
 	if config.client {
-		config.shortSendLimit, config.shortSendDirect, config.shortReadLimit = -1, -1, -1
+		config.shortSendLimit, config.shortSendDirect, config.shortReadLimit, config.shortFramesMax = -1, -1, -1, -1
+		config.fastSendBase = false
 		return
 	}
 	config.shortSendLimit = config.withinMessageLimits(bufferedPayloadLimit(config.writeBufferedThreshold, 125))
 	config.shortSendDirect = config.withinMessageLimits(bufferedPayloadLimit(config.writeBufferedThreshold, 0xFFFF))
 	config.shortReadLimit = config.withinMessageLimits(125)
+	config.shortFramesMax = min(config.shortReadLimit, frame.VectorUnmaskMin-1)
+	_, asLayer := config.handler.(layerSink)
+	config.fastSendBase = config.heartbeatInterval <= 0 &&
+		config.shortSendLimit >= 125 &&
+		config.writeBufferedThreshold > 127 &&
+		config.maxOutbound <= 0 &&
+		!asLayer
 }
 
 // bufferedPayloadLimit is the largest unmasked payload of at most maxPayload

@@ -98,6 +98,15 @@ func (t *transport) Write(p []byte) (int, error) {
 		return 0, errClosed
 	}
 	c.outMu.Lock()
+	// While multi-record OnWriteDirect/OnWritevDirect is staging records into
+	// directBuf, route EVERY transport.Write (including on-turn TLS alerts or
+	// KeyUpdate replies) into directBuf under outMu so AEAD sequence order on
+	// the wire is never inverted.
+	if c.directBuf != nil {
+		_, _ = c.directBuf.Write(p)
+		c.outMu.Unlock()
+		return len(p), nil
+	}
 	if len(c.outPending) > 0 {
 		if err := c.flushOutPendingLocked(); err != nil {
 			c.outMu.Unlock()
@@ -127,9 +136,11 @@ func (t *transport) Write(p []byte) (int, error) {
 			}
 			if err != nil {
 				if errors.Is(err, uio.ErrOutboundOverflow) {
-					c.outPending = append(c.outPending, p[n:]...)
-					c.outHeld.Store(int64(len(c.outPending)))
+					werr := c.writeLowerOrStageLocked(p[n:])
 					c.outMu.Unlock()
+					if werr != nil {
+						return 0, werr
+					}
 					return len(p), nil
 				}
 				c.outMu.Unlock()
@@ -139,18 +150,11 @@ func (t *transport) Write(p []byte) (int, error) {
 			return len(p), nil
 		}
 	}
-	n, err = c.ctx.Lower().Write(p)
+	err = c.writeLowerOrStageLocked(p)
+	c.outMu.Unlock()
 	if err != nil {
-		if errors.Is(err, uio.ErrOutboundOverflow) {
-			c.outPending = append(c.outPending, p[n:]...)
-			c.outHeld.Store(int64(len(c.outPending)))
-			c.outMu.Unlock()
-			return len(p), nil
-		}
-		c.outMu.Unlock()
 		return 0, err
 	}
-	c.outMu.Unlock()
 	return len(p), nil
 }
 

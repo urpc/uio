@@ -71,10 +71,10 @@ type conn struct {
 	lowerEnded      bool        // turn-owned: the stream below ended; read below reports io.EOF
 
 	// writeMu serializes OnWrite, OnWritev, and OnWriteDirect so multi-record
-	// writes cannot interleave with concurrent writers. The direct* fields
-	// below are touched only by opt-in off-turn OnWriteDirect under writeMu
-	// (and transport.Write when !c.inOwnTurn()) so OnBytesWritten runs after
-	// writeMu and layerNode.leave have both released.
+	// writes cannot interleave with concurrent writers. The directDst/Claimed/
+	// Written/Overflow fields are touched only by opt-in off-turn OnWriteDirect
+	// under writeMu (and transport.Write when !c.inOwnTurn()) so OnBytesWritten
+	// runs after writeMu and layerNode.leave have both released.
 	writeMu        sync.Mutex
 	turnCheck      interface{ DeferTurnFlush() bool }
 	directDst      writecontrol.DirectSocket
@@ -82,11 +82,17 @@ type conn struct {
 	directWritten  int
 	directOverflow bool
 
-	// outMu and outPending stage encrypted TLS records when a windowed lower
+	// outMu guards outPending and directBuf (lock order: writeMu -> tls.out ->
+	// outMu). outPending stages encrypted TLS records when a windowed lower
 	// layer (such as ukcp) transiently returns uio.ErrOutboundOverflow, keeping
 	// crypto/tls AEAD sequence numbers intact instead of poisoning c.tls.out.
+	// When directBuf is non-nil during multi-record OnWriteDirect/OnWritevDirect,
+	// ALL transport.Write calls (including on-turn alerts/KeyUpdate replies)
+	// append into directBuf under outMu so ciphertext records stay strictly
+	// ordered on the wire.
 	outMu      sync.Mutex
 	outPending []byte
+	directBuf  *uio.Buffer
 	outHeld    atomic.Int64
 }
 
@@ -341,9 +347,22 @@ func (c *conn) flushOutPending() error {
 	return c.flushOutPendingLocked()
 }
 
+// lowerWriteChunkCap bounds each Lower().Write call so ciphertext staged in
+// outPending always fits below a tight MaxOutboundBuffered limit rather than
+// hitting ErrOutboundOverflow forever.
+func (c *conn) lowerWriteChunkCap() int {
+	chunkCap := readBufferSize + 256
+	if limit := writecontrol.ControlOf(c.ctx.Lower()).OutboundLimit(); limit > 0 && limit < chunkCap {
+		chunkCap = limit
+	}
+	return chunkCap
+}
+
 func (c *conn) flushOutPendingLocked() error {
+	chunkCap := c.lowerWriteChunkCap()
 	for len(c.outPending) > 0 {
-		n, err := c.ctx.Lower().Write(c.outPending)
+		chunk := c.outPending[:min(len(c.outPending), chunkCap)]
+		n, err := c.ctx.Lower().Write(chunk)
 		if n > 0 {
 			n = copy(c.outPending, c.outPending[n:])
 			c.outPending = c.outPending[:n]
@@ -362,6 +381,72 @@ func (c *conn) flushOutPendingLocked() error {
 		c.outPending = nil
 	}
 	return nil
+}
+
+// writeLowerOrStageLocked writes ciphertext to the lower connection in
+// record-sized slices, staging any tail into outPending on ErrOutboundOverflow
+// so crypto/tls AEAD sequence numbers stay intact. Caller holds outMu.
+func (c *conn) writeLowerOrStageLocked(data []byte) error {
+	chunkCap := c.lowerWriteChunkCap()
+	for len(data) > 0 {
+		chunk := data[:min(len(data), chunkCap)]
+		n, err := c.ctx.Lower().Write(chunk)
+		data = data[n:]
+		if err != nil {
+			if errors.Is(err, uio.ErrOutboundOverflow) {
+				c.outPending = append(c.outPending, data...)
+				c.outHeld.Store(int64(len(c.outPending)))
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// flushDirectBuf detaches directBuf under outMu and sends all coalesced
+// multi-record ciphertext straight to dst in a single syscall, falling back to
+// Lower().Write / outPending when the socket queue is busy or bounded below
+// len(data). Because transport.Write routes every record (including on-turn
+// alerts/KeyUpdate replies) into directBuf under outMu while it is installed,
+// AEAD record ordering is strictly preserved. Caller holds writeMu and !inOwnTurn().
+func (c *conn) flushDirectBuf(dst writecontrol.DirectSocket, stage *uio.Buffer) error {
+	c.outMu.Lock()
+	defer c.outMu.Unlock()
+	c.directBuf = nil
+	data := stage.Bytes()
+	if len(data) == 0 {
+		return nil
+	}
+	if c.isGone() {
+		return errClosed
+	}
+	if len(c.outPending) > 0 {
+		if err := c.flushOutPendingLocked(); err != nil {
+			return err
+		}
+		if len(c.outPending) > 0 {
+			c.outPending = append(c.outPending, data...)
+			c.outHeld.Store(int64(len(c.outPending)))
+			return nil
+		}
+	}
+	wn, written, direct, claimed, werr := dst.WriteDirectNoReport(data)
+	if direct {
+		if claimed {
+			c.directClaimed = true
+			c.directWritten = written
+			c.directOverflow = werr != nil && errors.Is(werr, io.ErrShortWrite)
+		}
+		if werr != nil {
+			if errors.Is(werr, uio.ErrOutboundOverflow) {
+				return c.writeLowerOrStageLocked(data[wn:])
+			}
+			return werr
+		}
+		return nil
+	}
+	return c.writeLowerOrStageLocked(data)
 }
 
 // OnWrite encrypts what the layer above writes, from any goroutine.
@@ -409,6 +494,12 @@ func (c *conn) OnWritev(_ uio.LayerContext, vec [][]byte) (int, error) {
 			return 0, uio.ErrOutboundOverflow
 		}
 	}
+	return writevEngine(engine, vec, totalSize)
+}
+
+// writevEngine feeds vec to engine while coalescing small leading segments
+// into at most one 16 KiB TLS record and writing >= 16 KiB segments zero-copy.
+func writevEngine(engine *stdtls.Conn, vec [][]byte, totalSize int) (int, error) {
 	var (
 		buf   *uio.Buffer
 		dst   []byte
@@ -458,33 +549,63 @@ done:
 	return total, werr
 }
 
+// directMaxPlaintext caps multi-record coalesced direct sends so writeMu is
+// held for at most a few records (~68 KiB = 64 KiB body block + HTTP headers)
+// while avoiding per-record queue clones and write-turn wakeups on large TLS
+// responses.
+const directMaxPlaintext = 64<<10 + 4<<10
+
 // OnWriteDirect implements writecontrol.DirectLayerWriter for opt-in off-turn
-// single-record writes (<= 16 KiB): encrypts under writeMu and sends straight
-// to dst without running OnBytesWritten yet, returning the pending report so
-// layerNode calls leave() before FinishDirectReport.
+// direct writes (<= directMaxPlaintext): single-record writes (<= 16 KiB) send
+// straight from crypto/tls's buffer without staging; multi-record writes stage
+// ciphertext into one pooled buffer and flush in a single syscall. OnBytesWritten
+// is deferred so layerNode calls leave() before FinishDirectReport.
 func (c *conn) OnWriteDirect(p []byte, dst writecontrol.DirectSocket) (n int, written int, direct bool, claimed bool, overflow bool, err error) {
-	if dst == nil || c.turnCheck == nil || c.inOwnTurn() || len(p) > readBufferSize {
+	if dst == nil || c.turnCheck == nil || c.inOwnTurn() || len(p) > directMaxPlaintext {
 		return 0, 0, false, false, false, nil
 	}
 	engine, err := c.engine()
 	if err != nil {
 		return 0, 0, true, false, false, err
 	}
+	var stage *uio.Buffer
+	if len(p) > readBufferSize {
+		stage = uio.AcquireBuffer(len(p) + (len(p)/readBufferSize+2)*64)
+	}
 	c.writeMu.Lock()
 	if c.outHeld.Load() > 0 {
 		c.writeMu.Unlock()
+		if stage != nil {
+			uio.ReleaseBuffer(stage)
+		}
 		return 0, 0, false, false, false, nil
 	}
-	c.directDst = dst
+	if stage != nil {
+		c.outMu.Lock()
+		c.directBuf = stage
+		c.outMu.Unlock()
+	} else {
+		c.directDst = dst
+	}
 	c.directClaimed = false
 	c.directWritten = 0
 	c.directOverflow = false
 	panicked := true
 	defer func() {
 		c.directDst = nil
+		if stage != nil {
+			c.outMu.Lock()
+			if c.directBuf == stage {
+				c.directBuf = nil
+			}
+			c.outMu.Unlock()
+		}
 		cl, wr, ov := c.directClaimed, c.directWritten, c.directOverflow
 		c.directClaimed, c.directWritten, c.directOverflow = false, 0, false
 		c.writeMu.Unlock()
+		if stage != nil {
+			uio.ReleaseBuffer(stage)
+		}
 		if panicked {
 			if cl {
 				dst.FinishDirectReport(wr, ov)
@@ -494,14 +615,23 @@ func (c *conn) OnWriteDirect(p []byte, dst writecontrol.DirectSocket) (n int, wr
 		claimed, written, overflow = cl, wr, ov
 	}()
 	n, err = engine.Write(p)
+	if stage != nil {
+		if ferr := c.flushDirectBuf(dst, stage); ferr != nil {
+			if err == nil {
+				err = ferr
+			}
+			n = 0
+		}
+	}
 	panicked = false
 	return n, 0, true, false, false, err
 }
 
-// OnWritevDirect coalesces a small vectored write (<= 16 KiB) into a single
-// TLS record and delegates to OnWriteDirect. Larger vectors fall back to
-// regular OnWritev so writeOwnerFlag is never held across multi-record writes.
-func (c *conn) OnWritevDirect(vec [][]byte, dst writecontrol.DirectSocket) (int, int, bool, bool, bool, error) {
+// OnWritevDirect coalesces vectored writes up to directMaxPlaintext: single-record
+// vectors (<= 16 KiB) pack into one plaintext record; larger vectors up to
+// directMaxPlaintext stream through writevEngine into one pooled ciphertext buffer
+// and flush in a single direct syscall.
+func (c *conn) OnWritevDirect(vec [][]byte, dst writecontrol.DirectSocket) (n int, written int, direct bool, claimed bool, overflow bool, err error) {
 	if dst == nil || c.turnCheck == nil || c.inOwnTurn() {
 		return 0, 0, false, false, false, nil
 	}
@@ -511,20 +641,67 @@ func (c *conn) OnWritevDirect(vec [][]byte, dst writecontrol.DirectSocket) (int,
 	total := 0
 	for _, seg := range vec {
 		total += len(seg)
-		if total > readBufferSize {
+		if total > directMaxPlaintext {
 			return 0, 0, false, false, false, nil
 		}
 	}
 	if total == 0 {
 		return 0, 0, true, false, false, nil
 	}
-	buf := uio.AcquireBuffer(total)
-	defer uio.ReleaseBuffer(buf)
-	joined := buf.AvailableBuffer()[:0]
-	for _, seg := range vec {
-		joined = append(joined, seg...)
+	if total <= readBufferSize {
+		buf := uio.AcquireBuffer(total)
+		defer uio.ReleaseBuffer(buf)
+		joined := buf.AvailableBuffer()[:0]
+		for _, seg := range vec {
+			joined = append(joined, seg...)
+		}
+		return c.OnWriteDirect(joined, dst)
 	}
-	return c.OnWriteDirect(joined, dst)
+	engine, err := c.engine()
+	if err != nil {
+		return 0, 0, true, false, false, err
+	}
+	stage := uio.AcquireBuffer(total + (total/readBufferSize+2)*64)
+	c.writeMu.Lock()
+	if c.outHeld.Load() > 0 {
+		c.writeMu.Unlock()
+		uio.ReleaseBuffer(stage)
+		return 0, 0, false, false, false, nil
+	}
+	c.outMu.Lock()
+	c.directBuf = stage
+	c.outMu.Unlock()
+	c.directClaimed = false
+	c.directWritten = 0
+	c.directOverflow = false
+	panicked := true
+	defer func() {
+		c.outMu.Lock()
+		if c.directBuf == stage {
+			c.directBuf = nil
+		}
+		c.outMu.Unlock()
+		cl, wr, ov := c.directClaimed, c.directWritten, c.directOverflow
+		c.directClaimed, c.directWritten, c.directOverflow = false, 0, false
+		c.writeMu.Unlock()
+		uio.ReleaseBuffer(stage)
+		if panicked {
+			if cl {
+				dst.FinishDirectReport(wr, ov)
+			}
+			return
+		}
+		claimed, written, overflow = cl, wr, ov
+	}()
+	n, err = writevEngine(engine, vec, total)
+	if ferr := c.flushDirectBuf(dst, stage); ferr != nil {
+		if err == nil {
+			err = ferr
+		}
+		n = 0
+	}
+	panicked = false
+	return n, 0, true, false, false, err
 }
 
 // OnClosing sends the peer close_notify, once what was accepted has left, as
