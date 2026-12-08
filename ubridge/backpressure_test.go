@@ -740,3 +740,71 @@ func TestBridgeUnsupportedCloseWriteKeepsReverseAndClosesOnEnd(t *testing.T) {
 		t.Fatalf("Pair with closed conn = %v, want ErrPeerGone", err)
 	}
 }
+
+// TestBridgePairResumesLegPausedBeforeWatchInstalled pins the race where a
+// leg's OnRead sees the published pair before Pair installs writecontrol.Watch,
+// pauses on its partner's already-full outbound queue (e.g. pre-written
+// detached bytes), and the partner drains to empty before Watch is registered.
+func TestBridgePairResumesLegPausedBeforeWatchInstalled(t *testing.T) {
+	const high = 1024
+	dst := newBridgeOwnedConn(nil)
+	dst.queue.Store(2 * high) // pre-filled outbound queue (e.g. detached handshake tail)
+	br := &Bridge{InboundLimit: high}
+
+	buffered := make(chan struct{}, 1)
+	paused := make(chan struct{}, 1)
+	delivered := make(chan struct{}, 1)
+	var bufferedOnce, announced, done bool
+
+	ev := &uio.Events{
+		Pollers:            1,
+		ReadBufferSize:     high,
+		MaxInboundBuffered: 4 * high,
+		AllowHalfOpen:      true,
+		Handler: uio.FuncHandler{
+			Read: func(c uio.Conn) error {
+				if err := br.OnRead(c); err != nil {
+					return err
+				}
+				if c.InboundBuffered() >= high && !bufferedOnce {
+					bufferedOnce = true
+					buffered <- struct{}{}
+				}
+				if c.ReadPaused() && !announced {
+					announced = true
+					paused <- struct{}{}
+				}
+				if dst.writtenBytes.Load() >= high && !done {
+					done = true
+					delivered <- struct{}{}
+				}
+				return nil
+			},
+			Close: br.OnClose,
+		},
+	}
+
+	client, src := bridgeServeConn(t, ev)
+	// Buffer >= high bytes on src before Pair runs so src's OnRead will pause
+	// on dst's full queue.
+	if _, err := client.Write(bytes.Repeat([]byte("x"), high)); err != nil {
+		t.Fatal(err)
+	}
+	bridgeAwait(t, buffered, "src buffered >= high before Pair")
+
+	hook := func() {
+		// Trigger OnRead on src after Pair published sa.pairs, before Watch is installed.
+		_ = src.Wake()
+		bridgeAwait(t, paused, "src paused on full dst before Watch installed")
+		// Simulate dst draining completely before Pair installs writecontrol.Watch.
+		dst.queue.Store(0)
+		dst.autoDrain.Store(true)
+	}
+	testHookPairBeforeWatch.Store(&hook)
+	t.Cleanup(func() { testHookPairBeforeWatch.Store(nil) })
+
+	if err := br.Pair(src, dst); err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	bridgeAwait(t, delivered, "src resumed and forwarded after pre-Watch drain")
+}

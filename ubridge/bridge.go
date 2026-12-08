@@ -38,6 +38,10 @@ const pairShards = 64
 
 var pairHashSeed = maphash.MakeSeed()
 
+// testHookPairBeforeWatch runs inside Pair after the pair is published in
+// b.shards and before writecontrol.Watch is installed; nil outside tests.
+var testHookPairBeforeWatch atomic.Pointer[func()]
+
 // pairShard holds a slice of the bridge's live leg table on its own cache line,
 // avoiding a single global mutex across every leg's OnRead and OnClose.
 type pairShard struct {
@@ -304,13 +308,24 @@ func (b *Bridge) Pair(a, c uio.Conn) error {
 		return ErrPeerGone
 	}
 	b.totalPaired.Add(1)
-	if b.OnPair != nil {
-		b.OnPair(a, c)
+	if hook := testHookPairBeforeWatch.Load(); hook != nil {
+		(*hook)()
 	}
 	// Watch callbacks capture the partner leg directly: zero map lookup and
 	// zero mutex on the write-progress hot path.
 	writecontrol.Watch(a, func(int) { b.resumeLeg(a, &p.b) })
 	writecontrol.Watch(c, func(int) { b.resumeLeg(c, &p.a) })
+	// A leg's OnRead may have seen the pair right after publication above,
+	// paused on its partner's full queue, and missed a drain that completed
+	// before Watch was installed. Re-check both destinations now that Watch
+	// is live.
+	if !p.closed.Load() {
+		b.resumeLeg(a, &p.b)
+		b.resumeLeg(c, &p.a)
+	}
+	if b.OnPair != nil {
+		b.OnPair(a, c)
+	}
 	relay.EnableSplicePair(a, c)
 	// Bytes either leg received before the pairing wait for a turn.
 	_ = a.Wake()

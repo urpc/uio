@@ -333,19 +333,25 @@ func parseURI(raw []byte, method string) URI {
 		i := bytes.Index(raw, schemeSep)
 		u.Scheme = raw[:i]
 		rest := raw[i+3:]
-		if j := bytes.IndexByte(rest, '/'); j >= 0 {
+		q := bytes.IndexByte(rest, '?')
+		j := bytes.IndexByte(rest, '/')
+		if j >= 0 && (q < 0 || j < q) {
 			u.Host = rest[:j]
 			path := rest[j:]
-			if q := bytes.IndexByte(path, '?'); q >= 0 {
-				u.Path, u.RawQuery = path[:q], path[q+1:]
+			if pq := bytes.IndexByte(path, '?'); pq >= 0 {
+				u.Path, u.RawQuery = path[:pq], path[pq+1:]
 			} else {
 				u.Path = path
 			}
+		} else if q >= 0 {
+			u.Host = rest[:q]
+			u.Path = slashPath
+			u.RawQuery = rest[q+1:]
 		} else {
 			u.Host = rest
 			u.Path = slashPath
 		}
-	case len(raw) > 0 && raw[0] == '*':
+	case len(raw) == 1 && raw[0] == '*':
 		u.Path = raw // asterisk-form (OPTIONS *)
 	default:
 		if q := bytes.IndexByte(raw, '?'); q >= 0 {

@@ -1042,6 +1042,8 @@ func FuzzServeMux(f *testing.F) {
 		{MethodGet, "relative/path"},
 		{MethodPost, "//evil.com?next=1"},
 		{MethodOptions, "*"},
+		{"0", "*/.?"},
+		{MethodGet, "http://example.com?a=1/b"},
 		{MethodConnect, "example.com:443"},
 		{"CUSTOM", "/any/hello"},
 	}
