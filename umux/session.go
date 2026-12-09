@@ -117,6 +117,14 @@ type Session struct {
 	// wakeQ holds streams that asked for an empty read turn, so a turn does
 	// not scan the whole table.
 	wakeQ []*Stream
+
+	// partialHdr / partialBuf incrementally assemble a frame whose total wire
+	// size exceeds what is currently buffered on the transport (e.g. when a
+	// lower layer's StagingBound such as utls 64 KiB is smaller than MaxFrame
+	// or MaxMetadata, preventing upper/lower circular-wait deadlock). Turn-only.
+	partialHdr    frameHeader
+	partialBuf    []byte
+	partialActive bool
 }
 
 func newSession(conn uio.Conn, cfg Config, client bool) *Session {
@@ -373,7 +381,7 @@ func (s *Session) onRead(c uio.Conn) error {
 		return nil
 	}
 	for {
-		fr, ok, err := readFrame(c, s.cfg.WindowSize, s.cfg.MaxMetadata)
+		fr, ok, err := s.readFrame(c)
 		if err != nil {
 			_ = c.Abort(err)
 			return err
@@ -454,7 +462,26 @@ type frame struct {
 	consumed bool
 }
 
-func readFrame(c uio.Conn, maxFrame, maxMeta int) (frame, bool, error) {
+func (s *Session) readFrame(c uio.Conn) (frame, bool, error) {
+	if s.partialActive {
+		for len(s.partialBuf) < int(s.partialHdr.length) {
+			chunk := c.PeekChunk()
+			if len(chunk) == 0 {
+				return frame{}, false, nil
+			}
+			take := min(int(s.partialHdr.length)-len(s.partialBuf), len(chunk))
+			s.partialBuf = append(s.partialBuf, chunk[:take]...)
+			if _, err := c.Discard(take); err != nil {
+				return frame{}, false, err
+			}
+		}
+		h := s.partialHdr
+		payload := s.partialBuf
+		s.partialActive = false
+		s.partialBuf = nil
+		return frame{hdr: h, payload: payload, total: headerSize + int(h.length), consumed: true}, true, nil
+	}
+
 	var hb [headerSize]byte
 	got := c.Peek(hb[:])
 	if len(got) < headerSize {
@@ -464,7 +491,7 @@ func readFrame(c uio.Conn, maxFrame, maxMeta int) (frame, bool, error) {
 	if err != nil {
 		return frame{}, false, err
 	}
-	if err := validateFrame(h, uint32(maxFrame), uint32(maxMeta)); err != nil {
+	if err := validateFrame(h, uint32(s.cfg.WindowSize), uint32(s.cfg.MaxMetadata)); err != nil {
 		return frame{}, false, err
 	}
 	total := headerSize
@@ -472,7 +499,33 @@ func readFrame(c uio.Conn, maxFrame, maxMeta int) (frame, bool, error) {
 		total += int(h.length)
 	}
 	if c.InboundBuffered() < total {
-		return frame{}, false, nil
+		if h.typ != typeData && h.typ != typeSynMetadata {
+			return frame{}, false, nil
+		}
+		// Incrementally consume partial data/metadata frames from c so a lower
+		// layer staging bound (e.g. utls 64 KiB) or tight MaxInboundBuffered
+		// smaller than total never deadlocks waiting for upper consumption.
+		if _, err := c.Discard(headerSize); err != nil {
+			return frame{}, false, err
+		}
+		s.partialHdr = h
+		s.partialBuf = nil
+		s.partialActive = true
+		for len(s.partialBuf) < int(h.length) {
+			chunk := c.PeekChunk()
+			if len(chunk) == 0 {
+				return frame{}, false, nil
+			}
+			take := min(int(h.length)-len(s.partialBuf), len(chunk))
+			s.partialBuf = append(s.partialBuf, chunk[:take]...)
+			if _, err := c.Discard(take); err != nil {
+				return frame{}, false, err
+			}
+		}
+		payload := s.partialBuf
+		s.partialActive = false
+		s.partialBuf = nil
+		return frame{hdr: h, payload: payload, total: total, consumed: true}, true, nil
 	}
 	if (h.typ != typeData && h.typ != typeSynMetadata) || h.length == 0 {
 		return frame{hdr: h, total: total}, true, nil

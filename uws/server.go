@@ -231,7 +231,7 @@ func (s *Server) onOpen(raw uio.Conn) {
 	if conn, ok := raw.Userdata().(*Conn); ok && conn != nil {
 		if state := conn.handshake.Load(); state != nil && state.upgrade != nil {
 			conn.setRaw(raw)
-			_ = s.openHTTPConnection(conn, state)
+			_ = s.openHTTPConnection(conn, state, true)
 			return
 		}
 	}

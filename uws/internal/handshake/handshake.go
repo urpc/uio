@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"net/url"
 	"strings"
@@ -164,6 +165,129 @@ func ValidateServerRequest(req *http.Request, options ServerOptions) (Request, e
 	}, nil
 }
 
+// ValidateServerHeaders validates an already-parsed HTTP/1.1 WebSocket upgrade
+// request directly from its header sequence without re-parsing raw wire bytes
+// or allocating a net/http.Request.
+func ValidateServerHeaders(method string, protoMajor, protoMinor int, hasBody bool, headers iter.Seq2[[]byte, []byte]) (Request, error) {
+	if method != http.MethodGet || protoMajor != 1 || protoMinor != 1 {
+		return Request{}, ErrNotUpgrade
+	}
+	var (
+		upgradeOK    bool
+		connectionOK bool
+		versionCount int
+		versionOK    bool
+		keyCount     int
+		keyInvalid   bool
+		key          string
+		hasExpect    bool
+		hasTE        bool
+		rawProtocols []string
+		extensions   []string
+	)
+	for name, val := range headers {
+		switch len(name) {
+		case 6:
+			if fastEqualFoldASCII(name, "expect") && len(fastTrimOWS(val)) > 0 {
+				hasExpect = true
+			}
+		case 7:
+			if fastEqualFoldASCII(name, "upgrade") && bytesHasToken(val, "websocket") {
+				upgradeOK = true
+			}
+		case 10:
+			if fastEqualFoldASCII(name, "connection") && bytesHasToken(val, "upgrade") {
+				connectionOK = true
+			}
+		case 17:
+			if fastEqualFoldASCII(name, "sec-websocket-key") {
+				keyCount++
+				if keyCount == 1 {
+					trimmed := fastTrimOWS(val)
+					if bytesHasCTL(trimmed) {
+						keyInvalid = true
+					} else {
+						key = string(trimmed)
+					}
+				}
+			} else if fastEqualFoldASCII(name, "transfer-encoding") && len(fastTrimOWS(val)) > 0 {
+				hasTE = true
+			}
+		case 21:
+			if fastEqualFoldASCII(name, "sec-websocket-version") {
+				versionCount++
+				trimmed := fastTrimOWS(val)
+				versionOK = len(trimmed) == 2 && trimmed[0] == '1' && trimmed[1] == '3'
+			}
+		case 22:
+			if fastEqualFoldASCII(name, "sec-websocket-protocol") {
+				rawProtocols = append(rawProtocols, string(val))
+			}
+		case 24:
+			if fastEqualFoldASCII(name, "sec-websocket-extensions") {
+				extensions = append(extensions, string(val))
+			}
+		}
+	}
+	if !upgradeOK || !connectionOK || versionCount != 1 || !versionOK {
+		return Request{}, ErrNotUpgrade
+	}
+	if keyCount != 1 || keyInvalid || !validKey(key) {
+		return Request{}, ErrBadRequest
+	}
+	if hasBody || hasExpect || hasTE {
+		return Request{}, ErrBadRequest
+	}
+	protocols, err := parseTokens(rawProtocols)
+	if err != nil {
+		return Request{}, err
+	}
+	return Request{
+		Key:          key,
+		Subprotocols: protocols,
+		Extensions:   extensions,
+	}, nil
+}
+
+// ValidHeaderField reports whether name is a valid HTTP header token and value
+// contains no ASCII control characters (RFC 9110 §5.5: HTAB is allowed, CTLs
+// 0x00-0x08, 0x0a-0x1f, and 0x7f are rejected to prevent response splitting).
+func ValidHeaderField(name, value string) bool {
+	if !validToken(name) {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; c != '\t' && (c < 0x20 || c == 0x7f) {
+			return false
+		}
+	}
+	return true
+}
+
+func bytesHasCTL(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func bytesHasToken(val []byte, want string) bool {
+	for len(val) > 0 {
+		var part []byte
+		if idx := bytes.IndexByte(val, ','); idx >= 0 {
+			part, val = val[:idx], val[idx+1:]
+		} else {
+			part, val = val, nil
+		}
+		if fastEqualFoldASCII(fastTrimOWS(part), want) {
+			return true
+		}
+	}
+	return false
+}
+
 // BuildServerResponse allocates and returns an RFC 6455 upgrade response.
 func BuildServerResponse(req Request, selectedSubprotocol string, extensions string) []byte {
 	return AppendServerResponse(make([]byte, 0, ServerResponseSize(selectedSubprotocol, extensions)), req, selectedSubprotocol, extensions)
@@ -189,6 +313,45 @@ func ServerResponseSize(selectedSubprotocol, extensions string) int {
 		size += len("Sec-WebSocket-Extensions: ") + len(extensions) + len("\r\n")
 	}
 	return size
+}
+
+// ServerResponseSizeWithHeaders returns the exact number of bytes appended by
+// AppendServerResponseWithHeaders.
+func ServerResponseSizeWithHeaders(selectedSubprotocol, extensions string, extraHeaders [][2]string) int {
+	size := ServerResponseSize(selectedSubprotocol, extensions)
+	for _, kv := range extraHeaders {
+		size += len(kv[0]) + len(": ") + len(kv[1]) + len("\r\n")
+	}
+	return size
+}
+
+// AppendServerResponseWithHeaders appends an RFC 6455 upgrade response to dst,
+// including any caller-supplied extra response headers before the terminating
+// blank line.
+func AppendServerResponseWithHeaders(dst []byte, req Request, selectedSubprotocol, extensions string, extraHeaders [][2]string) []byte {
+	if len(extraHeaders) == 0 {
+		return AppendServerResponse(dst, req, selectedSubprotocol, extensions)
+	}
+	dst = append(dst, serverResponsePrefix...)
+	dst = appendAcceptKey(dst, req.Key)
+	dst = append(dst, "\r\n"...)
+	if selectedSubprotocol != "" {
+		dst = append(dst, "Sec-WebSocket-Protocol: "...)
+		dst = append(dst, selectedSubprotocol...)
+		dst = append(dst, "\r\n"...)
+	}
+	if extensions != "" {
+		dst = append(dst, "Sec-WebSocket-Extensions: "...)
+		dst = append(dst, extensions...)
+		dst = append(dst, "\r\n"...)
+	}
+	for _, kv := range extraHeaders {
+		dst = append(dst, kv[0]...)
+		dst = append(dst, ": "...)
+		dst = append(dst, kv[1]...)
+		dst = append(dst, "\r\n"...)
+	}
+	return append(dst, "\r\n"...)
 }
 
 // AppendServerResponse appends an RFC 6455 upgrade response to dst.

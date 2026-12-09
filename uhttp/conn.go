@@ -341,7 +341,20 @@ func (hc *httpConn) armLingerWake() {
 // then returns nil so uio does not close the connection out from under the
 // lingering drain.
 func (hc *httpConn) onRead() error {
-	if hc.closed || hc.retained.Load() {
+	if hc.retained.Load() {
+		// A handler that hijacked after draining a streaming body leaves
+		// hc.stream attached until the turn wakes; retire it now instead of
+		// holding pooled buffers until onClose.
+		if hc.stream != nil && hc.asyncFinished() {
+			a := hc.stream
+			hc.stream = nil
+			a.retireForHijack()
+			hc.asyncPhase.Store(asyncIdle)
+			hc.closed = true
+		}
+		return nil
+	}
+	if hc.closed {
 		return nil
 	}
 	if hc.lingering {
@@ -694,6 +707,19 @@ func (hc *httpConn) finishStartRequest(checkConnPipeline bool) error {
 	}
 
 	if req.ContentLength > 0 {
+		// If the full body is already buffered, dispatch immediately so
+		// dispatchAsync takes its zero-copy DetachInbound / smallBody fast path.
+		if int64(hc.conn.InboundBuffered()) >= req.ContentLength {
+			return hc.dispatch()
+		}
+		// Never wait in stateBody for InboundBuffered >= ContentLength when a
+		// lower layer (e.g. utls default 64 KiB StagingBound < 256 KiB
+		// streamWindow) or a tight MaxInboundBuffered may pause/yield before
+		// ContentLength bytes can sit unread in hc.conn — that would deadlock.
+		// Dispatch into streaming mode so onAsyncRead drains hc.conn each turn.
+		if hc.layered || (hc.srv.ev.MaxInboundBuffered > 0 && req.ContentLength > int64(hc.srv.ev.MaxInboundBuffered)) {
+			return hc.dispatch()
+		}
 		hc.state = stateBody
 		return nil
 	}
@@ -1171,7 +1197,11 @@ func (hc *httpConn) onClose() bool {
 	} else {
 		if a := hc.stream; a != nil {
 			hc.stream = nil
-			a.recycleToPool()
+			if hc.retained.Load() {
+				a.retireForHijack()
+			} else {
+				a.recycleToPool()
+			}
 		}
 		if a := hc.cached; a != nil {
 			hc.cached = nil

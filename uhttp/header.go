@@ -19,6 +19,7 @@ package uhttp
 import (
 	"bytes"
 	"iter"
+	"strings"
 	"unsafe"
 )
 
@@ -57,6 +58,22 @@ func (h *Header) release() {
 	clear(h.kv[:cap(h.kv)])
 	h.kv = h.kv[:0]
 	h.flags = 0
+}
+
+// clone returns a deep copy of h whose key and value strings no longer alias
+// any connection head buffer.
+func (h *Header) clone() Header {
+	if len(h.kv) == 0 {
+		return Header{flags: h.flags}
+	}
+	kv := make([]headerKV, len(h.kv))
+	for i, e := range h.kv {
+		kv[i] = headerKV{
+			key:   strings.Clone(e.key),
+			value: strings.Clone(e.value),
+		}
+	}
+	return Header{kv: kv, flags: h.flags}
 }
 
 func (h *Header) noteKey(key string) {

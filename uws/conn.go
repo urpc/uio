@@ -414,9 +414,9 @@ func (c *Conn) SetNoDelay(noDelay bool) error {
 
 // Request returns the HTTP upgrade request during OnOpen for server
 // connections, whether accepted by Server.Serve, adopted through
-// Server.ServeHTTP, or upgraded via Server.UpgradeConn. It returns nil
-// afterward — handlers that need it beyond OnOpen must keep it — and for
-// client connections. The request is read-only.
+// Server.ServeHTTP, or upgraded via Server.UpgradeConn / Server.UpgradeUHTTP.
+// It returns nil afterward — handlers that need it beyond OnOpen must keep it
+// — and for client connections. The request is read-only.
 func (c *Conn) Request() *http.Request {
 	if c == nil {
 		return nil
@@ -452,10 +452,14 @@ func (c *Conn) handshakeHTTPRequest(state *handshakeState) *http.Request {
 	}
 	if state.upgrade != nil {
 		if state.upgrade.request.HTTP == nil {
-			// UpgradeConn parses the raw head without net/http when Authorize is
-			// unset; build it lazily only if OnOpen asks for Request(), and
-			// notifyOpen still releases state immediately when OnOpen returns.
-			if request, err := state.upgrade.request.BuildHTTP(); err == nil {
+			if state.upgrade.uhttpReq != nil {
+				request := buildHTTPRequestFromUHTTP(state.upgrade.uhttpReq)
+				populateHTTPRequest(c.raw, request)
+				state.upgrade.request.HTTP = request
+			} else if request, err := state.upgrade.request.BuildHTTP(); err == nil {
+				// UpgradeConn parses the raw head without net/http when Authorize is
+				// unset; build it lazily only if OnOpen asks for Request(), and
+				// notifyOpen still releases state immediately when OnOpen returns.
 				populateHTTPRequest(c.raw, request)
 				state.upgrade.request.HTTP = request
 			}

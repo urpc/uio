@@ -308,6 +308,39 @@ func (a *asyncState) recycleToPool() {
 	asyncPool.Put(a)
 }
 
+// retireForHijack releases pooled transport resources held by a hijacked
+// request without returning a.req or a.head to asyncPool. Leaving a.req and
+// a.head to GC ensures any header, URI, or path-parameter strings retained by
+// the upgraded connection are never overwritten by later HTTP requests, and
+// avoids mutating a.req or a.hc concurrently with readers that already captured
+// r before ServeHTTP returned.
+func (a *asyncState) retireForHijack() {
+	if a.rw.ownedBuf != nil {
+		a.rw.releaseOwned()
+	}
+	if b := a.bodyBuf; b != nil {
+		a.bodyBuf = nil
+		a.bodyView = nil
+		a.smallReader.Reset(nil)
+		uio.ReleaseBuffer(b)
+	}
+	a.rw.buf = nil
+	a.rw.baseBuf = nil
+	a.rw.batch = nil
+	a.rw.batchTrailing = nil
+	a.rw.writeErr = nil
+	a.rw.header.release()
+	a.respBuf = nil
+	a.smallBody = nil
+	a.batchOut = nil
+	a.probeKV = nil
+	a.handler = nil
+	a.dec = nil
+	a.body = nil
+	a.deferAB = nil
+	a.deferred = false
+}
+
 func (a *asyncState) requestContext() context.Context {
 	return a.hc.requestContext()
 }
@@ -438,6 +471,9 @@ func (a *asyncState) abortRun(recovered any) {
 	body := a.body
 	a.broken = true
 	if hijacked {
+		if body == nil {
+			a.retireForHijack()
+		}
 		hc.asyncOutcome.Store(outcomeHijack)
 	} else {
 		hc.asyncOutcome.Store(outcomeClose)
@@ -542,9 +578,12 @@ func (a *asyncState) completeSlow(hc *httpConn, outcome uint32, finished *bool) 
 	body := a.body
 	directClose := body == nil && outcome == outcomeClose
 	if body == nil {
-		if outcome == outcomeKeepAlive {
+		switch outcome {
+		case outcomeKeepAlive:
 			a.cacheOrRecycle(hc, 0)
-		} else {
+		case outcomeHijack:
+			a.retireForHijack()
+		default:
 			a.recycleToPool()
 		}
 	}
@@ -1072,9 +1111,14 @@ func (hc *httpConn) failBody(err error) {
 // finalizeAsync completes an async request after its handler finished.
 func (hc *httpConn) finalizeAsync() error {
 	phase := hc.asyncPhase.Load()
+	outcome := hc.asyncOutcome.Load()
 	if a := hc.stream; a != nil {
 		hc.stream = nil
-		a.recycleToPool()
+		if outcome == outcomeHijack {
+			a.retireForHijack()
+		} else {
+			a.recycleToPool()
+		}
 	}
 	if phase == asyncIdle {
 		// Fast keep-alive completion already recycled asyncState and recorded
@@ -1087,7 +1131,6 @@ func (hc *httpConn) finalizeAsync() error {
 		}
 		return nil
 	}
-	outcome := hc.asyncOutcome.Load()
 	hc.asyncPhase.Store(asyncIdle)
 	switch outcome {
 	case outcomeHijack:

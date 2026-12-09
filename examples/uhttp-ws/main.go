@@ -21,7 +21,7 @@
 //
 //	CLIENT ──GET /──▶ uhttp ──▶ "hello"            (plain HTTP)
 //	CLIENT ──GET /ws Upgrade: websocket──▶ uhttp
-//	         └─ Hijack ─▶ uws.UpgradeConn ─▶ 101 ─▶ WebSocket echo
+//	         └─ uws.UpgradeUHTTP ─▶ 101 ─▶ WebSocket echo
 //
 // Try it:
 //
@@ -52,21 +52,17 @@ func main() {
 	addr := flag.String("addr", ":8080", "listen address (HTTP + WebSocket)")
 	flag.Parse()
 
-	// The WebSocket engine. UpgradeConn resolves its configuration on demand and
-	// drives each connection on uhttp's loops below, so no Serve of its own is
-	// needed.
+	// The WebSocket engine. UpgradeUHTTP resolves its configuration on demand
+	// and drives each connection on uhttp's loops below, so no Serve of its own
+	// is needed.
 	ws := uws.NewServer(uws.Options{Handler: wsEcho{}})
 
 	h := uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
 		if r.Upgrade && strings.EqualFold(r.UpgradeProtocol, "websocket") {
-			// Take the raw connection from uhttp, then let uws complete the
-			// handshake and drive it. On failure UpgradeConn has already
-			// answered and closed the connection.
-			conn, err := w.Hijack()
-			if err != nil {
-				return
-			}
-			_, _ = ws.UpgradeConn(conn, r.RawHead())
+			// Validate RFC 6455 directly from the post-middleware *uhttp.Request,
+			// hijack the raw connection, and let uws drive it on uhttp's loops.
+			// On failure UpgradeUHTTP answers through w without hijacking.
+			_, _ = ws.UpgradeUHTTP(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

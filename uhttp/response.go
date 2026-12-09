@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"sync"
@@ -58,7 +59,12 @@ type ResponseWriter interface {
 	// as in Write.
 	WriteShared(sb *uio.SharedBuffer) (int, error)
 	// Hijack takes over the raw connection (Upgrade / CONNECT handoff); the
-	// server stops driving it afterwards.
+	// server stops driving it afterwards. To prevent use-after-recycle bugs on
+	// long-lived upgraded connections, uhttp retires the request's head buffer
+	// to GC instead of recycling it back to the pool; however, retaining an
+	// uncloned header/URI string will keep the entire ~1 KiB head buffer alive
+	// for that connection's lifetime (use strings.Clone or Request.Clone when
+	// storing fields long-term across many connections).
 	Hijack() (uio.Conn, error)
 	// SwitchProtocols answers 101 Switching Protocols for an Upgrade request
 	// (RFC 9110 §7.8) and hands over the raw connection, which then speaks the
@@ -360,8 +366,8 @@ func (w *responseWriter) Header() *Header { return &w.header }
 func (w *responseWriter) Status() int     { return w.status }
 
 func (w *responseWriter) WriteHeader(status int) {
-	if w.wroteHeader || w.status != 0 {
-		return // the final status is already committed
+	if w.wroteHeader || w.status != 0 || w.hijacked {
+		return // the final status is already committed or connection was hijacked
 	}
 	if status >= 100 && status < 200 && status != StatusSwitchingProtocols {
 		// An interim 1xx (e.g. 103 Early Hints) is sent at once and does not
@@ -617,6 +623,9 @@ func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, er
 // over regular *os.File sources — including net/http.ServeContent via
 // AdaptHandler — fast-path through SendFile when the response is not chunked.
 func (w *responseWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
 	file, limit := fileOf(r)
 	if file == nil {
 		return io.Copy(responseWriterOnly{w}, r)
@@ -769,8 +778,16 @@ func (w *responseWriter) WriteShared(sb *uio.SharedBuffer) (int, error) {
 }
 
 func (w *responseWriter) Hijack() (uio.Conn, error) {
-	if w.wroteHeader || w.hijacked {
+	if w.wroteHeader || w.status != 0 || w.hijacked {
 		return nil, ErrUnsupported
+	}
+	if w.hc != nil && w.hc.srv.shuttingDown.Load() {
+		return nil, http.ErrServerClosed
+	}
+	if w.req != nil {
+		if a := w.req.async; a != nil && a.body != nil && !a.consumed.Load() {
+			return nil, ErrUnsupported
+		}
 	}
 	if err := w.flushBatch(); err != nil {
 		return nil, err
@@ -787,6 +804,14 @@ func (w *responseWriter) Hijack() (uio.Conn, error) {
 func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 	if w.wroteHeader || w.headPending || w.status != 0 || w.hijacked || !w.req.Upgrade {
 		return nil, ErrUnsupported
+	}
+	if w.hc != nil && w.hc.srv.shuttingDown.Load() {
+		return nil, http.ErrServerClosed
+	}
+	if w.req != nil {
+		if a := w.req.async; a != nil && a.body != nil && !a.consumed.Load() {
+			return nil, ErrUnsupported
+		}
 	}
 	if !validToken(s2b(protocol)) {
 		return nil, ErrUnsupported // a protocol token, not a header-injection vector
@@ -808,6 +833,7 @@ func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 // HTTP ownership before returning the raw uio.Conn to the new driver.
 func (w *responseWriter) finishHijack() uio.Conn {
 	w.hijacked = true
+	w.writeErr = ErrUnsupported
 	if w.hc != nil {
 		w.hc.detachForHandoff()
 	} else {

@@ -19,10 +19,11 @@ frame reaches you straight from the read buffer.
 - **Standards first.** RFC 6455 framing and close handshake, RFC 7692
   permessage-deflate, and a clean run of the
   [Autobahn test suite](autobahn/README.md).
-- **Four ways in.** A native server that parses the upgrade itself,
-  `Server.UpgradeConn` for handoff from `uhttp` or custom `uio` servers, an
-  `http.Handler` for existing `net/http` servers, and a callback-driven client
-  `Dialer`.
+- **Multiple ways in.** A native server that parses the upgrade itself,
+  `Server.UpgradeUHTTP` for zero-reparse handoff from `uhttp` handlers,
+  `Server.UpgradeConn` for raw-head handoff from custom `uio` TCP/HTTP servers,
+  an `http.Handler` for existing `net/http` servers, and a callback-driven
+  client `Dialer`.
 - **Zero-copy reads.** Frames are unmasked in place, and an unfragmented,
   uncompressed message is handed to `OnMessage` straight from the read buffer.
 - **Send from anywhere.** `SendText`, `SendBinary`, `Send` and `Ping` are safe
@@ -107,11 +108,26 @@ let `Serve` take wss itself with `TLSConfig`.
 A request that arrives before `Serve` has started gets HTTP 500; `Server.Ready`
 closes a channel once the transport is up, so anything that mounts the handler
 programmatically — a proxy that builds it at start-up — can wait on it first.
-To upgrade connections already accepted on `uhttp` (or another `uio` server)
-without hopping loops, hand the hijacked `uio.Conn` and raw head bytes to
-`Server.UpgradeConn(raw, head)`. During `OnOpen` on server connections,
-`Conn.Request()` returns the parsed `*http.Request` (lazily built on native and
-`UpgradeConn` paths, returning `nil` after `OnOpen`).
+To upgrade connections directly inside a `uhttp` handler without hopping loops
+or re-parsing raw wire bytes, call `Server.UpgradeUHTTP(w, r, opts...)`. It
+validates RFC 6455 directly from the post-middleware `*uhttp.Request` before
+calling `w.Hijack()`, forwards safe headers from `w.Header()` into the `101`
+response, answers failed upgrades through `w`, and accepts
+`WithUpgradeUserdata(v)` so `Handler.OnOpen` receives request-derived state
+without allocating a `*http.Request`. For custom non-`uhttp` TCP/HTTP servers
+that already hold raw head bytes, use `Server.UpgradeConn(raw, head, opts...)`.
+During `OnOpen` on server connections, `Conn.Request()` returns the parsed
+`*http.Request` (lazily built on native, `UpgradeConn`, and `UpgradeUHTTP`
+paths, returning `nil` after `OnOpen`).
+
+> **Memory retention note for `UpgradeUHTTP`:** After `Hijack`, `uhttp` retires
+> the request's head buffer to GC instead of recycling it, so strings read from
+> `r.Header.Get(...)` or `r.PathValue(...)` are never overwritten by later HTTP
+> requests. However, retaining even a single uncloned header string in your
+> WebSocket session (for example via `WithUpgradeUserdata`) pins the entire
+> ~1 KiB request head buffer for that connection's lifetime. For services
+> holding many concurrent WebSocket connections, `strings.Clone` individual
+> retained strings (or call `r.Clone(ctx)`).
 
 ## Client
 

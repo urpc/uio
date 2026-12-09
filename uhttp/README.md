@@ -37,8 +37,10 @@ straight from the connection's pooled head buffer without a copy.
   it arrives with backpressure, its writes wait while the client lags, and
   `100 Continue` is sent lazily on the first body read.
 - **Protocol handoff.** `Hijack`, `SwitchProtocols` and `RawHead` hand a
-  connection to another protocol — [uws](../uws) takes a WebSocket upgrade with
-  `UpgradeConn` and drives it from uhttp's own loops. `CONNECT` relays a tunnel.
+  connection to another protocol — [uws](../uws) upgrades directly from a
+  `uhttp` handler via `Server.UpgradeUHTTP` (or from raw head bytes via
+  `Server.UpgradeConn`) and drives it from uhttp's own loops. `CONNECT` relays a
+  tunnel.
 - **Bounded by design.** Header, body, idle and write timeouts; caps on header
   size and count, body size and concurrent connections; and a lingering close
   that delivers an error reply instead of RST-ing it away.
@@ -363,13 +365,9 @@ draining unread bytes from the wire.
 
 ## WebSocket and protocol handoff
 
-`Hijack` takes the raw `uio.Conn` and the server stops driving it;
-`SwitchProtocols` answers `101 Switching Protocols` for an `Upgrade` request and
-then hands it over. `RawHead` returns the raw request head as a zero-copy view,
-so the next protocol re-parses it natively without a copy into `net/http`.
-
-[uws](../uws) takes a WebSocket upgrade this way and drives the connection from
-uhttp's own event loops — no second poller, no goroutine per connection:
+[uws](../uws) upgrades directly from a `uhttp` handler via `Server.UpgradeUHTTP`
+and drives the WebSocket connection from uhttp's own event loops — no second
+poller, no goroutine per connection, and no re-parsing of raw wire bytes:
 
 ```go
 ws := uws.NewServer(uws.Options{Handler: echo{}}) // no Serve needed for handoffs
@@ -377,17 +375,22 @@ ws := uws.NewServer(uws.Options{Handler: echo{}}) // no Serve needed for handoff
 srv := uhttp.NewServer(uhttp.Options{
 	Handler: uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
 		if r.Upgrade && strings.EqualFold(r.UpgradeProtocol, "websocket") {
-			conn, err := w.Hijack()
-			if err != nil {
-				return
-			}
-			_, _ = ws.UpgradeConn(conn, r.RawHead())
+			// Validates directly against the post-middleware *uhttp.Request
+			// before Hijack(), carries w.Header() into 101, and delivers
+			// userdata to Handler.OnOpen.
+			_, _ = ws.UpgradeUHTTP(w, r, uws.WithUpgradeUserdata(sessionMeta))
 			return
 		}
 		_, _ = w.WriteString("plain HTTP\n")
 	}),
 })
 ```
+
+For lower-level or custom protocol handoffs, `Hijack` takes the raw `uio.Conn`
+and the server stops driving it; `SwitchProtocols` answers `101 Switching
+Protocols` for an `Upgrade` request and then hands it over; `RawHead` returns
+the raw request head as a zero-copy view (for example for `uws.UpgradeConn` on
+non-`uhttp` TCP servers).
 
 After a hijack, the connection's userdata becomes a `uio.Handler` driver: uhttp
 routes the connection's `OnRead`, `OnTimer` and `OnClose` to it and forwards byte
@@ -480,12 +483,24 @@ inject a field.
 ## Rules of the road
 
 - **Headers and body are borrowed.** `Request.Header`, `Request.URI`,
-  `Request.RawHead` and the body alias the head buffer and inbound; they are
-  valid for the handler call. Copy anything you retain beyond it or hand to
-  another goroutine.
-- **The Request and ResponseWriter are reused.** They serve the connection's
-  next request and, once it closes, another connection. Keep neither past the
-  handler call.
+  `Request.RawHead` and the body alias the head buffer and inbound; on normal
+  HTTP requests they are valid only for the handler call. Use `Request.Clone(ctx)`
+  (or `strings.Clone` on individual values) when retaining request data beyond a
+  normal handler or handing it to another goroutine.
+- **Hijacked / upgraded requests are retired to GC, not recycled — mind head
+  buffer pinning.** After `Hijack` / `SwitchProtocols` (including
+  `uws.Server.UpgradeUHTTP`), uhttp does not recycle the request's head buffer
+  back to the pool, so strings read from `r.Header.Get(...)` or `r.PathValue(...)`
+  are never overwritten by later HTTP requests. However, because every parsed
+  header string aliases that single head buffer (typically ~1 KiB), **storing
+  even one uncloned header string on a long-lived WebSocket or tunnel session
+  pins the entire ~1 KiB head buffer in memory for the connection's lifetime**
+  (e.g., ~100 MiB across 100k connections). Always `strings.Clone` individual
+  fields you retain long-term — or call `r.Clone(ctx)` if you need a compact
+  detached copy of the whole request.
+- **The Request and ResponseWriter are reused on normal HTTP requests.** They
+  serve the connection's next request and, once it closes, another connection.
+  Keep neither past a normal handler call.
 - **Handlers may block freely.** Every handler runs off the connection turn on
   the server's `Executor`, so database queries, upstream RPCs, and slow body
   streaming never block the event loop. An unrecovered panic inside a handler

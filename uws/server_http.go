@@ -27,6 +27,7 @@ import (
 
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/writecontrol"
+	"github.com/urpc/uio/uhttp"
 	"github.com/urpc/uio/uws/internal/compress"
 	"github.com/urpc/uio/uws/internal/extension"
 	"github.com/urpc/uio/uws/internal/handshake"
@@ -42,13 +43,42 @@ const (
 	httpErrorEarlyData        = "unexpected data before WebSocket upgrade"
 )
 
-// httpUpgrade freezes the validated net/http request and negotiated response
-// until the adopted socket reaches its UIO OnOpen callback.
+// UpgradeOption configures a Server.UpgradeConn or Server.UpgradeUHTTP handoff.
+type UpgradeOption func(*upgradeOptions)
+
+type upgradeOptions struct {
+	userdata any
+}
+
+func applyUpgradeOptions(opts []UpgradeOption) upgradeOptions {
+	var o upgradeOptions
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&o)
+		}
+	}
+	return o
+}
+
+// WithUpgradeUserdata attaches initial userdata to the upgraded Conn before
+// Handler.OnOpen runs and before the owning server's event loops start
+// delivering frames. When Server.Authorize is also configured and returns a
+// non-nil userdata value, Authorize's value takes precedence.
+func WithUpgradeUserdata(value any) UpgradeOption {
+	return func(o *upgradeOptions) {
+		o.userdata = value
+	}
+}
+
+// httpUpgrade freezes the validated HTTP request and negotiated response until
+// the upgraded socket reaches its UIO OnOpen callback.
 type httpUpgrade struct {
-	request     handshake.Request
-	protocol    string
-	extensions  string
-	compression compress.Params
+	request      handshake.Request
+	uhttpReq     *uhttp.Request // non-nil for UpgradeUHTTP; cleared when OnOpen returns
+	protocol     string
+	extensions   string
+	extraHeaders [][2]string
+	compression  compress.Params
 }
 
 // ServeHTTP upgrades a plain HTTP/1.1 TCP connection and transfers it from
@@ -149,7 +179,7 @@ func prepareHTTPUpgrade(request handshake.Request, config *connConfig) (*httpUpg
 // openHTTPConnection completes an already validated hijacked upgrade after UIO
 // owns the descriptor. handshakeState remains published through notifyOpen so
 // Conn.Request is valid for that callback, then the whole state is released.
-func (s *Server) openHTTPConnection(conn *Conn, state *handshakeState) error {
+func (s *Server) openHTTPConnection(conn *Conn, state *handshakeState, startHeartbeat bool) error {
 	raw := conn.raw
 	upgrade := state.upgrade
 	if upgrade.compression.Enabled {
@@ -161,8 +191,8 @@ func (s *Server) openHTTPConnection(conn *Conn, state *handshakeState) error {
 		}
 	}
 
-	response := uio.AcquireBuffer(handshake.ServerResponseSize(upgrade.protocol, upgrade.extensions))
-	wire := handshake.AppendServerResponse(response.AvailableBuffer()[:0], upgrade.request, upgrade.protocol, upgrade.extensions)
+	response := uio.AcquireBuffer(handshake.ServerResponseSizeWithHeaders(upgrade.protocol, upgrade.extensions, upgrade.extraHeaders))
+	wire := handshake.AppendServerResponseWithHeaders(response.AvailableBuffer()[:0], upgrade.request, upgrade.protocol, upgrade.extensions, upgrade.extraHeaders)
 	response.CommitWrite(len(wire))
 	if err := conn.writeTransportOwned(response); err != nil {
 		_ = conn.requestClose(err)
@@ -177,7 +207,7 @@ func (s *Server) openHTTPConnection(conn *Conn, state *handshakeState) error {
 		_ = conn.requestClose(ErrClosed)
 		return ErrClosed
 	}
-	if conn.heartbeat != nil {
+	if startHeartbeat && conn.heartbeat != nil {
 		conn.beginHeartbeat()
 	}
 	conn.notifyOpen()
@@ -233,18 +263,21 @@ func rejectHijacked(conn net.Conn, buffered *bufio.ReadWriter, message string) {
 // stops driving it) and passes it here with the raw request head block (request
 // line + headers ending CRLFCRLF). uws parses head natively — zero-allocation
 // for a regular upgrade, building a net/http request lazily only when Authorize
-// or CheckOrigin needs one — so the caller need not convert its own parsed
-// request into a net/http one. head must stay alive for the call. On success the
-// returned Conn speaks WebSocket, and the connection's userdata becomes a
-// [uio.Handler] driver: the owning Events must route the connection's OnRead,
-// OnTimer and OnClose to it (uhttp does this for a hijacked connection), and
-// forward byte counts to it as a [uio.TrafficObserver] for heartbeat and
-// graceful-close progress. No Serve is required: the handoff resolves the
-// configuration on demand and runs on the owning server's loops, so a Server
-// built with NewServer is ready for UpgradeConn immediately. On failure
-// UpgradeConn answers the request with an error response and closes raw, so the
-// caller must not use or close it again.
-func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
+// or CheckOrigin needs one — so custom TCP/HTTP servers need not convert their
+// own parsed request into a net/http one. For uhttp handlers, prefer
+// [Server.UpgradeUHTTP], which validates directly from the post-middleware
+// *uhttp.Request without re-parsing raw bytes or hijacking failed upgrades.
+// head must stay alive for the call. On success the returned Conn speaks
+// WebSocket, and the connection's userdata becomes a [uio.Handler] driver: the
+// owning Events must route the connection's OnRead, OnTimer and OnClose to it
+// (uhttp does this for a hijacked connection), and forward byte counts to it as
+// a [uio.TrafficObserver] for heartbeat and graceful-close progress. No Serve
+// is required: the handoff resolves the configuration on demand and runs on the
+// owning server's loops, so a Server built with NewServer is ready for
+// UpgradeConn immediately. On failure UpgradeConn answers the request with an
+// error response and closes raw, so the caller must not use or close it again.
+func (s *Server) UpgradeConn(raw uio.Conn, head []byte, opts ...UpgradeOption) (*Conn, error) {
+	uopt := applyUpgradeOptions(opts)
 	s.closeMu.Lock()
 	closed := s.closed
 	config, err := s.resolveConfigLocked()
@@ -265,7 +298,7 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 		upgradeReject(raw, err)
 		return nil, err
 	}
-	var userdata any
+	userdata := uopt.userdata
 	if authorize := config.authorize; authorize != nil {
 		request, err := parsed.BuildHTTP()
 		if err != nil {
@@ -275,10 +308,14 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 		}
 		populateHTTPRequest(raw, request)
 		parsed.HTTP = request
-		if userdata, err = authorize(request); err != nil {
+		authData, err := authorize(request)
+		if err != nil {
 			config.stats.noteRejectedUpgrade()
 			upgradeReject(raw, &authorizeError{err})
 			return nil, err
+		}
+		if authData != nil {
+			userdata = authData
 		}
 	}
 	upgrade, err := prepareHTTPUpgrade(parsed, config)
@@ -287,7 +324,29 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 		upgradeReject(raw, err)
 		return nil, err
 	}
+	return s.finishUpgradeConn(raw, config, upgrade, userdata)
+}
+
+// finishUpgradeConn completes an already-validated UpgradeConn or UpgradeUHTTP
+// handoff after raw has been hijacked from its owning server.
+func (s *Server) finishUpgradeConn(raw uio.Conn, config *connConfig, upgrade *httpUpgrade, userdata any) (*Conn, error) {
+	s.closeMu.Lock()
+	closed := s.closed
+	s.closeMu.Unlock()
+	if closed {
+		upgradeRejectStatus(raw, http.StatusInternalServerError, httpErrorServerNotServing)
+		return nil, ErrClosed
+	}
 	conn := s.newConnection(raw)
+	// Ensure raw is closed and uws accounting is reclaimed if Handler.OnOpen
+	// panics (or openHTTPConnection fails) before upgradeDriver takes over raw.
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.closeConn(conn, net.ErrClosed)
+			_ = raw.Close()
+		}
+	}()
 	// An upgraded connection stays on the owning server's Events (e.g. uhttp),
 	// whose MaxOutboundBuffered may differ from uws's; enforce the tighter
 	// limit locally in uws so neither uws nor the host's cap is violated.
@@ -298,12 +357,14 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 	conn.userData = userdata
 	state := &handshakeState{upgrade: upgrade}
 	conn.handshake.Store(state)
-	if err := s.openHTTPConnection(conn, state); err != nil {
-		// The handshake response failed; conn is already closing. Leave the
-		// userdata with the owning server so it releases the connection.
+	// Defer beginHeartbeat until upgradeDriver is installed on raw so a short
+	// heartbeat firing during a slow OnOpen is never routed to the old driver
+	// (e.g. uhttp's *httpConn) and silently dropped.
+	if err := s.openHTTPConnection(conn, state, false); err != nil {
 		return nil, err
 	}
 	raw.SetUserdata(&upgradeDriver{s: s, c: conn})
+	handedOff = true
 	rawClosed := false
 	if st, ok := writecontrol.StateOf(raw); ok {
 		rawClosed = st&writecontrol.StateClosed != 0
@@ -315,6 +376,9 @@ func (s *Server) UpgradeConn(raw uio.Conn, head []byte) (*Conn, error) {
 		// server's OnClose saw the previous userdata instead of upgradeDriver.
 		s.closeConn(conn, net.ErrClosed)
 		return conn, nil
+	}
+	if conn.heartbeat != nil {
+		conn.beginHeartbeat()
 	}
 	// Wake the loop so any early WebSocket frame buffered during OnOpen is
 	// drained by upgradeDriver.OnRead; also catches a close racing with Wake.

@@ -764,7 +764,7 @@ func TestAdoptedUpgradeWriteFailuresNeverPublishOpen(t *testing.T) {
 			c := &Conn{raw: raw, handler: h, config: testServerConfig(nil)}
 			state := &handshakeState{expired: tc.expired, upgrade: &httpUpgrade{request: handshake.Request{Key: testKey}}}
 			c.handshake.Store(state)
-			new(Server).openHTTPConnection(c, state)
+			new(Server).openHTTPConnection(c, state, true)
 			if c.isOpened() || len(h.events) != 0 || raw.closes != 1 {
 				t.Fatalf("opened=%v events=%v closes=%d", c.isOpened(), h.events, raw.closes)
 			}

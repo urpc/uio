@@ -34,8 +34,13 @@ import (
 
 // Request is a parsed HTTP request. Header fields and URI alias the
 // connection's head buffer and stay valid for the duration of the handler
-// call; copy anything retained beyond it. The zero value is not usable —
-// requests are produced by the server.
+// call; call Clone (or strings.Clone individual values) to retain data beyond
+// a normal HTTP handler. After Hijack/SwitchProtocols (including
+// uws.Server.UpgradeUHTTP), uhttp retires the head buffer to GC instead of
+// recycling it to the pool so retained header/URI strings are never overwritten
+// by later requests, though retaining a single uncloned header string will keep
+// the entire ~1 KiB head buffer alive for the connection's lifetime. The zero
+// value is not usable — requests are produced by the server.
 type Request struct {
 	Method          string         // canonical method token
 	URI             URI            // parsed request-target
@@ -54,8 +59,9 @@ type Request struct {
 
 	head []byte // raw head block (zero-copy), valid for the handler call
 
-	ctx   context.Context
-	async *asyncState // owning asyncState while dispatched on a Server; nil for synthetic Requests
+	ctx      context.Context
+	async    *asyncState          // owning asyncState while dispatched on a Server; nil for synthetic/cloned Requests
+	tlsState *tls.ConnectionState // snapshotted TLS state for cloned Requests
 
 	params      [8]pathParam // inline zero-alloc path parameters populated by ServeMux
 	extraParams []pathParam  // overflow when a route binds more than 8 parameters
@@ -83,6 +89,7 @@ func (r *Request) reset(remote netip.AddrPort) {
 	r.UpgradeProtocol = ""
 	r.head = nil
 	r.ctx = nil
+	r.tlsState = nil
 	r.resetPathParams()
 	r.bodyClaim = false
 }
@@ -342,6 +349,7 @@ func (r *Request) WithContext(ctx context.Context) *Request {
 		head:            r.head,
 		ctx:             ctx,
 		async:           r.async,
+		tlsState:        r.tlsState,
 		params:          r.params,
 		nparams:         r.nparams,
 		bodyClaim:       r.bodyClaim,
@@ -353,6 +361,70 @@ func (r *Request) WithContext(ctx context.Context) *Request {
 	// connection turn (avoiding a data race with chunkStream.feed).
 	if !r.Chunked || r.async == nil || r.async.consumed.Load() {
 		r2.Trailer = r.Trailer
+	}
+	return r2
+}
+
+// Clone returns a deep copy of r detached from the connection's pooled buffers
+// with its context changed to ctx, matching net/http.Request.Clone. The provided
+// ctx must be non-nil (Clone panics if ctx is nil).
+//
+// URI slices, Header fields, Trailer fields (when body draining is complete),
+// path parameters, and the TLS connection state snapshot are copied into
+// independent memory so the returned Request is safe to retain beyond the
+// handler call without pinning the connection's head buffer. Body is set to an
+// empty reader and RawHead is cleared because the live connection body cannot
+// outlive the handler turn.
+func (r *Request) Clone(ctx context.Context) *Request {
+	if ctx == nil {
+		panic("uhttp: nil context")
+	}
+	var tlsCopy *tls.ConnectionState
+	if ts := r.TLS(); ts != nil {
+		cp := *ts
+		tlsCopy = &cp
+	}
+	r2 := &Request{
+		Method: strings.Clone(r.Method),
+		URI: URI{
+			Raw:      bytes.Clone(r.URI.Raw),
+			Scheme:   bytes.Clone(r.URI.Scheme),
+			Host:     bytes.Clone(r.URI.Host),
+			Path:     bytes.Clone(r.URI.Path),
+			RawQuery: bytes.Clone(r.URI.RawQuery),
+		},
+		ProtoMajor:      r.ProtoMajor,
+		ProtoMinor:      r.ProtoMinor,
+		Header:          r.Header.clone(),
+		Body:            noBody,
+		RemoteAddr:      r.RemoteAddr,
+		ContentLength:   r.ContentLength,
+		Chunked:         r.Chunked,
+		ExpectContinue:  r.ExpectContinue,
+		Close:           r.Close,
+		Upgrade:         r.Upgrade,
+		UpgradeProtocol: strings.Clone(r.UpgradeProtocol),
+		ctx:             ctx,
+		tlsState:        tlsCopy,
+		nparams:         r.nparams,
+	}
+	for i := uint8(0); i < r.nparams; i++ {
+		r2.params[i] = pathParam{
+			name:  strings.Clone(r.params[i].name),
+			value: bytes.Clone(r.params[i].value),
+		}
+	}
+	if len(r.extraParams) > 0 {
+		r2.extraParams = make([]pathParam, len(r.extraParams))
+		for i, p := range r.extraParams {
+			r2.extraParams[i] = pathParam{
+				name:  strings.Clone(p.name),
+				value: bytes.Clone(p.value),
+			}
+		}
+	}
+	if !r.Chunked || r.async == nil || r.async.consumed.Load() {
+		r2.Trailer = r.Trailer.clone()
 	}
 	return r2
 }
@@ -414,6 +486,9 @@ func (r *Request) MultipartStream(limits MultipartLimits) (*MultipartStream, err
 // TLS returns the TLS connection state on which the request was received, or
 // nil for plain (non-TLS) connections.
 func (r *Request) TLS() *tls.ConnectionState {
+	if r.tlsState != nil {
+		return r.tlsState
+	}
 	if r.async != nil && r.async.hc != nil {
 		return r.async.hc.getTLSState()
 	}

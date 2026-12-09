@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package uhttp
+package uhttp_test
 
 import (
 	"bufio"
@@ -30,8 +30,56 @@ import (
 	"testing"
 	"time"
 
+	"github.com/urpc/uio"
+	"github.com/urpc/uio/uhttp"
 	"github.com/urpc/uio/uws"
 )
+
+var upgradeTestExec = uio.NewExecutor(0)
+
+func startServer(t *testing.T, h uhttp.Handler, opts uhttp.Options) string {
+	t.Helper()
+	opts.Handler = h
+	srv := uhttp.NewServer(opts)
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve() }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ln, err := srv.Listen("127.0.0.1:0")
+		if err == nil {
+			return ln.Addr().String()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Listen: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func dial(t *testing.T, addr string) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", addr, err)
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	t.Cleanup(func() { _ = c.Close() })
+	return c, bufio.NewReader(c)
+}
+
+func readResp(t *testing.T, br *bufio.Reader, method string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(method, "http://x/", nil)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	return resp
+}
 
 // wsEchoServer builds a uws engine for UpgradeConn handoffs. No Serve is needed:
 // UpgradeConn resolves the configuration on demand and drives connections on
@@ -52,8 +100,8 @@ func (wsEchoHandler) OnMessage(c *uws.Conn, m uws.Message) {
 func (wsEchoHandler) OnClose(*uws.Conn, uws.CloseEvent) {}
 
 // wsHandoffHandler serves plain HTTP and hands WebSocket upgrades to ws.
-func wsHandoffHandler(ws *uws.Server) Handler {
-	return HandlerFunc(func(w ResponseWriter, r *Request) {
+func wsHandoffHandler(ws *uws.Server) uhttp.Handler {
+	return uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
 		if r.Upgrade && strings.EqualFold(r.UpgradeProtocol, "websocket") {
 			conn, err := w.Hijack()
 			if err != nil {
@@ -125,7 +173,7 @@ func wsReadText(t *testing.T, br *bufio.Reader) string {
 // while plain HTTP keeps working on the same listener.
 func TestWebSocketUpgradeEcho(t *testing.T) {
 	ws := wsEchoServer(t)
-	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 
 	c, br := dial(t, addr)
 	key := "dGhlIHNhbXBsZSBub25jZQ=="
@@ -161,7 +209,7 @@ func TestWebSocketUpgradeEcho(t *testing.T) {
 // closes (uws answers the rejection on the hijacked connection).
 func TestWebSocketUpgradeReject(t *testing.T) {
 	ws := wsEchoServer(t)
-	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
@@ -179,7 +227,7 @@ func TestWebSocketUpgradeReject(t *testing.T) {
 // Many sequential upgrades on one server each echo independently.
 func TestWebSocketMultipleConns(t *testing.T) {
 	ws := wsEchoServer(t)
-	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 	for i := 0; i < 8; i++ {
 		c, br := dial(t, addr)
 		resp := wsUpgrade(t, c, br, "dGhlIHNhbXBsZSBub25jZQ==")
@@ -203,7 +251,7 @@ func TestWebSocketHeartbeat(t *testing.T) {
 		HeartbeatInterval: 150 * time.Millisecond,
 	})
 	t.Cleanup(func() { _ = ws.Close(nil) })
-	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 
 	c, br := dial(t, addr)
 	resp := wsUpgrade(t, c, br, "dGhlIHNhbXBsZSBub25jZQ==")
@@ -246,7 +294,7 @@ func TestWebSocketHeartbeat(t *testing.T) {
 // the connection outlives WriteTimeout and keeps echoing.
 func TestHijackSurvivesWriteTimeout(t *testing.T) {
 	ws := wsEchoServer(t)
-	addr := startServer(t, wsHandoffHandler(ws), Options{WriteTimeout: 200 * time.Millisecond})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{WriteTimeout: 200 * time.Millisecond})
 	c, br := dial(t, addr)
 	resp := wsUpgrade(t, c, br, "dGhlIHNhbXBsZSBub25jZQ==")
 	if resp.StatusCode != 101 {
@@ -264,7 +312,7 @@ func TestHijackSurvivesWriteTimeout(t *testing.T) {
 // wake a turn to drain bytes buffered after the handshake).
 func TestSyncUpgradeEarlyFrame(t *testing.T) {
 	ws := wsEchoServer(t)
-	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 	c, br := dial(t, addr)
 	key := "dGhlIHNhbXBsZSBub25jZQ=="
 	req := fmt.Sprintf("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
@@ -292,8 +340,8 @@ func TestSyncUpgradeEarlyFrame(t *testing.T) {
 // deadline is cleared at async dispatch) and keeps echoing past WriteTimeout.
 func TestAsyncWebSocketUpgrade(t *testing.T) {
 	ws := wsEchoServer(t)
-	addr := startServer(t, wsHandoffHandler(ws), Options{
-		Executor:      testExec,
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{
+		Executor:      upgradeTestExec,
 		HeaderTimeout: 200 * time.Millisecond,
 		WriteTimeout:  200 * time.Millisecond,
 	})
@@ -320,7 +368,7 @@ func TestWebSocketUpgradeAuthorize(t *testing.T) {
 		return "user-data", nil
 	}
 	t.Cleanup(func() { _ = ws.Close(nil) })
-	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 
 	const key = "dGhlIHNhbXBsZSBub25jZQ=="
 	// Rejected: no token.
@@ -389,7 +437,7 @@ func TestUpgradeConnLazyRequestOnlyInOnOpen(t *testing.T) {
 	}
 	ws := uws.NewServer(uws.Options{Handler: h})
 	t.Cleanup(func() { _ = ws.Close(nil) })
-	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 
 	c, br := dial(t, addr)
 	const key = "dGhlIHNhbXBsZSBub25jZQ=="
@@ -469,7 +517,7 @@ func TestUpgradeConnSlowOnOpenEarlyMessageAndEarlyClose(t *testing.T) {
 		}
 		ws := uws.NewServer(uws.Options{Handler: h})
 		t.Cleanup(func() { _ = ws.Close(nil) })
-		addr := startServer(t, wsHandoffHandler(ws), Options{})
+		addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 
 		c, br := dial(t, addr)
 		resp := wsUpgrade(t, c, br, key)
@@ -498,7 +546,7 @@ func TestUpgradeConnSlowOnOpenEarlyMessageAndEarlyClose(t *testing.T) {
 		}
 		ws := uws.NewServer(uws.Options{Handler: h})
 		t.Cleanup(func() { _ = ws.Close(nil) })
-		addr := startServer(t, wsHandoffHandler(ws), Options{})
+		addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 
 		c, br := dial(t, addr)
 		resp := wsUpgrade(t, c, br, key)
@@ -539,7 +587,7 @@ func TestUpgradeConnEnforcesMaxOutboundBuffered(t *testing.T) {
 		MaxOutboundBuffered: limit,
 	})
 	t.Cleanup(func() { _ = ws.Close(nil) })
-	addr := startServer(t, wsHandoffHandler(ws), Options{})
+	addr := startServer(t, wsHandoffHandler(ws), uhttp.Options{})
 
 	// Raw TCP client with tightened SO_RCVBUF that stops reading after 101 so
 	// TCP backpressure genuinely stalls the loopback kernel window.
@@ -671,7 +719,7 @@ func TestUpgradeConnEnforcesMaxOutboundBuffered(t *testing.T) {
 	ws2 := uws.NewServer(uws.Options{Handler: h2})
 	t.Cleanup(func() { _ = ws2.Close(nil) })
 	const hostLimit = 64 << 10
-	addr2 := startServer(t, wsHandoffHandler(ws2), Options{MaxOutboundBuffered: hostLimit})
+	addr2 := startServer(t, wsHandoffHandler(ws2), uhttp.Options{MaxOutboundBuffered: hostLimit})
 	c2, br2 := dial(t, addr2)
 	if tc, ok := c2.(*net.TCPConn); ok {
 		_ = tc.SetReadBuffer(4096)
