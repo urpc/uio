@@ -148,6 +148,13 @@ func (conn *fdConn) onRecvUDP() error {
 			if isWouldBlock(err) {
 				return nil
 			}
+			if err == syscall.EINTR {
+				continue
+			}
+			if conn.internal && !conn.isClosing() && isDatagramServerRecvRetry(err) {
+				packets++
+				continue
+			}
 			return err
 		}
 		if got < want {
@@ -157,7 +164,7 @@ func (conn *fdConn) onRecvUDP() error {
 			batch.grow(slot)
 		}
 	}
-	if !conn.isClosing() {
+	if totalRead > 0 && !conn.isClosing() {
 		conn.taskState.Or(ioEventRead)
 	}
 	return nil
@@ -273,6 +280,13 @@ func (conn *fdConn) onRecvUnixGram() error {
 			if isWouldBlock(err) {
 				return nil
 			}
+			if err == syscall.EINTR {
+				continue
+			}
+			if conn.internal && !conn.isClosing() && isDatagramServerRecvRetry(err) {
+				packets++
+				continue
+			}
 			return err
 		}
 		totalRead += n
@@ -286,7 +300,7 @@ func (conn *fdConn) onRecvUnixGram() error {
 			return nil
 		}
 	}
-	if !conn.isClosing() {
+	if totalRead > 0 && !conn.isClosing() {
 		conn.taskState.Or(ioEventRead)
 	}
 	return nil

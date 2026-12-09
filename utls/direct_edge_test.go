@@ -272,12 +272,19 @@ func TestTLSDirectSenderSmallOutboundLimit(t *testing.T) {
 		return // stdio backend has no DirectSender
 	}
 
+	waitOutboundDrained := func() {
+		for deadline := time.Now().Add(time.Second); srvConn.OutboundBuffered() > 0 && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
 	// 1. Oversize write past MaxOutboundBuffered is rejected cleanly at entry.
 	if _, direct, err := ds.WriteDirect(bytes.Repeat([]byte("X"), 28<<10)); !direct || err != uio.ErrOutboundOverflow {
 		t.Fatalf("oversize WriteDirect = (direct=%v, err=%v), want (true, ErrOutboundOverflow)", direct, err)
 	}
 
 	// 2. Single-record (12 KiB) and multi-record (20 KiB) WriteDirect drain cleanly.
+	waitOutboundDrained()
 	p0 := bytes.Repeat([]byte("R"), 12<<10)
 	if n, direct, err := ds.WriteDirect(p0); !direct || err != nil || n != len(p0) {
 		t.Fatalf("single-record WriteDirect = (%d, %v, %v)", n, direct, err)
@@ -290,6 +297,8 @@ func TestTLSDirectSenderSmallOutboundLimit(t *testing.T) {
 		t.Fatal("p0 mismatch")
 	}
 
+	// Wait for p0's outbound accounting to clear before issuing p1 (12+20 > 24 KiB).
+	waitOutboundDrained()
 	p1 := bytes.Repeat([]byte("S"), 20<<10)
 	if n, direct, err := ds.WriteDirect(p1); !direct || err != nil || n != len(p1) {
 		t.Fatalf("multi-record WriteDirect = (%d, %v, %v)", n, direct, err)
@@ -303,9 +312,7 @@ func TestTLSDirectSenderSmallOutboundLimit(t *testing.T) {
 	}
 
 	// 3. Multi-record WritevDirect within limit drains cleanly after p1 cleared.
-	for deadline := time.Now().Add(time.Second); srvConn.OutboundBuffered() > 0 && time.Now().Before(deadline); {
-		time.Sleep(time.Millisecond)
-	}
+	waitOutboundDrained()
 	p2a := []byte("HEAD:")
 	p2b := bytes.Repeat([]byte("T"), 20<<10)
 	if n, direct, err := ds.WritevDirect([][]byte{p2a, p2b}); !direct || err != nil || n != len(p2a)+len(p2b) {

@@ -314,6 +314,9 @@ func (fc *fdConn) listenUDP() error {
 	for {
 		n, addr, err := fc.udp.sock.ReadFrom(buffer)
 		if nil != err {
+			if !fc.isClosing() && !fc.events().closing.Load() && isDatagramServerRecvRetry(err) {
+				continue
+			}
 			_ = fc.Abort(err)
 			return err
 		}

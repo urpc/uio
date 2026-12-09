@@ -5,6 +5,7 @@ package uio_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -429,5 +430,90 @@ func TestUnixgramDialClientAndUnboundSender(t *testing.T) {
 	<-serveDone
 	if _, err := os.Stat(srvPath); !os.IsNotExist(err) {
 		t.Fatalf("expected unixgram socket %q to be removed on Events.Close, stat err = %v", srvPath, err)
+	}
+}
+
+func TestUnixgramServerSurvivesConcurrentPeerChurn(t *testing.T) {
+	dir := shortUnixDir(t)
+	srvPath := filepath.Join(dir, "srv.sock")
+
+	started := make(chan struct{})
+	ev := &uio.Events{
+		ReadBufferSize: 16 << 10,
+		Hooks: uio.FuncHandler{
+			Start: func(*uio.Events) { close(started) },
+		},
+		Handler: uio.FuncHandler{
+			Read: func(c uio.Conn) error {
+				chunk := c.PeekChunk()
+				if len(chunk) == 0 {
+					return nil
+				}
+				_, err := c.Write(chunk)
+				_, _ = c.Discard(len(chunk))
+				return err
+			},
+		},
+	}
+
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- ev.Serve() }()
+	<-started
+	defer func() {
+		_ = ev.Close(nil)
+		<-serveDone
+	}()
+
+	if _, err := ev.Listen("unixgram://"+srvPath, uio.WithListenControl(func(_, _ string, fd uintptr) error {
+		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 256<<10)
+		return nil
+	})); err != nil {
+		t.Fatalf("Listen unixgram: %v", err)
+	}
+
+	srvAddr := &net.UnixAddr{Name: srvPath, Net: "unixgram"}
+	steadyPath := filepath.Join(dir, "steady.sock")
+	steady, err := net.DialUnix("unixgram", &net.UnixAddr{Name: steadyPath, Net: "unixgram"}, srvAddr)
+	if err != nil {
+		t.Fatalf("DialUnix steady: %v", err)
+	}
+	defer steady.Close()
+
+	// Churn connected unixgram peers that send and close immediately; on
+	// macOS/BSD a closing peer can surface ECONNRESET on the shared server
+	// socket, which must not tear down the listener or other peers.
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 80 {
+				cliPath := filepath.Join(dir, fmt.Sprintf("c-%d-%d.sock", id, i))
+				c, err := net.DialUnix("unixgram", &net.UnixAddr{Name: cliPath, Net: "unixgram"}, srvAddr)
+				if err != nil {
+					t.Errorf("DialUnix churn (%d,%d): %v", id, i, err)
+					_ = os.Remove(cliPath)
+					return
+				}
+				_, _ = c.Write([]byte("churn"))
+				_ = c.Close()
+				_ = os.Remove(cliPath)
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// The shared listener and an unrelated peer must still echo cleanly.
+	_ = steady.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := steady.Write([]byte("still-alive")); err != nil {
+		t.Fatalf("steady Write after churn: %v", err)
+	}
+	buf := make([]byte, 64)
+	n, err := steady.Read(buf)
+	if err != nil {
+		t.Fatalf("steady Read after churn: %v", err)
+	}
+	if string(buf[:n]) != "still-alive" {
+		t.Fatalf("steady reply = %q, want still-alive", buf[:n])
 	}
 }
