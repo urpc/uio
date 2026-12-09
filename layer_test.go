@@ -3069,13 +3069,49 @@ func TestReadControlPausedConsumerBoundsLayeredInput(t *testing.T) {
 		Observer: FuncHandler{BytesRead: func(_ Conn, n int) { taken.Add(int64(n)) }},
 	}
 	client, _ := readControlServe(t, ev, PassThroughLayer, PassThroughLayer)
-	sent := writeUntilStalled(t, client, total)
-	// Let the reads settle: a paused consumer's stack holds only a few
-	// DefaultDeliverBound windows, not the 8 MiB an active one may.
+	// Write without a deadline so TCP flow control stalls the sender cleanly;
+	// cancelling an overlapped WSASend via SetWriteDeadline on Windows leaves
+	// the TCP stream out of sync for subsequent writes.
+	writeDone := make(chan error, 1)
+	go func() {
+		chunk := make([]byte, 16<<10)
+		for rem := total; rem > 0; {
+			n, err := client.Write(chunk[:min(len(chunk), rem)])
+			rem -= n
+			if err != nil {
+				writeDone <- err
+				return
+			}
+		}
+		writeDone <- nil
+	}()
+	// Wait for the initial burst to arrive and then settle: a paused consumer's
+	// stack holds only a few DefaultDeliverBound windows, not the 8 MiB an active
+	// one may.
 	var last int64 = -1
+	writeFinished := false
+	settleDeadline := time.Now().Add(5 * time.Second)
 	for stable := 0; stable < 10; {
-		time.Sleep(20 * time.Millisecond)
-		if n := taken.Load(); n == last {
+		if time.Now().After(settleDeadline) {
+			t.Fatalf("paused stack did not settle (taken=%d)", taken.Load())
+		}
+		if !writeFinished {
+			select {
+			case err := <-writeDone:
+				if err != nil {
+					t.Fatalf("client write failed while consumer was paused: %v", err)
+				}
+				// On Linux hosts with large loopback TCP buffers (> total), the
+				// kernel may accept all 4 MiB into socket buffers while the paused
+				// stack still bounds what it reads off the socket.
+				writeFinished = true
+			case <-time.After(20 * time.Millisecond):
+			}
+		} else {
+			time.Sleep(20 * time.Millisecond)
+		}
+		n := taken.Load()
+		if n > 0 && n == last {
 			stable++
 		} else {
 			last, stable = n, 0
@@ -3088,8 +3124,11 @@ func TestReadControlPausedConsumerBoundsLayeredInput(t *testing.T) {
 	if err := conn.ResumeRead(); err != nil {
 		t.Fatal(err)
 	}
-	// The peer stalled mid-write; finish sending and confirm the whole body.
-	go func() { _, _ = client.Write(make([]byte, total-sent)) }()
+	if !writeFinished {
+		if err := readControlAwait(t, writeDone, "client write completion after resume"); err != nil {
+			t.Fatalf("client write after resume: %v", err)
+		}
+	}
 	if n := readControlAwait(t, drained, "the whole body after resume"); n != total {
 		t.Fatalf("received %d bytes, want %d", n, total)
 	}

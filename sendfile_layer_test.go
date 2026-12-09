@@ -940,11 +940,23 @@ func TestHalfOpenProbeAfterEOFAndIPv6UDP(t *testing.T) {
 		select {
 		case <-closedCh:
 		case <-time.After(200 * time.Millisecond):
+			// On portable stdio (no kernel HUP event after EOF), keep probing:
+			// on Windows TCP, the first small write may buffer and trigger the
+			// peer RST so the error surfaces on a subsequent write.
+			ticker := time.NewTicker(50 * time.Millisecond)
+			defer ticker.Stop()
+			deadline := time.After(5 * time.Second)
 			_, _ = srvConn.Write([]byte("probe"))
-			select {
-			case <-closedCh:
-			case <-time.After(5 * time.Second):
-				t.Fatal("timed out waiting for close after RST")
+		waitClose:
+			for {
+				select {
+				case <-closedCh:
+					break waitClose
+				case <-ticker.C:
+					_, _ = srvConn.Write([]byte("probe"))
+				case <-deadline:
+					t.Fatal("timed out waiting for close after RST")
+				}
 			}
 		}
 	})

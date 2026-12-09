@@ -20,26 +20,44 @@ package filerange
 
 import (
 	"os"
-	"runtime"
 	"syscall"
 )
 
 // Dup returns an independent *os.File referring to the same open file handle
 // as f, non-inheritable, so callers may close f while a queued file range
 // continues reading from the duplicate.
+//
+// SyscallConn keeps f's handle alive under Go's fd reference lock and refuses
+// closed files instead of passing f.Fd()'s ^uintptr(0) (-1), which aliases
+// GetCurrentProcess()'s pseudo-handle in DuplicateHandle.
 func Dup(f *os.File) (*os.File, error) {
 	if f == nil {
 		return nil, os.ErrInvalid
+	}
+	sc, err := f.SyscallConn()
+	if err != nil {
+		return nil, err
 	}
 	proc, err := syscall.GetCurrentProcess()
 	if err != nil {
 		return nil, err
 	}
-	var dup syscall.Handle
-	err = syscall.DuplicateHandle(proc, syscall.Handle(f.Fd()), proc, &dup, 0, false, syscall.DUPLICATE_SAME_ACCESS)
-	runtime.KeepAlive(f)
-	if err != nil {
+	var (
+		dup    syscall.Handle
+		dupErr error
+	)
+	if err := sc.Control(func(fd uintptr) {
+		h := syscall.Handle(fd)
+		if h == syscall.InvalidHandle {
+			dupErr = os.ErrClosed
+			return
+		}
+		dupErr = syscall.DuplicateHandle(proc, h, proc, &dup, 0, false, syscall.DUPLICATE_SAME_ACCESS)
+	}); err != nil {
 		return nil, err
+	}
+	if dupErr != nil {
+		return nil, dupErr
 	}
 	return os.NewFile(uintptr(dup), f.Name()), nil
 }
