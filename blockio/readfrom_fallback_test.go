@@ -19,6 +19,7 @@ package blockio_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -94,13 +95,21 @@ func TestConnReadFromUserspaceFallback(t *testing.T) {
 		}
 		lr := &io.LimitedReader{R: f, N: limitLen}
 		n1, err := io.Copy(srvConn, lr)
-		if err != nil || n1 != limitLen || lr.N != 0 {
+		if err != nil {
 			errCh <- err
 			return
 		}
+		if n1 != limitLen || lr.N != 0 {
+			errCh <- fmt.Errorf("limited copy: n=%d rem=%d, want %d/0", n1, lr.N, limitLen)
+			return
+		}
 		n2, err := io.Copy(srvConn, f)
-		if err != nil || n2 != int64(len(payload)-limitLen) {
+		if err != nil {
 			errCh <- err
+			return
+		}
+		if wantN2 := int64(len(payload) - limitLen); n2 != wantN2 {
+			errCh <- fmt.Errorf("tail copy: n=%d, want %d", n2, wantN2)
 			return
 		}
 		errCh <- nil
@@ -164,13 +173,21 @@ func TestConnReadFromUMuxUserspaceFallback(t *testing.T) {
 		}()
 		lr := &io.LimitedReader{R: f, N: limitLen}
 		n1, err := io.Copy(srvConn, lr)
-		if err != nil || n1 != limitLen || lr.N != 0 {
+		if err != nil {
 			errCh <- err
 			return
 		}
+		if n1 != limitLen || lr.N != 0 {
+			errCh <- fmt.Errorf("limited copy: n=%d rem=%d, want %d/0", n1, lr.N, limitLen)
+			return
+		}
 		n2, err := io.Copy(srvConn, f)
-		if err != nil || n2 != int64(len(payload)-limitLen) {
+		if err != nil {
 			errCh <- err
+			return
+		}
+		if wantN2 := int64(len(payload) - limitLen); n2 != wantN2 {
+			errCh <- fmt.Errorf("tail copy: n=%d, want %d", n2, wantN2)
 			return
 		}
 		errCh <- nil

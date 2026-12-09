@@ -21,24 +21,36 @@ package filerange
 import (
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/windows"
 )
 
-// Dup returns an independent *os.File referring to the same open file handle
-// as f, non-inheritable, so callers may close f while a queued file range
-// continues reading from the duplicate.
+var (
+	modkernel32    = windows.NewLazySystemDLL("kernel32.dll")
+	procReOpenFile = modkernel32.NewProc("ReOpenFile")
+)
+
+// Dup returns an independent non-inheritable *os.File referring to the same
+// underlying file as f, with its own kernel file pointer, so callers may close
+// f or continue reading/seeking f concurrently while a queued file range reads
+// from the duplicate via ReadAt.
+//
+// ReOpenFile is used instead of DuplicateHandle because DuplicateHandle shares
+// a single kernel FILE_OBJECT (and CurrentByteOffset) between both handles:
+// Go's blocking os.File.ReadAt on Windows emulates pread via Seek+ReadFile+Seek
+// under each *os.File's private lock, which races with concurrent Read/Seek on
+// f when both handles share one FILE_OBJECT.
 //
 // SyscallConn keeps f's handle alive under Go's fd reference lock and refuses
-// closed files instead of passing f.Fd()'s ^uintptr(0) (-1), which aliases
-// GetCurrentProcess()'s pseudo-handle in DuplicateHandle.
+// closed files instead of passing f.Fd()'s ^uintptr(0) (-1).
 func Dup(f *os.File) (*os.File, error) {
 	if f == nil {
 		return nil, os.ErrInvalid
 	}
-	sc, err := f.SyscallConn()
-	if err != nil {
+	if err := procReOpenFile.Find(); err != nil {
 		return nil, err
 	}
-	proc, err := syscall.GetCurrentProcess()
+	sc, err := f.SyscallConn()
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +64,21 @@ func Dup(f *os.File) (*os.File, error) {
 			dupErr = os.ErrClosed
 			return
 		}
-		dupErr = syscall.DuplicateHandle(proc, h, proc, &dup, 0, false, syscall.DUPLICATE_SAME_ACCESS)
+		r0, _, e1 := syscall.SyscallN(
+			procReOpenFile.Addr(),
+			uintptr(h),
+			uintptr(windows.GENERIC_READ),
+			uintptr(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE),
+			0,
+		)
+		dup = syscall.Handle(r0)
+		if dup == syscall.InvalidHandle {
+			if e1 != 0 {
+				dupErr = e1
+			} else {
+				dupErr = syscall.EINVAL
+			}
+		}
 	}); err != nil {
 		return nil, err
 	}
