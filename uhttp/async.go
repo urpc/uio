@@ -21,6 +21,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/readcontrol"
@@ -70,10 +71,11 @@ type streamBody struct {
 	cond    sync.Cond
 	head    *bodyBlock
 	tail    *bodyBlock
-	unread  int
-	phase   streamPhase
-	pausing bool  // the turn found the window full and pauses reads; the reader takes it back
-	err     error // streamFailed's cause
+	unread   int
+	phase    streamPhase
+	pausing  bool  // the turn found the window full and pauses reads; the reader takes it back
+	released bool  // the handler finished or hijacked; no turn pause may outlive it
+	err      error // streamFailed's cause
 	pause *readcontrol.Pause
 	// conn asks for a turn when the connection has no pause owner. Defensive:
 	// every connection uhttp serves comes from its Events, which have one.
@@ -168,18 +170,40 @@ func (s *streamBody) holdTurn() {
 	}
 	_ = s.pause.Pause()
 	s.mu.Lock()
-	taken := !s.pausing
+	taken := !s.pausing || s.released
 	s.mu.Unlock()
 	if taken {
 		_ = s.pause.Resume()
 	}
 }
 
+// testHookFailBodyHold runs on the turn right before holdFailed pauses reads,
+// allowing tests to complete the handler (and its release) inside that gap.
+var testHookFailBodyHold atomic.Pointer[func()]
+
 // holdFailed pauses the connection's reads for good once the body failed: no
-// reader takes this pause back, release does.
+// reader takes this pause back, release does. Re-checked after Pause because a
+// handler woken by fail() can finish and run release() before Pause lands, and
+// a paused connection runs no OnRead to finalize.
 func (s *streamBody) holdFailed() {
-	if s.pause != nil {
-		_ = s.pause.Pause()
+	if s.pause == nil {
+		return
+	}
+	s.mu.Lock()
+	released := s.released
+	s.mu.Unlock()
+	if released {
+		return
+	}
+	if hook := testHookFailBodyHold.Load(); hook != nil {
+		(*hook)()
+	}
+	_ = s.pause.Pause()
+	s.mu.Lock()
+	released = s.released
+	s.mu.Unlock()
+	if released {
+		_ = s.pause.Resume()
 	}
 }
 
@@ -210,6 +234,7 @@ func (s *streamBody) fail(err error) {
 func (s *streamBody) release() {
 	s.mu.Lock()
 	s.pausing = false
+	s.released = true
 	s.mu.Unlock()
 	if s.pause != nil {
 		_ = s.pause.Resume()
@@ -237,6 +262,80 @@ func (s *streamBody) Read(p []byte) (int, error) {
 	h := s.head
 	var drained *bodyBlock
 	for h.r == h.w { // drained blocks ahead of the data; never the tail while unread > 0
+		next := h.next
+		h.next = drained
+		drained = h
+		h = next
+	}
+	s.head = h
+	view := h.buf[h.r:h.w]
+	s.mu.Unlock()
+	putBodyBlocks(drained)
+	n := copy(p, view)
+	s.mu.Lock()
+	h.r += n
+	s.unread -= n
+	drained = nil
+	if h.r == h.w && h != s.tail {
+		s.head = h.next
+		h.next = nil
+		drained = h
+	}
+	resume := s.pausing && s.unread <= streamWindow/2
+	if resume {
+		s.pausing = false
+	}
+	s.mu.Unlock()
+	putBodyBlocks(drained)
+	if resume {
+		if s.pause != nil {
+			_ = s.pause.Resume()
+		} else if s.conn != nil {
+			_ = s.conn.Wake()
+		}
+	}
+	return n, nil
+}
+
+// readDrain is Read bounded by a hard deadline and an optional shutdown flag
+// for post-handler unread body draining. When bytes are already buffered or the
+// stream has ended, no timer is allocated.
+func (s *streamBody) readDrain(p []byte, deadline time.Time, abort *atomic.Bool) (int, error) {
+	s.mu.Lock()
+	if s.unread == 0 && s.phase == streamOpen {
+		if (abort != nil && abort.Load()) || !time.Now().Before(deadline) {
+			s.mu.Unlock()
+			return 0, ErrBodyTimeout
+		}
+		timer := time.AfterFunc(time.Until(deadline), func() {
+			s.mu.Lock()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		})
+		for s.unread == 0 && s.phase == streamOpen {
+			if (abort != nil && abort.Load()) || !time.Now().Before(deadline) {
+				timer.Stop()
+				s.mu.Unlock()
+				return 0, ErrBodyTimeout
+			}
+			s.cond.Wait()
+		}
+		timer.Stop()
+	}
+	if s.unread == 0 || len(p) == 0 {
+		phase, err := s.phase, s.err
+		s.mu.Unlock()
+		switch {
+		case len(p) == 0:
+			return 0, nil
+		case phase == streamFailed:
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	h := s.head
+	var drained *bodyBlock
+	for h.r == h.w {
 		next := h.next
 		h.next = drained
 		drained = h
@@ -333,6 +432,43 @@ func (b *asyncBody) Read(p []byte) (int, error) {
 		p = p[:b.remaining]
 	}
 	n, err := b.src.Read(p)
+	b.remaining -= int64(n)
+	if b.remaining == 0 {
+		b.done = true
+		b.src.retire()
+		if b.consumed != nil {
+			b.consumed.Store(true)
+		}
+		if err == io.EOF {
+			err = nil
+		}
+	}
+	return n, err
+}
+
+func (b *asyncBody) readDrain(p []byte, deadline time.Time, abort *atomic.Bool) (int, error) {
+	if b.done {
+		return 0, io.EOF
+	}
+	if b.remaining < 0 {
+		n, err := b.src.readDrain(p, deadline, abort)
+		if err == io.EOF {
+			b.done = true
+			b.src.retire()
+			if b.consumed != nil {
+				b.consumed.Store(true)
+			}
+		}
+		return n, err
+	}
+	if b.remaining == 0 {
+		b.done = true
+		return 0, io.EOF
+	}
+	if int64(len(p)) > b.remaining {
+		p = p[:b.remaining]
+	}
+	n, err := b.src.readDrain(p, deadline, abort)
 	b.remaining -= int64(n)
 	if b.remaining == 0 {
 		b.done = true

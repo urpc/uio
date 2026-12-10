@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -103,6 +104,7 @@ type httpConn struct {
 	customWD      atomic.Bool // true while an active handler holds a custom SetWriteDeadline
 	poolKeyed     atomic.Bool // true while counted in srv.pool via AddKey
 	gateWatched   atomic.Bool // true once writecontrol.Watch is bound for layered writeGate wakeups
+	peerEOF       atomic.Bool // latched on turn when StateReadEnded is observed (safe off-turn read)
 	registered    bool
 	prev, next    *httpConn
 	selfBox       *any
@@ -251,6 +253,7 @@ func (hc *httpConn) acquirePending() *asyncState {
 		if a := hc.cached; a != nil {
 			hc.cached = nil
 			a.head = a.head[:0]
+			a.smallBody = a.smallBody[:0]
 			hc.pending = a
 		} else {
 			hc.pending = acquireAsyncState(hc)
@@ -312,6 +315,9 @@ func (hc *httpConn) wakeDue() int64 {
 // it fires, onTimer re-evaluates and re-arms for the then-current deadline, so
 // the steady state of a busy connection costs no timer work at all.
 func (hc *httpConn) scheduleWake() {
+	if hc.lingering {
+		return
+	}
 	due := hc.wakeDue()
 	armed := hc.wakeArmedDue.Load()
 	if due == 0 {
@@ -373,6 +379,14 @@ func (hc *httpConn) onRead() error {
 	return err
 }
 
+func (hc *httpConn) peerReadEnded() bool {
+	if hc.conn != nil && hc.conn.State()&uio.StateReadEnded != 0 {
+		hc.peerEOF.Store(true)
+		return true
+	}
+	return false
+}
+
 func (hc *httpConn) onReadLoop() error {
 	for !hc.closed && !hc.lingering {
 		switch hc.state {
@@ -380,6 +394,12 @@ func (hc *httpConn) onReadLoop() error {
 			if hc.pending == nil || len(hc.pending.head) == 0 {
 				chunk := hc.conn.PeekChunk()
 				if len(chunk) == 0 {
+					if hc.peerReadEnded() {
+						hc.idle.Store(false)
+						hc.closed = true
+						_ = hc.conn.Close()
+						return nil
+					}
 					hc.scheduleWake()
 					return nil
 				}
@@ -418,13 +438,34 @@ func (hc *httpConn) onReadLoop() error {
 				}
 			}
 			done, err := hc.accumulateHead()
-			if err != nil || !done {
-				if err == nil && hc.headSince == 0 && hc.lenHead() > 0 {
+			if err != nil {
+				return nil
+			}
+			if !done {
+				if hc.peerReadEnded() && hc.conn.InboundBuffered() == 0 {
+					if hc.lenHead() == 0 {
+						hc.idle.Store(false)
+						hc.closed = true
+						_ = hc.conn.Close()
+						return nil
+					}
+					hc.releasePending()
+					hc.handleParseError(io.ErrUnexpectedEOF)
+					return nil
+				}
+				if hc.headSince == 0 && hc.lenHead() > 0 {
 					// A head's first bytes start its clock. A turn that
 					// brought none leaves the connection to the idle clock.
 					hc.headSince = nowNanoFor(hc.srv.opts.headerTimeout())
 				}
-				hc.scheduleWake() // errored (lingering) or need more head bytes
+				hc.scheduleWake() // need more head bytes
+				hc.idle.Store(true)
+				if hc.srv.shuttingDown.Load() {
+					hc.idle.Store(false)
+					hc.releasePending()
+					hc.closed = true
+					_ = hc.conn.Close()
+				}
 				return nil
 			}
 			hc.headSince = 0
@@ -432,7 +473,12 @@ func (hc *httpConn) onReadLoop() error {
 				return nil
 			}
 		case stateBody:
-			if !hc.bodyReady() {
+			if !hc.accumulateBody() {
+				if hc.peerReadEnded() {
+					hc.releasePending()
+					hc.handleParseError(io.ErrUnexpectedEOF)
+					return nil
+				}
 				if hc.bodySince == 0 {
 					hc.bodySince = nowNanoFor(hc.srv.opts.bodyTimeout())
 				}
@@ -779,7 +825,7 @@ func (hc *httpConn) armWriteDeadline() {
 // completion, checked again after the pause: a completion that came first has
 // already released it, and a paused turn runs no OnRead to finalize.
 func (hc *httpConn) holdReadAhead(done func() bool) {
-	if hc.conn.InboundBuffered() <= hc.lim.maxHeaderBytes {
+	if hc.retained.Load() || hc.conn.InboundBuffered() <= hc.lim.maxHeaderBytes {
 		return
 	}
 	p := hc.ahead.Load()
@@ -791,7 +837,7 @@ func (hc *httpConn) holdReadAhead(done func() bool) {
 		(*hook)()
 	}
 	_ = p.Pause()
-	if done() {
+	if done() || hc.retained.Load() {
 		_ = p.Resume()
 	}
 }
@@ -930,10 +976,28 @@ func (hc *httpConn) dropWriteDeadline() {
 	hc.wdMu.Unlock()
 }
 
-// bodyReady reports whether a small fixed-length body (<= streamWindow) is
-// fully inbound.
-func (hc *httpConn) bodyReady() bool {
-	return hc.pending != nil && int64(hc.conn.InboundBuffered()) >= hc.pending.req.ContentLength
+// accumulateBody drains arriving bytes of a small fixed-length body
+// (<= streamWindow) into pending.smallBody so transport EOF (StateReadEnded)
+// is immediately observable under AllowHalfOpen when a peer truncates mid-body.
+func (hc *httpConn) accumulateBody() bool {
+	a := hc.pending
+	if a == nil {
+		return false
+	}
+	want := int(a.req.ContentLength)
+	for len(a.smallBody) < want {
+		chunk := hc.conn.PeekChunk()
+		if len(chunk) == 0 {
+			return false
+		}
+		need := want - len(a.smallBody)
+		if len(chunk) > need {
+			chunk = chunk[:need]
+		}
+		a.smallBody = append(a.smallBody, chunk...)
+		_, _ = hc.conn.Discard(len(chunk))
+	}
+	return true
 }
 
 // dispatch hands a ready request to handleConnect (for CONNECT) or the server's
@@ -961,6 +1025,12 @@ func (hc *httpConn) dispatch() error {
 func (hc *httpConn) awaitNext() {
 	hc.state = stateHead
 	hc.headSince, hc.bodySince = 0, 0
+	if hc.srv.shuttingDown.Load() || (hc.conn.InboundBuffered() == 0 && hc.peerReadEnded()) {
+		hc.idle.Store(false)
+		hc.closed = true
+		_ = hc.conn.Close()
+		return
+	}
 	if hc.conn.InboundBuffered() > 0 {
 		// Pipelined bytes are already waiting: stay non-idle and defer the
 		// idle clock/wake update until the pipeline drains.
@@ -1100,6 +1170,9 @@ func (hc *httpConn) onTimer() error {
 		// The handler owns the response: its body read fails, and the
 		// connection closes once it returns (the body was not read whole).
 		hc.failBody(ErrBodyTimeout)
+		if hc.asyncFinished() {
+			return hc.finalizeAsync()
+		}
 		return nil
 	}
 	if hc.state == stateHead && hc.lenHead() == 0 {
@@ -1148,6 +1221,7 @@ func (hc *httpConn) releasePoolKey() {
 // goroutine (does not touch turn-only fields such as hc.closed).
 func (hc *httpConn) detachForHandoff() {
 	hc.retained.Store(true)
+	hc.releaseReadAhead()
 	hc.srv.hasDrivers.Store(true)
 	hc.srv.registry.remove(hc)
 	hc.releasePoolKey()

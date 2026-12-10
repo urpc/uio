@@ -524,6 +524,14 @@ func (w *responseWriter) writeGated(p []byte) (int, error) {
 	return written, nil
 }
 
+func (w *responseWriter) armFlushDeadline(err error) error {
+	if err == nil && w.hc != nil && !w.hijacked &&
+		w.hc.srv.opts.writeTimeout() > 0 && w.hc.wdAt.Load() == 0 && w.conn.OutboundBuffered() > 0 {
+		w.hc.armWriteDeadline()
+	}
+	return err
+}
+
 func (w *responseWriter) Flush() error {
 	if w.writeErr != nil {
 		return w.writeErr
@@ -531,7 +539,7 @@ func (w *responseWriter) Flush() error {
 	if w.interimSent && !w.wroteHeader && w.status == 0 {
 		// Only an interim 1xx has been sent: flush it without committing a
 		// final response.
-		return w.recordWriteErr(w.conn.Flush())
+		return w.armFlushDeadline(w.recordWriteErr(w.conn.Flush()))
 	}
 	if w.autoCL {
 		if err := w.commitAutoChunked(); err != nil {
@@ -540,7 +548,7 @@ func (w *responseWriter) Flush() error {
 		if err := w.flushHead(); err != nil {
 			return err
 		}
-		return w.flushBatch()
+		return w.armFlushDeadline(w.flushBatch())
 	}
 	if err := w.ensureHeader(); err != nil {
 		return err
@@ -548,7 +556,7 @@ func (w *responseWriter) Flush() error {
 	if err := w.flushHead(); err != nil {
 		return err
 	}
-	return w.flushBatch()
+	return w.armFlushDeadline(w.flushBatch())
 }
 
 func (w *responseWriter) SendFile(file *os.File, offset, count int64) (int64, error) {
@@ -834,6 +842,21 @@ func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 func (w *responseWriter) finishHijack() uio.Conn {
 	w.hijacked = true
 	w.writeErr = ErrUnsupported
+	if w.req != nil && w.req.async != nil {
+		a := w.req.async
+		if a.body != nil {
+			a.body.release()
+		}
+		if a.deferred {
+			// If Hijack/SwitchProtocols runs synchronously inside ServeHTTP after
+			// Defer(w), auto-transition deferArmed -> deferCalled so returning from
+			// ServeHTTP without calling d.Complete() still retires workerActive.
+			s := a.deferState.Load()
+			if s&3 == deferArmed {
+				a.deferState.CompareAndSwap(s, (s&^3)|deferCalled)
+			}
+		}
+	}
 	if w.hc != nil {
 		w.hc.detachForHandoff()
 	} else {

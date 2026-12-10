@@ -83,34 +83,18 @@ func LoggerWith(cfg LoggerConfig) Middleware {
 			}
 			lw := logWriterPool.Get().(*logResponseWriter)
 			lw.rw = w
+			lw.req = r
+			lw.out = out
+			lw.start = time.Now()
 			lw.written = 0
 			lw.hijacked = false
-			start := time.Now()
+			lw.deferred = false
 			completed := false
 			defer func() {
-				var entry LogEntry
-				if completed {
-					status := lw.rw.Status()
-					if status == 0 && !lw.hijacked {
-						status = uhttp.StatusOK
-					}
-					entry = LogEntry{
-						Method:       r.Method,
-						Path:         bytesToString(r.URI.Path),
-						RawQuery:     bytesToString(r.URI.RawQuery),
-						RemoteAddr:   r.RemoteAddr,
-						RequestID:    GetRequestID(r.Context()),
-						Status:       status,
-						BytesWritten: lw.written,
-						Duration:     time.Since(start),
-						Hijacked:     lw.hijacked,
-					}
+				if lw.deferred {
+					return
 				}
-				lw.rw = nil
-				logWriterPool.Put(lw)
-				if completed {
-					out(entry)
-				}
+				lw.finishAndRecycle(completed)
 			}()
 			next.ServeHTTP(lw, r)
 			completed = true
@@ -140,11 +124,50 @@ var logWriterPool = sync.Pool{
 
 type logResponseWriter struct {
 	rw       uhttp.ResponseWriter
+	req      *uhttp.Request
+	out      func(LogEntry)
+	start    time.Time
 	written  int64
 	hijacked bool
+	deferred bool
 }
 
 var _ uhttp.ResponseWriter = (*logResponseWriter)(nil)
+
+func (w *logResponseWriter) OnDefer() func(completed bool) {
+	w.deferred = true
+	return w.finishAndRecycle
+}
+
+func (w *logResponseWriter) finishAndRecycle(completed bool) {
+	var entry LogEntry
+	out := w.out
+	if completed && w.req != nil {
+		status := w.rw.Status()
+		if status == 0 && !w.hijacked {
+			status = uhttp.StatusOK
+		}
+		entry = LogEntry{
+			Method:       w.req.Method,
+			Path:         bytesToString(w.req.URI.Path),
+			RawQuery:     bytesToString(w.req.URI.RawQuery),
+			RemoteAddr:   w.req.RemoteAddr,
+			RequestID:    GetRequestID(w.req.Context()),
+			Status:       status,
+			BytesWritten: w.written,
+			Duration:     time.Since(w.start),
+			Hijacked:     w.hijacked,
+		}
+	}
+	w.rw = nil
+	w.req = nil
+	w.out = nil
+	w.deferred = false
+	logWriterPool.Put(w)
+	if completed && out != nil {
+		out(entry)
+	}
+}
 
 func (w *logResponseWriter) Unwrap() uhttp.ResponseWriter { return w.rw }
 func (w *logResponseWriter) Header() *uhttp.Header        { return w.rw.Header() }

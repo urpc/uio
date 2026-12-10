@@ -59,12 +59,21 @@ type Server struct {
 	onShutdown        []func()
 	shutdownHooksOnce sync.Once
 	shuttingDown      atomic.Bool
+	dialCtx           context.Context
+	cancelDials       context.CancelFunc
 }
 
 // NewServer builds a Server. Configure transport layers (TLS/KCP/WS) through
 // Server.Listen(addr, uio.WithLayers(...)) for "http over X".
 func NewServer(opts Options) *Server {
-	s := &Server{opts: opts, h: resolveHandler(opts), exec: opts.Executor}
+	dialCtx, cancelDials := context.WithCancel(context.Background())
+	s := &Server{
+		opts:        opts,
+		h:           resolveHandler(opts),
+		exec:        opts.Executor,
+		dialCtx:     dialCtx,
+		cancelDials: cancelDials,
+	}
 	if s.exec == nil {
 		s.pool = defaultPool()
 	}
@@ -93,10 +102,11 @@ func NewServer(opts Options) *Server {
 // on 32-bit platforms when MaxBodyBytes is configured to >= 2 GiB.
 func saturatingInboundLimit(maxBody int64, maxHeader int) int {
 	const maxInt = int64(int(^uint(0) >> 1))
+	const minChunkScanRoom = maxChunkLine + 2
 	if maxBody >= maxInt-int64(maxHeader) {
 		return int(maxInt)
 	}
-	return int(maxBody) + maxHeader
+	return max(int(maxBody)+maxHeader, minChunkScanRoom)
 }
 
 // Events is the underlying Events, an escape hatch for transport layers and
@@ -162,7 +172,13 @@ func (s *Server) Serve(addrs ...string) error {
 }
 
 // Close stops the server immediately, ending live connections.
-func (s *Server) Close() error { return s.ev.Close(nil) }
+func (s *Server) Close() error {
+	s.shuttingDown.Store(true)
+	if s.cancelDials != nil {
+		s.cancelDials()
+	}
+	return s.ev.Close(nil)
+}
 
 // RegisterOnShutdown registers a function to call on Shutdown (matching
 // net/http.Server.RegisterOnShutdown). Each registered function runs in its
@@ -206,10 +222,16 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for s.stats.activeCount() > 0 {
 		select {
 		case <-ctx.Done():
+			if s.cancelDials != nil {
+				s.cancelDials()
+			}
 			_ = s.ev.Close(nil)
 			return ctx.Err()
 		case <-ticker.C:
 		}
+	}
+	if s.cancelDials != nil {
+		s.cancelDials()
 	}
 	return s.ev.Close(nil)
 }

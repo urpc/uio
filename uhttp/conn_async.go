@@ -19,6 +19,7 @@ package uhttp
 import (
 	"bytes"
 	"context"
+	"io"
 	"log"
 	"runtime"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/plocal"
 	"github.com/urpc/uio/internal/readcontrol"
+	"github.com/urpc/uio/uhttp/internal/deferhook"
 )
 
 const (
@@ -76,6 +78,22 @@ func Defer(w ResponseWriter) (Deferred, error) {
 	gen := ((a.deferState.Load() >> 2) + 1) & ((1 << 62) - 1)
 	if gen == 0 {
 		gen = 1
+	}
+	a.deferHooks = a.deferHooks[:0]
+	for cur := w; cur != nil; {
+		if _, ok := cur.(*responseWriter); ok {
+			break
+		}
+		if ic, ok := cur.(deferhook.Interceptor); ok {
+			if fn := ic.OnDefer(); fn != nil {
+				a.deferHooks = append(a.deferHooks, fn)
+			}
+		}
+		u, ok := cur.(interface{ Unwrap() ResponseWriter })
+		if !ok {
+			break
+		}
+		cur = u.Unwrap()
 	}
 	a.deferState.Store((gen << 2) | deferArmed)
 	a.deferred = true
@@ -156,6 +174,7 @@ type asyncState struct {
 	smallReader bytes.Reader
 	ab          asyncBody                // embedded streaming body reader (avoids per-request heap alloc)
 	deferAB     *asyncBody               // active ab saved across deferred ServeHTTP return
+	deferHooks  []func(completed bool)   // wrapper finalize/recycle hooks run on Deferred.Complete
 	deferState  atomic.Uint64            // (gen<<2)|phase; gen is monotonic across recycles
 	batchOut    []byte                   // coalesced response buffer (allocated only when batchCount > 1)
 	probeKV     []headerKV               // lazy header scratch for pipeline batch probing (zero-alloc)
@@ -284,6 +303,10 @@ func (a *asyncState) recycleToPool() {
 	a.ab = asyncBody{}
 	a.deferred = false
 	a.deferAB = nil
+	if len(a.deferHooks) > 0 {
+		clear(a.deferHooks)
+		a.deferHooks = a.deferHooks[:0]
+	}
 	a.dec = nil
 	a.handler = nil
 	a.hc = nil
@@ -339,6 +362,22 @@ func (a *asyncState) retireForHijack() {
 	a.body = nil
 	a.deferAB = nil
 	a.deferred = false
+	clear(a.deferHooks)
+	a.deferHooks = nil
+}
+
+func (a *asyncState) runDeferHooks(completed bool) {
+	if len(a.deferHooks) == 0 {
+		return
+	}
+	hooks := a.deferHooks
+	a.deferHooks = hooks[:0]
+	for i, fn := range hooks {
+		hooks[i] = nil
+		if fn != nil {
+			fn(completed)
+		}
+	}
 }
 
 func (a *asyncState) requestContext() context.Context {
@@ -436,6 +475,7 @@ func (a *asyncState) abortRun(recovered any) {
 		a.deferred = false
 		a.deferAB = nil
 	}
+	a.runDeferHooks(false)
 	if recovered != nil && recovered != ErrAbortHandler {
 		const size = 64 << 10
 		buf := make([]byte, size)
@@ -518,7 +558,14 @@ func (a *asyncState) setupBody(req *Request) *asyncBody {
 // 256 KiB of an unread streamed body (chunked or split-packet fixed-length) is
 // drained after ServeHTTP returns so the HTTP/1.1 keep-alive connection can be
 // reused. Larger unread bodies close the connection instead of draining.
-const maxPostHandlerReadBytes = 256 << 10
+const (
+	maxPostHandlerReadBytes = 256 << 10
+	// postHandlerDrainTimeout bounds total wall-clock time spent draining an
+	// unread request body for keep-alive reuse (matching net/http), so a client
+	// trickling bytes below BodyTimeout cannot pin an executor worker or delay
+	// flushing the response indefinitely.
+	postHandlerDrainTimeout = 250 * time.Millisecond
+)
 
 //go:noinline
 func (a *asyncState) drainUnreadBody(req *Request, ab *asyncBody) {
@@ -539,6 +586,8 @@ func (a *asyncState) drainUnreadBody(req *Request, ab *asyncBody) {
 		a.consumed.Store(true)
 		return
 	}
+	deadline := time.Now().Add(postHandlerDrainTimeout)
+	abort := &a.hc.srv.shuttingDown
 	var scratch [4 << 10]byte
 	left := int64(maxPostHandlerReadBytes)
 	if ab.remaining > 0 && ab.remaining < left {
@@ -552,7 +601,7 @@ func (a *asyncState) drainUnreadBody(req *Request, ab *asyncBody) {
 		} else if int64(len(buf)) > left {
 			buf = buf[:left]
 		}
-		n, err := ab.Read(buf)
+		n, err := ab.readDrain(buf, deadline, abort)
 		if a.consumed.Load() {
 			return
 		}
@@ -648,6 +697,7 @@ func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 	req := &a.req
 	a.deferred = false
 	a.deferAB = nil
+	a.runDeferHooks(true)
 	hc.cancelReqCtx()
 	if ab != nil {
 		a.drainUnreadBody(req, ab)
@@ -677,7 +727,7 @@ func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 		outcome = outcomeHijack
 	case req.hasBody() && !a.consumed.Load():
 		outcome = outcomeLingerUnread
-	case a.broken || req.Close || hc.srv.shuttingDown.Load():
+	case a.broken || req.Close || hc.srv.shuttingDown.Load() || hc.peerEOF.Load():
 		outcome = outcomeClose
 	}
 
@@ -801,6 +851,9 @@ func (a *asyncState) runBatch(hc *httpConn, finished *bool) {
 	st := hc.srv.stats.local()
 	st.totalRequests.Add(uint64(a.batchServed))
 	st.totalResponses.Add(uint64(a.batchServed))
+	if outcome == outcomeKeepAlive && hc.peerEOF.Load() {
+		outcome = outcomeClose
+	}
 	if outcome == outcomeKeepAlive && hc.asyncPhase.Load() == asyncRunning {
 		conn := hc.conn
 		var due, now int64
@@ -860,6 +913,10 @@ func (hc *httpConn) dispatchAsync() error {
 	a.ab = asyncBody{}
 	a.deferred = false
 	a.deferAB = nil
+	if len(a.deferHooks) > 0 {
+		clear(a.deferHooks)
+		a.deferHooks = a.deferHooks[:0]
+	}
 	a.dec = nil
 	a.remaining = req.ContentLength
 	a.finished = false
@@ -898,6 +955,13 @@ func (hc *httpConn) dispatchAsync() error {
 		}
 	case a.remaining == 0:
 		a.finished = true // no body, so no window
+	case !req.ExpectContinue && a.remaining <= streamWindow && int64(len(a.smallBody)) == a.remaining:
+		a.progressAt.Store(0)
+		a.bodyView = a.smallBody
+		a.remaining = 0
+		a.finished = true
+		a.hasSmallBody = true
+		a.consumed.Store(true)
 	case !req.ExpectContinue && a.remaining <= streamWindow && int64(hc.conn.InboundBuffered()) >= a.remaining:
 		a.progressAt.Store(0)
 		// Small fixed-length body already buffered whole in stateBody: detach
@@ -1032,6 +1096,9 @@ func (hc *httpConn) onAsyncRead() error {
 				hc.failBody(a.dec.err)
 			}
 		}
+		if !a.failed && !ended && hc.conn.InboundBuffered() == 0 && hc.peerReadEnded() {
+			hc.failBody(io.ErrUnexpectedEOF)
+		}
 		switch {
 		case a.failed:
 			// failBody held the reads; nothing more to produce.
@@ -1060,7 +1127,7 @@ func (hc *httpConn) onAsyncRead() error {
 	// worker wakes us on completion (if it already finished in the race window,
 	// finalize right away), and pause reads if pipelining passes the read-ahead bound.
 	if (a == nil || a.finished) && !hc.retained.Load() {
-		if hc.conn.InboundBuffered() > 0 && !hc.asyncPhase.CompareAndSwap(asyncRunning, asyncNeedWake) && hc.asyncFinished() {
+		if (hc.conn.InboundBuffered() > 0 || hc.peerReadEnded()) && !hc.asyncPhase.CompareAndSwap(asyncRunning, asyncNeedWake) && hc.asyncFinished() {
 			return hc.finalizeAsync()
 		}
 		hc.holdReadAhead(hc.asyncFinished)
@@ -1105,7 +1172,9 @@ func (hc *httpConn) failBody(err error) {
 	}
 	a.failed = true
 	a.body.fail(err)
-	a.body.holdFailed()
+	if !hc.retained.Load() && !hc.asyncFinished() {
+		a.body.holdFailed()
+	}
 }
 
 // finalizeAsync completes an async request after its handler finished.
@@ -1121,6 +1190,12 @@ func (hc *httpConn) finalizeAsync() error {
 		}
 	}
 	if phase == asyncIdle {
+		if hc.conn.InboundBuffered() == 0 && hc.peerReadEnded() {
+			hc.idle.Store(false)
+			hc.closed = true
+			_ = hc.conn.Close()
+			return nil
+		}
 		// Fast keep-alive completion already recycled asyncState and recorded
 		// hc.lastActive when the response ended; reset to stateHead without
 		// restarting the idle clock so onTimer honors the true IdleTimeout.

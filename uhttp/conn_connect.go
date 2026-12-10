@@ -30,6 +30,11 @@ import (
 // authority, reply 200, then relay the two legs bidirectionally. The connection
 // is hijacked for the tunnel's lifetime (no keep-alive afterwards).
 func (hc *httpConn) handleConnect() error {
+	if hc.srv.shuttingDown.Load() {
+		hc.releasePending()
+		hc.replyError(StatusServiceUnavailable)
+		return nil
+	}
 	dial := hc.srv.opts.ConnectDial
 	if dial == nil {
 		hc.releasePending()
@@ -44,10 +49,14 @@ func (hc *httpConn) handleConnect() error {
 	}
 	conn := hc.conn
 	timeout := hc.srv.opts.ConnectTimeout
+	baseCtx := hc.srv.dialCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	hc.handOver() // the tunnel setup goroutine hands the connection to connectDriver
 	hc.srv.stats.local().totalResponses.Add(1)
 	go func() {
-		ctx := context.Background()
+		ctx := baseCtx
 		var cancel context.CancelFunc
 		if timeout > 0 {
 			ctx, cancel = context.WithTimeout(ctx, timeout)
@@ -122,8 +131,15 @@ func (d *connectDriver) touch() {
 }
 
 func (d *connectDriver) OnRead(c uio.Conn) error {
-	d.touch()
-	return d.Bridge.OnRead(c)
+	// Timer and wake turns run OnRead right after OnTimer even when no new
+	// bytes arrived; touch the idle clock only when buffered input actually
+	// moved, so an empty timer re-arm never refreshes its own deadline.
+	before := c.InboundBuffered()
+	err := d.Bridge.OnRead(c)
+	if before > 0 && c.InboundBuffered() < before {
+		d.touch()
+	}
+	return err
 }
 
 func (d *connectDriver) OnBytesRead(c uio.Conn, n int) {

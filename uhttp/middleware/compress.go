@@ -141,9 +141,13 @@ func CompressWith(cfg CompressConfig) Middleware {
 			cw.status = 0
 			cw.buf = cw.buf[:0]
 			cw.hijacked = false
+			cw.deferred = false
 
 			completed := false
 			defer func() {
+				if cw.deferred {
+					return
+				}
 				cw.finish(completed)
 				cw.reset()
 				compressWriterPool.Put(cw)
@@ -180,9 +184,19 @@ type compressResponseWriter struct {
 	status   int
 	buf      []byte
 	hijacked bool
+	deferred bool
 }
 
 var _ uhttp.ResponseWriter = (*compressResponseWriter)(nil)
+
+func (w *compressResponseWriter) OnDefer() func(completed bool) {
+	w.deferred = true
+	return func(completed bool) {
+		w.finish(completed)
+		w.reset()
+		compressWriterPool.Put(w)
+	}
+}
 
 func (w *compressResponseWriter) reset() {
 	if w.gz != nil {
@@ -201,6 +215,7 @@ func (w *compressResponseWriter) reset() {
 		w.buf = w.buf[:0]
 	}
 	w.hijacked = false
+	w.deferred = false
 }
 
 func (w *compressResponseWriter) Unwrap() uhttp.ResponseWriter { return w.rw }
