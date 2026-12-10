@@ -109,6 +109,11 @@ const (
 	rescueEvery  = int64(time.Millisecond)
 	rescueStalls = 4
 	idleTicks    = int64(MaxIdle / janitorTick)
+	// homeReserve is the worker quota each shard retains for its own tasks so
+	// cross-shard borrowing under blocking work on another shard cannot exhaust
+	// healthy shards' MaxWorkers budget.
+	homeReserve = max(MaxWorkers/8, 1)
+	maxBorrowed = MaxWorkers - homeReserve
 )
 
 // Pool runs tasks of type T. Create it with New.
@@ -175,8 +180,9 @@ type shard[T any] struct {
 	running   atomic.Int32 // workers draining this shard's queue now
 	idleCount atomic.Int32 // len(idle), for borrowers that look without mu
 	mu        sync.Mutex
-	idle      []*worker[T] // parked workers, the most recently parked last
-	live      int32        // started workers not yet exited; guarded by mu
+	idle []*worker[T] // parked workers, the most recently parked last
+	live int32        // started workers not yet exited; guarded by mu
+	lent int32        // workers of this shard currently lent out; guarded by mu
 	// rescueHead is head at the last Rescue scan and stalls the scans in a
 	// row that found the queue stalled; only a scan touches them, one at a
 	// time (see Pool.rescuing).
@@ -197,6 +203,7 @@ type worker[T any] struct {
 	home   *shard[T]
 	wake   chan *shard[T] // the shard to serve next; nil to exit
 	parked int64          // janitor clock when it last parked; guarded by home.mu
+	lent   bool           // serving a foreign shard; guarded by home.mu
 }
 
 // New creates a pool for procs Ps: procs base shards, and room to grow to 4×
@@ -626,16 +633,30 @@ func (s *shard[T]) wakeIdle(target *shard[T]) bool {
 	if s.idleCount.Load() == 0 {
 		return false
 	}
+	if target != s && s.hasTask() {
+		return false
+	}
 	s.mu.Lock()
 	last := len(s.idle) - 1
 	if last < 0 {
 		s.mu.Unlock()
 		return false
 	}
+	if target != s {
+		remainingHome := last + int(MaxWorkers-s.live)
+		if s.lent >= maxBorrowed || (s.lent > 0 && remainingHome < homeReserve) {
+			s.mu.Unlock()
+			return false
+		}
+	}
 	w := s.idle[last]
 	s.idle[last] = nil
 	s.idle = s.idle[:last]
 	s.idleCount.Add(-1)
+	if target != s {
+		s.lent++
+		w.lent = true
+	}
 	s.mu.Unlock()
 	w.wake <- target
 	return true
@@ -647,19 +668,27 @@ func (s *shard[T]) wakeIdle(target *shard[T]) bool {
 // the pool running has counted its worker before Stop waits for the workers.
 func (s *shard[T]) start(target *shard[T]) bool {
 	pool := s.owner
+	lent := target != s
+	limit := int32(MaxWorkers)
+	if lent {
+		limit = maxBorrowed
+	}
 	s.mu.Lock()
-	if s.live >= MaxWorkers || pool.stopped.Load() {
+	if s.live >= limit || (lent && s.lent >= maxBorrowed) || pool.stopped.Load() {
 		s.mu.Unlock()
 		return false
 	}
 	s.live++
+	if lent {
+		s.lent++
+	}
 	grown := s.live > 1
 	pool.workers.Add(1)
 	s.mu.Unlock()
 	if grown {
 		pool.janitor.Do(func() { go pool.retireIdleWorkers() })
 	}
-	w := &worker[T]{home: s, wake: make(chan *shard[T], 1)}
+	w := &worker[T]{home: s, wake: make(chan *shard[T], 1), lent: lent}
 	go w.run(target)
 	return true
 }
@@ -736,6 +765,10 @@ func (w *worker[T]) run(target *shard[T]) {
 func (w *worker[T]) park(pool *Pool[T]) *shard[T] {
 	home := w.home
 	home.mu.Lock()
+	if w.lent {
+		home.lent--
+		w.lent = false
+	}
 	if pool.stopped.Load() {
 		home.live--
 		home.mu.Unlock()
