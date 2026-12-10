@@ -45,6 +45,7 @@ type listener struct {
 	fd         int            // fd
 	addr       string         // address
 	tcp        bool           // a TCP stream listener: accepted peers are IP addresses
+	packet     bool           // a packet-boundary stream listener (e.g. unixpacket)
 	pair       *addrPair      // local listen address, shared by accepted connections
 	ln         net.Listener   // tcp/unix listener
 	file       *os.File       // file
@@ -639,5 +640,6 @@ func (ld *acceptor) listen(addr string, reusePort bool, control SocketControl) (
 	}
 	l.network = u.Scheme
 	l.tcp = strings.HasPrefix(u.Scheme, "tcp")
+	l.packet = packetNetwork(u.Scheme) && l.udp == nil
 	return &l, syscall.SetNonblock(l.fd, true)
 }

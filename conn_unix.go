@@ -76,6 +76,12 @@ const (
 	// owns, or owned until the next read round, the socket's input (see
 	// zeroCopyState.spliceMode). Only the connection's turn clears it.
 	spliceReadFlag
+	// packetBoundaryFlag marks a message-boundary descriptor handled without
+	// unixUDPState (unixpacket, raw ip, or adopted dgram/seqpacket): one read
+	// returns at most one message even when more messages sit queued behind it,
+	// so edge-triggered readRound must drain until EAGAIN instead of stopping on
+	// a short read.
+	packetBoundaryFlag
 )
 
 type fdConn struct {

@@ -272,8 +272,9 @@ type closePlan struct {
 // timerSlot is one layer's timer: when it is due, and the interval it
 // repeats at, if any.
 type timerSlot struct {
-	when  time.Time
-	every time.Duration
+	when    time.Time
+	dueMono int64
+	every   time.Duration
 }
 
 // stackDrainBound is a graceful close's timer while queued SendFile ranges
@@ -283,10 +284,25 @@ type stackDrainBound struct {
 	wait  time.Duration
 }
 
+func (c *stack) drainingPending() bool {
+	if c.filePumps.Load() > 0 {
+		return true
+	}
+	if !c.holders {
+		return false
+	}
+	plan := c.closePlan.Load()
+	if plan == nil || !plan.graceful {
+		return false
+	}
+	return c.heldBelow(plan.from) > 0
+}
+
 func (c *stack) armFileDrain() {
-	if c.fileDrain.Load() != nil || c.closedStack() || c.filePumps.Load() == 0 {
+	if c.fileDrain.Load() != nil || c.closedStack() || !c.drainingPending() {
 		return
 	}
+	c.enableWriteWatch()
 	wait := lingerTimeout
 	bound := &stackDrainBound{wait: wait}
 	bound.timer = time.AfterFunc(wait, c.escalateFileDrain)
@@ -294,7 +310,7 @@ func (c *stack) armFileDrain() {
 		bound.timer.Stop()
 		return
 	}
-	if c.closedStack() || c.filePumps.Load() == 0 || c.state.Load()&stackPhaseMask != stackDraining {
+	if c.closedStack() || !c.drainingPending() || c.state.Load()&stackPhaseMask != stackDraining {
 		c.stopFileDrain()
 	}
 }
@@ -312,10 +328,14 @@ func (c *stack) stopFileDrain() {
 }
 
 func (c *stack) escalateFileDrain() {
-	if c.state.Load()&stackPhaseMask != stackDraining || c.filePumps.Load() == 0 {
+	if c.state.Load()&stackPhaseMask != stackDraining {
 		return
 	}
-	c.stopFileDrain()
+	bound := c.fileDrain.Swap(nil)
+	if bound == nil {
+		return
+	}
+	bound.timer.Stop()
 	c.closePlan.Swap(nil)
 	var cause error = net.ErrClosed
 	if held := c.closeCause.Load(); held != nil && *held != nil {
@@ -337,20 +357,50 @@ func (c *stack) turn() error {
 		c.turnAsked.Store(false)
 	}
 	if c.over() {
-		// Closing — a graceful close waiting for its queue, or aborted with
-		// the socket's close still to come: what arrives is no longer
-		// anyone's, and kept it would grow for as long as the queue takes
-		// to drain. A close a layer began for itself walks here.
-		_, _ = c.socket.Discard(c.socket.InboundBuffered())
-		if c.filePumps.Load() > 0 && c.state.Load()&stackPhaseMask == stackDraining {
-			c.enterTurnOwner()
-			_, more, err := c.pumpFiles()
-			c.runTurnEnds()
-			c.leaveTurnOwner()
-			if err != nil {
-				return c.failTurn(err)
+		// While a graceful drain still has queued SendFile ranges or unacknowledged
+		// layer output below the close initiator (e.g. ARQ ACKs needed by ukcp),
+		// keep running opened layers' timers and inbound processing so ACKs/window
+		// updates drain the queue, discarding anything delivered to the Handler.
+		if c.state.Load()&stackPhaseMask == stackDraining && c.drainingPending() {
+			from := int32(len(c.layers))
+			if plan := c.closePlan.Load(); plan != nil {
+				from = plan.from
 			}
-			if c.filePumps.Load() > 0 {
+			heldBefore := c.heldBelow(from)
+			c.enterTurnOwner()
+			due := c.takeDue()
+			var lerr error
+			for _, layer := range c.layers {
+				if !layer.opened.Load() {
+					break
+				}
+				if due&(1<<uint(layer.index)) != 0 {
+					if lerr = layer.conn.OnTimer(layerCtx{layer}); lerr != nil {
+						break
+					}
+				}
+				if lerr = c.inbound(layer); lerr != nil {
+					break
+				}
+			}
+			if len(c.layers) > 0 {
+				c.layers[len(c.layers)-1].releaseDelivery()
+			}
+			c.releaseEmptyDeliveries()
+			pumped, more := false, false
+			if lerr == nil && c.filePumps.Load() > 0 {
+				pumped, more, lerr = c.pumpFiles()
+			}
+			c.runTurnEnds()
+			c.noteQueueRoom(pumped)
+			c.leaveTurnOwner()
+			if lerr != nil {
+				return c.failTurn(lerr)
+			}
+			if c.drainingPending() {
+				if pumped || c.heldBelow(from) < heldBefore {
+					c.resetFileDrain()
+				}
 				c.armFileDrain()
 				if more {
 					c.requestTurn()
@@ -358,6 +408,8 @@ func (c *stack) turn() error {
 				return nil
 			}
 			c.stopFileDrain()
+		} else {
+			_, _ = c.socket.Discard(c.socket.InboundBuffered())
 		}
 		c.runClosePlan()
 		c.settle()
@@ -524,6 +576,26 @@ func (c *stack) beginClosing(initiator int, graceful bool) bool {
 	}
 }
 
+func (c *stack) narrowDrainingInitiator(initiator int) bool {
+	want := uint32(initiator + 1)
+	for {
+		state := c.state.Load()
+		if state&stackPhaseMask != stackDraining || state>>stackPhaseBits <= want {
+			return false
+		}
+		next := want<<stackPhaseBits | stackDraining
+		if c.state.CompareAndSwap(state, next) {
+			return true
+		}
+	}
+}
+
+func (c *stack) dropFilesFrom(minIndex int) {
+	for i := max(minIndex, 0); i < len(c.layers); i++ {
+		c.layers[i].closeFiles()
+	}
+}
+
 // markOpen turns an opening stack open: every layer and the Handler opened.
 func (c *stack) markOpen() {
 	for {
@@ -581,15 +653,30 @@ const (
 	stackPhaseMask = 1<<stackPhaseBits - 1
 )
 
+func (c *stack) mayRunTurnEnd(index int) bool {
+	if c.noLayerCalls() {
+		return false
+	}
+	switch c.state.Load() & stackPhaseMask {
+	case stackOpening, stackOpen:
+		return true
+	case stackDraining:
+		plan := c.closePlan.Load()
+		return plan != nil && plan.graceful && int32(index) < plan.from
+	default:
+		return false
+	}
+}
+
 func (c *stack) runTurnEnds() {
 	c.markTurnEnding()
 	if c.socketTurn == nil {
 		c.turnOwner.Store(0)
 	}
-	if c.hasTurnEnd && !c.over() {
+	if c.hasTurnEnd && !c.noLayerCalls() {
 		for i := len(c.layers) - 1; i >= 0; i-- {
 			node := c.layers[i]
-			if node.ops&opTurnEnd != 0 && node.opened.Load() && !c.over() {
+			if node.ops&opTurnEnd != 0 && node.opened.Load() && c.mayRunTurnEnd(node.index) {
 				node.conn.(layerTurnEnder).OnTurnEnd(layerCtx{node})
 			}
 		}
@@ -633,7 +720,7 @@ func (c *stack) notifyWrite(sent int) {
 	if c.closedStack() {
 		return
 	}
-	if c.filePumps.Load() > 0 {
+	if c.filePumps.Load() > 0 || c.fileDrain.Load() != nil {
 		if sent > 0 {
 			c.resetFileDrain()
 		}
@@ -702,9 +789,21 @@ func (c *stack) noteHeldPeak() {
 
 // heldOutput is the output the layers hold of their own.
 func (c *stack) heldOutput() int {
+	return c.heldBelow(int32(len(c.layers)))
+}
+
+func (c *stack) heldBelow(from int32) int {
+	if !c.holders || from <= 0 {
+		return 0
+	}
+	end := min(int(from), len(c.layers))
+	start := max(c.firstHeld, 0)
+	if start >= end {
+		return 0
+	}
 	held := 0
-	for _, layer := range c.layers[max(c.firstHeld, 0):] {
-		if layer.ops&opHeld != 0 {
+	for _, layer := range c.layers[start:end] {
+		if layer.ops&opHeld != 0 && layer.opened.Load() {
 			held += layer.conn.(OutboundHolder).OutboundHeld(layerCtx{layer})
 		}
 	}
@@ -938,6 +1037,11 @@ func (c *stack) inbound(layer *layerNode) error {
 		if layer.lower.ReadPaused() {
 			return nil
 		}
+		// Pacing is not an EOF hold: once the turn reaches this layer unpaused,
+		// clear unpaced before any inboundFull or deliverBound early return so a
+		// consumer that stops reading at EOF cannot strand ended() false; if the
+		// consumer later drains below the bound, inboundRoom / roomMade re-arms it.
+		layer.unpaced.Store(false)
 		// Only the bottom layer stops at the limit: it is the one taking new
 		// bytes from the socket. The layers above go on moving what the stack
 		// holds up to the Handler, which must be able to read it. A packet
@@ -955,7 +1059,6 @@ func (c *stack) inbound(layer *layerNode) error {
 			layer.paced.Store(true)
 			return nil
 		}
-		layer.unpaced.Store(false)
 		below, _ := layer.lower.(*layerNode)
 		if below != nil {
 			below.woken.Store(false)
@@ -976,8 +1079,10 @@ func (c *stack) inbound(layer *layerNode) error {
 		}
 		if packetBottom {
 			// The turn carried one datagram. Reading on would hand the layer
-			// whatever it left of it as if it were another packet; the
-			// connection drops that tail when the turn returns.
+			// whatever it left of it as if it were another packet; drop any
+			// unconsumed tail here so non-UDP packet sockets (unixpacket, ip)
+			// uphold the same one-datagram-per-OnRead contract as UDP.
+			_, _ = layer.lower.Discard(-1)
 			return nil
 		}
 		after := layer.waitingBelow()
@@ -1068,34 +1173,36 @@ func (c *stack) openUpTo() {
 		if !c.layers[len(c.layers)-1].openUp() {
 			return // the top layer has not opened the layers above it
 		}
-		if probe := c.probe.Load(); probe != nil && probe.claimed.Load() {
-			// The dial gave up while a layer opened, and closes the
-			// connection: the Handler never hears of it.
+		probe := c.probe.Swap(nil)
+		if probe != nil && !probe.beginOpen() {
+			// The dial gave up before or as the top layer opened, and closes
+			// the connection: the Handler never hears of it.
 			return
 		}
 		// The Handler opens last, the stack turns open with it, and the dial
 		// settles in the same step: DialContext returns a conn only after the
 		// Handler's OnOpen returned, so the conn a dial holds is never one
-		// the Handler has not heard of. A close that claimed the stack first
-		// keeps it out — probe.settle finds the probe claimed and fails.
+		// the Handler has not heard of, and a context cancellation arriving
+		// while OnOpen runs waits for finishOpen/failOpen rather than
+		// returning an error after OnOpen already ran.
 		c.topOpen.Store(true)
 		c.reaim()
 		c.top.OnOpen(c.topConn())
 		if c.over() {
 			// The Handler closed under its own OnOpen: the dial hears the
 			// cause, not a settled connection already closing.
-			if probe := c.probe.Swap(nil); probe != nil {
+			if probe != nil {
 				cause := net.ErrClosed
 				if held := c.closeCause.Load(); held != nil {
 					cause = *held
 				}
-				probe.fail(cause)
+				probe.failOpen(cause)
 			}
 			return
 		}
 		c.markOpen()
-		if probe := c.probe.Swap(nil); probe != nil {
-			probe.settle(c.topConn())
+		if probe != nil {
+			probe.finishOpen(c.topConn())
 		}
 		return
 	}
@@ -1257,14 +1364,15 @@ func (c *stack) setTimer(slot int, when time.Time, every time.Duration) error {
 			c.timers = make([]timerSlot, len(c.layers)+1)
 		}
 	}
-	wasActive := !c.timers[slot].when.IsZero()
-	c.timers[slot] = timerSlot{when: when, every: every}
+	wasActive := c.timers[slot].dueMono != 0
+	dueMono := monoDeadlineNano(when)
+	c.timers[slot] = timerSlot{when: monoAnchorTime(when, dueMono), dueMono: dueMono, every: every}
 	if when.IsZero() {
 		c.refreshTimersActiveLocked()
 	} else if !wasActive {
 		c.hasTimers.Store(true)
 	}
-	return c.aimLocked(time.Time{})
+	return c.aimLocked(0)
 }
 
 // refreshTimersActiveLocked updates the lock-free guard used by takeDue and
@@ -1272,34 +1380,38 @@ func (c *stack) setTimer(slot int, when time.Time, every time.Duration) error {
 // or consumed, so a zero value means no slot can wake the connection.
 func (c *stack) refreshTimersActiveLocked() {
 	for _, slot := range c.timers {
-		if !slot.when.IsZero() {
+		if slot.dueMono != 0 {
 			return // clearing one slot cannot deactivate another
 		}
 	}
 	c.hasTimers.Store(false)
 }
 
-// aimLocked aims the socket's wake slot at the earliest timer. fired is the
-// socket deadline that just brought a turn, if one did: the socket no
-// longer holds it, so it must be armed again even when unchanged. It
-// requires timerMu.
-func (c *stack) aimLocked(fired time.Time) error {
-	var earliest time.Time
+// aimLocked aims the socket's wake slot at the earliest timer. firedMono is
+// the monotonic socket deadline that just brought a turn, if one did: the
+// socket no longer holds it, so it must be armed again even when unchanged.
+// It requires timerMu.
+func (c *stack) aimLocked(firedMono int64) error {
+	var (
+		earliestMono int64
+		earliestWhen time.Time
+	)
 	for i, slot := range c.timers {
-		if !slot.when.IsZero() && c.slotOpen(i) && (earliest.IsZero() || slot.when.Before(earliest)) {
-			earliest = slot.when
+		if slot.dueMono != 0 && c.slotOpen(i) && (earliestMono == 0 || slot.dueMono < earliestMono) {
+			earliestMono = slot.dueMono
+			earliestWhen = slot.when
 		}
 	}
-	if earliest.Equal(c.armed) && fired.IsZero() {
+	if earliestMono == c.armedNano.Load() && firedMono == 0 {
 		return nil
 	}
-	c.armed = earliest
-	if earliest.IsZero() {
-		c.armedNano.Store(0)
-	} else {
-		c.armedNano.Store(max(earliest.UnixNano(), 1))
+	c.armedNano.Store(earliestMono)
+	if earliestMono == 0 {
+		c.armed = time.Time{}
+		return c.socket.SetWakeDeadline(time.Time{})
 	}
-	return c.socket.SetWakeDeadline(earliest)
+	c.armed = earliestWhen
+	return c.socket.SetWakeDeadline(earliestWhen)
 }
 
 // reaim aims the socket's wake again once a layer opened, so a timer it
@@ -1310,7 +1422,7 @@ func (c *stack) reaim() {
 	}
 	c.timerMu.Lock()
 	if c.timers != nil && !c.closedStack() {
-		_ = c.aimLocked(time.Time{})
+		_ = c.aimLocked(0)
 	}
 	c.timerMu.Unlock()
 }
@@ -1323,7 +1435,7 @@ func (c *stack) takeDue() uint64 {
 		return 0
 	}
 	dueNano := c.armedNano.Load()
-	if dueNano == 0 || wakeDeadlineFarFuture(dueNano) || time.Now().UnixNano() < dueNano {
+	if dueNano == 0 || wakeDeadlineFarFuture(dueNano) || monoNowNano() < dueNano {
 		return 0
 	}
 	c.timerMu.Lock()
@@ -1331,34 +1443,34 @@ func (c *stack) takeDue() uint64 {
 	if c.timers == nil {
 		return 0
 	}
-	now := time.Now()
+	nowMono := monoNowNano()
 	var due uint64
 	cleared := false
 	for i := range c.timers {
 		slot := &c.timers[i]
-		if slot.when.IsZero() || slot.when.After(now) || !c.slotOpen(i) {
+		if slot.dueMono == 0 || slot.dueMono > nowMono || !c.slotOpen(i) {
 			continue
 		}
 		due |= 1 << uint(i)
 		if slot.every > 0 {
-			slot.when = slot.when.Add(slot.every)
-			if !slot.when.After(now) {
-				slot.when = now.Add(slot.every)
-			}
+			step := int64(slot.every)
+			slot.dueMono += ((nowMono-slot.dueMono)/step + 1) * step
+			slot.when = monoEpoch.Add(time.Duration(slot.dueMono - 1))
 		} else {
 			slot.when = time.Time{}
+			slot.dueMono = 0
 			cleared = true
 		}
 	}
 	if cleared {
 		c.refreshTimersActiveLocked()
 	}
-	fired := time.Time{}
-	if !c.armed.IsZero() && !c.armed.After(now) {
-		fired = c.armed
+	firedMono := int64(0)
+	if armed := c.armedNano.Load(); armed != 0 && armed <= nowMono {
+		firedMono = armed
 	}
-	if due != 0 || !fired.IsZero() {
-		_ = c.aimLocked(fired)
+	if due != 0 || firedMono != 0 {
+		_ = c.aimLocked(firedMono)
 	}
 	return due
 }

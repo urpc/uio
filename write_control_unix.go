@@ -228,7 +228,39 @@ func directSocketOf(c Conn) writecontrol.DirectSocket {
 }
 
 func (conn *fdConn) directSendClosed() bool {
-	return conn.outputClosed() || conn.events().closing.Load() || conn.loop.stopping.Load()
+	if conn.outputClosed() || conn.loop == nil || conn.loop.stopping.Load() {
+		return true
+	}
+	ev := conn.events()
+	return ev != nil && ev.closing.Load()
+}
+
+// claimDirectSendOutside acquires loop I/O liveness and the write claim for an
+// off-turn zero-copy send (sendfile or splice), re-checking close/CloseWrite
+// state after claiming so an off-turn syscall never races shutdown(SHUT_WR) or
+// loop teardown. When claimed is true, the caller holds both loop.acquireIO()
+// and the write claim and must call conn.loop.releaseIO() after finishDirectSend.
+func (conn *fdConn) claimDirectSendOutside() (claimed, closed bool) {
+	if conn.loop == nil || conn.directSendClosed() {
+		return false, true
+	}
+	if !conn.outboundEmpty() ||
+		conn.writeState.Load()&(writeOwnerFlag|writeBlockedFlag|writeFailedFlag|writeOpenedFlag) != writeOpenedFlag {
+		return false, false
+	}
+	if !conn.loop.acquireIO() {
+		return false, conn.directSendClosed()
+	}
+	if !conn.claimDirectSend() {
+		conn.loop.releaseIO()
+		return false, conn.directSendClosed()
+	}
+	if conn.directSendClosed() || conn.writeFailed() {
+		conn.releaseWriteAndKick()
+		conn.loop.releaseIO()
+		return false, true
+	}
+	return true, false
 }
 
 // acquireDirectSend runs the shared eligibility, shutdown, budget, loop-IO,

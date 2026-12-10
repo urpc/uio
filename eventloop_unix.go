@@ -676,8 +676,15 @@ func (loop *eventLoop) accept(l *listener, scratch *loopWaiter) (more bool, err 
 		conn := &fdConn{}
 		conn.entry = l.entry
 		conn.fd = int32(nfd)
+		var initFlags uint32
 		if !l.controlled {
-			conn.flags.Store(offTurnCloseFlag)
+			initFlags |= offTurnCloseFlag
+		}
+		if l.packet {
+			initFlags |= packetBoundaryFlag
+		}
+		if initFlags != 0 {
+			conn.flags.Store(initFlags)
 		}
 		if l.acceptLocal {
 			conn.loop = loop
@@ -860,6 +867,8 @@ func (loop *eventLoop) shutdown(err error) {
 		if conn.loop == loop {
 			if finalErr, ok := conn.teardown(err); ok {
 				conn.scheduleCloseCallback(finalErr)
+			} else if conn.close.phase.Load() == closeResourcesReleased {
+				conn.scheduleCloseCallback(err)
 			}
 		}
 	}
@@ -873,6 +882,8 @@ func (loop *eventLoop) shutdown(err error) {
 	for server := range servers {
 		if finalErr, ok := server.teardown(err); ok {
 			server.scheduleCloseCallback(finalErr)
+		} else if server.close.phase.Load() == closeResourcesReleased {
+			server.scheduleCloseCallback(err)
 		}
 	}
 	if loop.ioPoolOwner {

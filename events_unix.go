@@ -43,6 +43,17 @@ func detachNetConn(conn net.Conn) (fd int, local, remote net.Addr, err error) {
 	return fd, local, remote, nil
 }
 
+func isPacketBoundarySocket(fd int, local, remote net.Addr) bool {
+	if local != nil && packetNetwork(local.Network()) {
+		return true
+	}
+	if remote != nil && packetNetwork(remote.Network()) {
+		return true
+	}
+	soType, err := syscall.GetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_TYPE)
+	return err == nil && soType != syscall.SOCK_STREAM
+}
+
 func (ev *Events) newAdoptedConn(conn net.Conn) (*fdConn, error) {
 	fd, local, remote, err := detachNetConn(conn)
 	if err != nil {
@@ -53,6 +64,9 @@ func (ev *Events) newAdoptedConn(conn net.Conn) (*fdConn, error) {
 		fd:         int32(fd),
 	}
 	fdc.setRemoteAddr(remote)
+	if isPacketBoundarySocket(fd, local, remote) {
+		fdc.flags.Store(packetBoundaryFlag)
+	}
 	return fdc, nil
 }
 
@@ -69,6 +83,8 @@ func (ev *Events) newDialedConn(scheme string, conn net.Conn) (*fdConn, error) {
 		fdc.udp = &unixUDPState{groEnabled: max(ev.readBufSize, ev.ReadBufferSize) >= 64<<10 && socket.EnableGRO(fd)}
 	case scheme == "unixgram":
 		fdc.udp = &unixUDPState{isUnix: true}
+	case packetNetwork(scheme):
+		fdc.flags.Store(packetBoundaryFlag)
 	}
 	return fdc, nil
 }

@@ -72,16 +72,26 @@ func (l *layerNode) ensureWriteControl() *writecontrol.Control {
 	// and check OutboundBuffered before the socket watch is live.
 	l.stack.enableWriteWatch()
 	inexact := l.stack.firstHeld >= 0 && l.stack.firstHeld <= l.index
-	limit := 0
-	if l.isTop() {
-		limit = l.stack.limit
-	}
+	limit := l.effectiveOutboundLimit()
 	c := writecontrol.NewWithLimit(inexact, limit)
 	c.SetStateFunc(l.offTurnWriteState)
 	if !l.writeControl.CompareAndSwap(nil, c) {
 		c = l.writeControl.Load()
 	}
 	return c
+}
+
+func (l *layerNode) effectiveOutboundLimit() int {
+	limit := l.stack.limit
+	for i := 0; i <= l.index && i < len(l.stack.layers); i++ {
+		node := l.stack.layers[i]
+		if lim, ok := node.conn.(interface{ OutboundLimit(LayerContext) int }); ok {
+			if b := lim.OutboundLimit(layerCtx{node}); b > 0 && (limit == 0 || b < limit) {
+				limit = b
+			}
+		}
+	}
+	return limit
 }
 
 func (l *layerNode) offTurnWriteState() writecontrol.StateBits {

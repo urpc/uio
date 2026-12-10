@@ -166,11 +166,11 @@ func (conn *fdConn) fireWakeTimer() (skipRead bool, err error) {
 	if wakeDeadlineFarFuture(due) {
 		return false, nil
 	}
-	if time.Now().UnixNano() < due {
+	if monoNowNano() < due {
 		return false, nil
 	}
 	wake.mu.Lock()
-	now := time.Now().UnixNano()
+	now := monoNowNano()
 	if !wake.armed || now < wake.due {
 		wake.mu.Unlock()
 		return false, nil
@@ -198,9 +198,10 @@ func (conn *fdConn) fireWakeTimer() (skipRead bool, err error) {
 // setter or a consuming turn cannot split them.
 func (conn *fdConn) armWake(when time.Time, every time.Duration) {
 	w := conn.wakeState()
+	due := monoDeadlineNano(when)
 	w.mu.Lock()
-	w.armed, w.due, w.period = true, when.UnixNano(), int64(every)
-	w.dueNano.Store(max(w.due, 1))
+	w.armed, w.due, w.period = true, due, int64(every)
+	w.dueNano.Store(due)
 	conn.loop.wakeWheel().Arm(w.entry, when, every)
 	w.mu.Unlock()
 }
@@ -343,7 +344,7 @@ func advanceWakeCoarseNow(ns int64) {
 func acquireWakeCoarseClock() {
 	wakeCoarseMu.Lock()
 	if wakeCoarseRefs == 0 {
-		wakeCoarseNow.Store(time.Now().UnixNano())
+		wakeCoarseNow.Store(monoNowNano())
 		stop := make(chan struct{})
 		done := make(chan struct{})
 		wakeCoarseStop = stop
@@ -382,8 +383,8 @@ func runWakeCoarseClock(stop <-chan struct{}, done chan<- struct{}) {
 		select {
 		case <-stop:
 			return
-		case now := <-ticker.C:
-			advanceWakeCoarseNow(now.UnixNano())
+		case <-ticker.C:
+			advanceWakeCoarseNow(monoNowNano())
 		}
 	}
 }

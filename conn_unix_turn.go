@@ -250,11 +250,16 @@ func (conn *fdConn) finishIOTask() {
 	}
 	left := conn.taskState.And(^taskScheduledBit)
 	rescheduled := false
-	if left&^taskScheduledBit != 0 && !conn.loop.ioStopped() && conn.close.phase.Load() != closeCallbackDelivered &&
-		conn.taskState.Or(taskScheduledBit)&taskScheduledBit == 0 {
-		rescheduled = true // the current reservation moves to the next turn
-		if !conn.loop.ioPool.submit(conn) {
-			conn.handleIOSubmitFailure(net.ErrClosed)
+	if left&^taskScheduledBit != 0 && conn.close.phase.Load() != closeCallbackDelivered {
+		if !conn.loop.ioStopped() {
+			if conn.taskState.Or(taskScheduledBit)&taskScheduledBit == 0 {
+				rescheduled = true // the current reservation moves to the next turn
+				if !conn.loop.ioPool.submit(conn) {
+					conn.handleIOSubmitFailure(net.ErrClosed)
+				}
+			}
+		} else if left&ioEventClose != 0 && conn.close.phase.Load() == closeResourcesReleased {
+			conn.fireCloseCallback()
 		}
 	}
 	// Released last: shutdown joins turns through this count, so nothing of

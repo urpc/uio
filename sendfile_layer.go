@@ -139,6 +139,10 @@ func (q *layerFileQueue) tryAppendOwned(buf *bytebuf.Buffer) bool {
 	return true
 }
 
+// testHookLayerQueueFileAdmitted, when set, runs inside queueFileRange after
+// admitFileRange succeeded under fq.mu and before the file segment is pushed.
+var testHookLayerQueueFileAdmitted atomic.Pointer[func()]
+
 func (l *layerNode) ensureFileQueue() *layerFileQueue {
 	if fq := l.files.Load(); fq != nil {
 		return fq
@@ -217,6 +221,15 @@ func checkLayerFileReadable(file *os.File, off int64) error {
 }
 
 func (l *layerNode) queueFileRange(file *os.File, r filerange.Range) (int64, error) {
+	if l.refuses() || l.stack.over() {
+		return 0, net.ErrClosed
+	}
+	// Count as an in-flight writer across admission and queue publication so a
+	// concurrent CloseWrite cannot observe empty files before pushBackLocked and
+	// shut the writing half ahead of this range; exit()'s requestTurn() settles
+	// any CloseWrite that arrived meanwhile once fq.pending is visible.
+	l.writers.Add(1)
+	defer l.exit()
 	if err := l.admitFileRange(); err != nil {
 		return 0, err
 	}
@@ -257,6 +270,9 @@ func (l *layerNode) queueFileRange(file *os.File, r filerange.Range) (int64, err
 		fq.mu.Unlock()
 		_ = dup.Close()
 		return 0, err
+	}
+	if hook := testHookLayerQueueFileAdmitted.Load(); hook != nil {
+		(*hook)()
 	}
 	fq.pushBackLocked(layerFileSeg{
 		file:   dup,
@@ -324,6 +340,12 @@ func (l *layerNode) pumpFiles() (didPump, more bool, err error) {
 	for pumped < layerFileFlushBudget {
 		if c.noLayerCalls() || c.state.Load()&stackPhaseMask == stackAborting {
 			return pumped > 0, false, nil
+		}
+		if c.state.Load()&stackPhaseMask == stackDraining {
+			if plan := c.closePlan.Load(); plan == nil || int32(l.index) >= plan.from {
+				l.closeFiles()
+				return pumped > 0, false, nil
+			}
 		}
 
 		// Reap any already-finished head segment before checking lower room so
@@ -427,6 +449,10 @@ func (l *layerNode) pumpFiles() (didPump, more bool, err error) {
 					}
 					return pumped > 0, false, nil
 				}
+				if c.state.Load()&stackPhaseMask == stackDraining && errors.Is(werr, net.ErrClosed) {
+					l.closeFiles()
+					return pumped > 0, false, nil
+				}
 				return pumped > 0, false, werr
 			}
 			if nw < nr {
@@ -488,6 +514,10 @@ func (l *layerNode) pumpFiles() (didPump, more bool, err error) {
 				}
 				fq.mu.Unlock()
 				bytebuf.ReleaseBuffer(blk)
+				if c.state.Load()&stackPhaseMask == stackDraining && errors.Is(werr, net.ErrClosed) {
+					l.closeFiles()
+					return pumped > 0, false, nil
+				}
 				return pumped > 0, false, werr
 			}
 			bytebuf.ReleaseBuffer(blk)

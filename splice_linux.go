@@ -89,14 +89,15 @@ func (conn *fdConn) spliceFromPipe(pipeR int, count int) (int, error) {
 	if conn == nil || conn.isDatagram() || count <= 0 {
 		return 0, ErrUnsupported
 	}
-	if conn.outputClosed() {
+	claimed, closed := conn.claimDirectSendOutside()
+	if closed {
 		drainPipeDiscard(pipeR, count)
 		return 0, net.ErrClosed
 	}
-	if conn.writeState.Load()&writeOpenedFlag == 0 || !conn.outboundEmpty() || conn.writeBlocked() ||
-		!conn.claimDirectSend() {
+	if !claimed {
 		return conn.queuePipe(pipeR, count)
 	}
+	defer conn.loop.releaseIO()
 	sent := 0
 	blocked := false
 	var serr error

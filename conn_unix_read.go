@@ -194,10 +194,13 @@ func (conn *fdConn) readRound(buffer []byte) error {
 		if conn.ReadPaused() {
 			return nil
 		}
-		if n < len(buffer) && conn.turn&(turnHangup|turnReadToEnd) == 0 {
+		if n < len(buffer) && conn.turn&(turnHangup|turnReadToEnd) == 0 &&
+			conn.flags.Load()&packetBoundaryFlag == 0 {
 			// The socket is drained, and bytes that arrive later raise a new
 			// edge. A hangup already queued behind these bytes raises none,
 			// which is why the round reads on once the poller reported one.
+			// Message-boundary sockets return at most one packet per read, so
+			// they drain to EAGAIN regardless of packet length.
 			return nil
 		}
 		// The round reads on. Once its replies fill four read buffers, send

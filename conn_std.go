@@ -350,7 +350,7 @@ func (fc *fdConn) armWake(when time.Time, every time.Duration) {
 	defer fc.wakeMu.Unlock()
 	fc.wakeGen++
 	fc.wakeAt, fc.wakeEvery = when, every
-	fc.wakeArmed, fc.wakeDue, fc.wakePeriod = true, when.UnixNano(), int64(every)
+	fc.wakeArmed, fc.wakeDue, fc.wakePeriod = true, monoDeadlineNano(when), int64(every)
 	generation := fc.wakeGen
 	// A fresh timer each arm, never Reset: the callback carries this arm's
 	// generation, which Reset would leave stale in the old closure. A timer
@@ -378,7 +378,7 @@ func (fc *fdConn) fireWakeTimer() (skipRead bool, err error) {
 		fc.wakeMu.Unlock()
 		return false, nil
 	}
-	now := time.Now().UnixNano()
+	now := monoNowNano()
 	if now < fc.wakeDue {
 		fc.wakeMu.Unlock()
 		return false, nil

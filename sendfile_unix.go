@@ -58,6 +58,10 @@ var testHookQueuedSendfile atomic.Pointer[func(*fdConn)]
 // about to duplicate its file's descriptor, outside submitMu.
 var testHookQueueRangeDup atomic.Pointer[func(*fdConn)]
 
+// testHookBeforeSendFileClaim, when set, runs in sendFileRange right before an
+// off-turn caller attempts to claim a direct sendfile(2).
+var testHookBeforeSendFileClaim atomic.Pointer[func(*fdConn)]
+
 func (conn *fdConn) sendFile(file *os.File, offset, count int64) (int64, error) {
 	if conn == nil || conn.isDatagram() {
 		return 0, ErrUnsupported
@@ -90,8 +94,15 @@ func (conn *fdConn) sendFileRange(file *os.File, r filerange.Range) (int64, erro
 	if conn.directOwner() {
 		return conn.sendFileOnTurn(file, r)
 	}
-	if conn.outboundEmpty() && !conn.writeBlocked() && conn.writeState.Load()&writeOpenedFlag != 0 &&
-		conn.claimDirectSend() {
+	if hook := testHookBeforeSendFileClaim.Load(); hook != nil {
+		(*hook)(conn)
+	}
+	claimed, closed := conn.claimDirectSendOutside()
+	if closed {
+		return 0, net.ErrClosed
+	}
+	if claimed {
+		defer conn.loop.releaseIO()
 		return conn.sendFileDirect(file, r, false)
 	}
 	return conn.queueRange(file, r, true)
@@ -111,8 +122,13 @@ func (conn *fdConn) sendFileOnTurn(file *os.File, r filerange.Range) (int64, err
 			_, _ = conn.flushOnLoop()
 		}
 	}
-	if conn.outboundEmpty() && !conn.writeBlocked() && conn.writeState.Load()&writeOpenedFlag != 0 {
-		if held := conn.turnHoldsWrite(); held || conn.claimDirectSend() {
+	if conn.outboundEmpty() && !conn.writeBlocked() && conn.writeState.Load()&writeOpenedFlag != 0 && !conn.outputClosed() {
+		held := conn.turnHoldsWrite()
+		if held || conn.claimDirectSend() {
+			if !held && (conn.outputClosed() || conn.writeFailed()) {
+				conn.releaseWriteAndKick()
+				return 0, net.ErrClosed
+			}
 			return conn.sendFileDirect(file, r, held)
 		}
 	}

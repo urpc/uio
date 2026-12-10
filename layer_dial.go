@@ -23,6 +23,7 @@ package uio
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 )
 
@@ -38,19 +39,46 @@ func prepareLayeredDial(fdc *fdConn) func(context.Context) (Conn, error) {
 // settles or fails it — or the dial gives up on it first. Whichever claims it
 // first decides.
 type dialProbe struct {
+	mu      sync.Mutex
 	claimed atomic.Bool
 	done    chan struct{} // closed once, with conn or err in place
 	conn    Conn
 	err     error
 }
 
-// settle reports the opened stack, unless the dial gave up already.
-func (p *dialProbe) settle(conn Conn) bool {
+// beginOpen claims the probe before Handler.OnOpen runs so a concurrent ctx
+// cancellation in awaitDial cannot return an error after OnOpen started.
+// Caller must follow with finishOpen or failLocked.
+func (p *dialProbe) beginOpen() bool {
+	p.mu.Lock()
 	if !p.claimed.CompareAndSwap(false, true) {
+		p.mu.Unlock()
 		return false
 	}
+	return true
+}
+
+func (p *dialProbe) finishOpen(conn Conn) {
 	p.conn = conn
 	close(p.done)
+	p.mu.Unlock()
+}
+
+func (p *dialProbe) failOpen(err error) {
+	if err == nil {
+		err = net.ErrClosed
+	}
+	p.err = err
+	close(p.done)
+	p.mu.Unlock()
+}
+
+// settle reports the opened stack, unless the dial gave up already.
+func (p *dialProbe) settle(conn Conn) bool {
+	if !p.beginOpen() {
+		return false
+	}
+	p.finishOpen(conn)
 	return true
 }
 
@@ -58,10 +86,12 @@ func (p *dialProbe) fail(err error) {
 	if err == nil {
 		err = net.ErrClosed
 	}
+	p.mu.Lock()
 	if p.claimed.CompareAndSwap(false, true) {
 		p.err = err
 		close(p.done)
 	}
+	p.mu.Unlock()
 }
 
 // awaitDial waits for a dial's stack to open and reports what it became.

@@ -50,6 +50,29 @@ func (l *layerNode) endClose(cause error, graceful, fromAbove bool) error {
 			if fromAbove {
 				return net.ErrClosed
 			}
+			// A lower layer requesting graceful close while a higher layer's
+			// graceful drain is waiting on SendFile narrows the initiator down to
+			// l.index and drops any now-unpumpable upper file queues so closeWalk
+			// runs OnClosing without waiting for lingerTimeout.
+			if c.narrowDrainingInitiator(l.index) {
+				c.recordCloseCause(cause)
+				l.closing.Store(true)
+				c.dropFilesFrom(l.index)
+				for {
+					cur := c.closePlan.Load()
+					if cur == nil || !cur.graceful || cur.from <= int32(l.index) {
+						break
+					}
+					next := &closePlan{cause: cur.cause, graceful: true, from: int32(l.index)}
+					if next.cause == nil {
+						next.cause = cause
+					}
+					if c.closePlan.CompareAndSwap(cur, next) {
+						break
+					}
+				}
+				c.requestTurn()
+			}
 			return nil
 		}
 		// Abort while another close is under way: if an abort already claimed
@@ -86,10 +109,11 @@ func (c *stack) runClosePlan() {
 	if plan == nil || c.noLayerCalls() {
 		return
 	}
-	if plan.graceful && c.filePumps.Load() > 0 {
-		// Graceful close waits for queued SendFile ranges to drain before
-		// running OnClosing hooks and closing the socket, bounded by
-		// lingerTimeout so a stalled peer cannot leak descriptors.
+	if plan.graceful && (c.filePumps.Load() > 0 || c.heldBelow(plan.from) > 0) {
+		// Graceful close waits for queued SendFile ranges and held layer output
+		// below the close initiator to drain before running OnClosing hooks and
+		// closing the socket, bounded by lingerTimeout so a stalled peer cannot
+		// leak descriptors.
 		c.armFileDrain()
 		c.requestTurn()
 		return
