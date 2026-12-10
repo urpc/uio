@@ -292,6 +292,13 @@ func (job *dictWriterJob) encode(dictionary, payload []byte, use func([]byte) er
 	return use(data[:len(data)-len(syncFlushTail)])
 }
 
+// Stateless reports whether the encoder suppresses context takeover across
+// messages, making EncodeBorrowed independent of per-connection dictionary
+// state and safe to execute outside the connection's write lock.
+func (e *Encoder) Stateless() bool {
+	return e != nil && e.noContext
+}
+
 // StatelessDefaultWindow reports the configured level and true when the
 // encoder suppresses context takeover and uses the standard 32 KiB window,
 // allowing a single compressed frame to be shared across connections.

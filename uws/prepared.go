@@ -135,7 +135,7 @@ func (m *PreparedMessage) wireFor(c *Conn) (wire *uio.SharedBuffer, ok bool, err
 		return nil, false, nil
 	}
 	maxFrame := c.maxFramePayload()
-	if c.compression == nil || len(m.payload) == 0 {
+	if !c.shouldCompress(len(m.payload)) {
 		if maxFrame > 0 && uint64(len(m.payload)) > maxFrame {
 			return nil, false, nil
 		}

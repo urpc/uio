@@ -176,6 +176,7 @@ are read when `Serve` or `Dial` first starts the transport and never again.
 | `MaxMessageSize` | 64 MiB | Largest message, after decompression. |
 | `EnableCompression` | off | Negotiates permessage-deflate. |
 | `CompressionLevel` | default | flate level 1-9 when compression is on; there is no level 0. |
+| `CompressionMinSize` | 0 | Minimum payload bytes before outgoing messages are compressed; smaller messages go out uncompressed. |
 | `KeepCompressionContext` | off | Keeps this end's compression history between messages; off starts every message fresh and asks the same of the peer. |
 | `DisableUTF8Check` | off | Skips text validation for trusted peers. Not RFC compliant. |
 | `HandshakeTimeout` | 10 s | Bounds the HTTP upgrade. |

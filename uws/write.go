@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -468,6 +469,18 @@ func copyShort(dst, src []byte) {
 	copy(dst, src)
 }
 
+// shouldCompress reports whether an outgoing payload of payloadLen bytes should
+// run through permessage-deflate on c.
+func (c *Conn) shouldCompress(payloadLen int) bool {
+	if c.compression == nil || c.compression.encoder == nil || payloadLen <= 0 {
+		return false
+	}
+	if c.config != nil && payloadLen < c.config.compressionMinSize {
+		return false
+	}
+	return true
+}
+
 // send validates one complete application message, optionally compresses it,
 // and queues it as one logical message.
 func (c *Conn) send(typ MessageType, payload []byte) error {
@@ -476,6 +489,14 @@ func (c *Conn) send(typ MessageType, payload []byte) error {
 		return frame.ErrProtocol
 	}
 	opcode := frame.OpCode(typ)
+	if st := c.state.Load(); st&stateOpened != 0 {
+		if st&(stateClosed|stateClosing) != 0 {
+			return ErrClosed
+		}
+		if c.shouldCompress(len(payload)) && c.compression.encoder.Stateless() {
+			return c.sendStatelessCompressed(opcode, payload)
+		}
+	}
 	c.writes.mu.Lock()
 	st := c.state.Load() & stateSendMask
 	if st == stateOpened|stateFastSend|stateBatching {
@@ -533,6 +554,36 @@ func (c *Conn) send(typ MessageType, payload []byte) error {
 	return c.sendLocked(opcode, payload)
 }
 
+// testHookCompressEncode runs right before EncodeBorrowed compresses an
+// outgoing message payload, allowing tests to deterministically hold compression
+// in flight and verify concurrent SendPrepared / Pong behavior.
+var testHookCompressEncode atomic.Pointer[func(*Conn, int)]
+
+// sendStatelessCompressed runs no-context-takeover DEFLATE outside writes.mu so
+// compressing large messages never blocks concurrent SendPrepared broadcasts,
+// Ping/Pong turns, or small uncompressed sends on the same connection.
+func (c *Conn) sendStatelessCompressed(opcode frame.OpCode, payload []byte) error {
+	if uint64(len(payload)) > c.maxMessageSize() {
+		return frame.ErrMessageTooBig
+	}
+	if hook := testHookCompressEncode.Load(); hook != nil {
+		(*hook)(c, len(payload))
+	}
+	return c.compression.encoder.EncodeBorrowed(payload, func(encoded []byte) error {
+		c.writes.mu.Lock()
+		defer c.unlockWrite()
+		if st := c.state.Load(); st&stateOpened == 0 {
+			return ErrNotReady
+		} else if st&(stateClosed|stateClosing) != 0 {
+			return ErrClosed
+		}
+		if len(encoded) < len(payload) {
+			return c.sendMessageLocked(opcode, true, encoded)
+		}
+		return c.sendMessageLocked(opcode, false, payload)
+	})
+}
+
 // sendLocked is send for a message neither fast path covers. It requires
 // writes.mu and releases it.
 func (c *Conn) sendLocked(opcode frame.OpCode, payload []byte) error {
@@ -549,7 +600,10 @@ func (c *Conn) sendLocked(opcode frame.OpCode, payload []byte) error {
 	// outgoing text is the sender's data contract, and what the peer sent has
 	// already been validated on read. Checking every send measured 0.5% of an
 	// echo host's whole CPU.
-	if c.compression != nil && len(payload) > 0 {
+	if c.shouldCompress(len(payload)) {
+		if hook := testHookCompressEncode.Load(); hook != nil {
+			(*hook)(c, len(payload))
+		}
 		compressed := false
 		err := c.compression.encoder.EncodeBorrowed(payload, func(encoded []byte) error {
 			if len(encoded) < len(payload) {
@@ -752,7 +806,7 @@ func (c *Conn) outboundRefusesWithin(limit, wireSize int) bool {
 // transport close waits for OutboundBuffered() == 0.
 func (c *Conn) batchMessageLocked(opcode frame.OpCode, payload []byte) (bool, error) {
 	config := c.config
-	if config == nil || c.heartbeat != nil || c.compression != nil ||
+	if config == nil || c.heartbeat != nil || c.shouldCompress(len(payload)) ||
 		c.writes.close.flags.Load() != 0 || c.state.Load()&(stateOpened|stateClosed|stateClosing) != stateOpened {
 		return false, nil
 	}
@@ -803,7 +857,7 @@ func (c *Conn) batchMessageLocked(opcode frame.OpCode, payload []byte) (bool, er
 // does not cover, including every message of a client, whose limit is -1.
 func (c *Conn) sendShortLocked(opcode frame.OpCode, payload []byte) (bool, error) {
 	size := len(payload)
-	if c.config == nil || size > c.config.shortSendDirect || c.heartbeat != nil || c.compression != nil || c.batch != nil ||
+	if c.config == nil || size > c.config.shortSendDirect || c.heartbeat != nil || c.shouldCompress(size) || c.batch != nil ||
 		c.writes.close.flags.Load() != 0 {
 		return false, nil
 	}

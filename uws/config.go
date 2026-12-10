@@ -57,6 +57,7 @@ type connConfig struct {
 
 	compressionEnabled         bool
 	compressionLevel           int
+	compressionMinSize         int
 	compressionContextTakeover bool
 
 	subprotocols []string
@@ -92,6 +93,7 @@ func newServerConnConfig(opts Options, checkOrigin func(*http.Request) bool, aut
 		handshakeTimeout:           opts.HandshakeTimeout,
 		compressionEnabled:         opts.EnableCompression,
 		compressionLevel:           compressionLevel(opts),
+		compressionMinSize:         opts.CompressionMinSize,
 		compressionContextTakeover: opts.KeepCompressionContext,
 		subprotocols:               opts.Subprotocols,
 		checkOrigin:                checkOrigin,
@@ -177,6 +179,7 @@ func newDialerConnConfig(opts Options) *connConfig {
 		handshakeTimeout:           opts.HandshakeTimeout,
 		compressionEnabled:         opts.EnableCompression,
 		compressionLevel:           compressionLevel(opts),
+		compressionMinSize:         opts.CompressionMinSize,
 		compressionContextTakeover: opts.KeepCompressionContext,
 		subprotocols:               opts.Subprotocols,
 		handler:                    opts.Handler,

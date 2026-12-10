@@ -63,6 +63,10 @@ type Options struct {
 	// library default level; there is no level 0: permessage-deflate with no
 	// compression only adds framing overhead.
 	CompressionLevel int
+	// CompressionMinSize skips permessage-deflate for outgoing messages smaller
+	// than this many bytes, sending them uncompressed. Zero compresses every
+	// non-empty message that shrinks.
+	CompressionMinSize int
 	// KeepCompressionContext keeps this end's compression context between
 	// messages. Off by default: every message starts a fresh context and the
 	// negotiation asks for the same of the peer, which bounds per-connection
@@ -226,6 +230,10 @@ func (r *Options) validate() error {
 		return invalid("CompressionLevel %d is outside 1..9", r.CompressionLevel)
 	case !r.EnableCompression && r.CompressionLevel != 0:
 		return invalid("CompressionLevel %d is outside 1..9 while compression is disabled", r.CompressionLevel)
+	case r.CompressionMinSize < 0:
+		return invalid("CompressionMinSize %d is negative", r.CompressionMinSize)
+	case !r.EnableCompression && r.CompressionMinSize != 0:
+		return invalid("CompressionMinSize %d requires EnableCompression", r.CompressionMinSize)
 	}
 	return nil
 }
