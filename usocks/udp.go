@@ -33,9 +33,10 @@ var errTooManyAssociations = errors.New("usocks: too many UDP associations")
 // Bounds on the UDP relay's off-turn work and per-association state, so a single
 // client cannot exhaust goroutines or memory.
 const (
-	maxUDPResolvers   = 64   // concurrent domain-target resolutions
-	maxUDPTargets     = 4096 // whitelisted reply sources per association
-	udpResolveTimeout = 5 * time.Second
+	maxUDPResolvers      = 64   // concurrent domain-target resolutions across relay
+	maxAssocUDPResolvers = 8    // concurrent domain-target resolutions per association
+	maxUDPTargets        = 4096 // whitelisted reply sources per association
+	udpResolveTimeout    = 5 * time.Second
 )
 
 // udpRelay runs the UDP ASSOCIATE data plane (RFC 1928 §6-7): one shared UDP
@@ -53,6 +54,9 @@ type udpRelay struct {
 	assocs    map[netip.AddrPort]*udpAssociation // relay listener addr -> association
 	started   bool                               // lazy: loops and sweep start on first UDP ASSOCIATE
 	closed    bool
+	serveErr  error
+	ready     chan struct{} // closed in OnStart (or if Serve fails before OnStart)
+	readyOnce sync.Once
 	stop      chan struct{}
 	sweepDone chan struct{} // closed when the idle sweep goroutine exits
 }
@@ -73,9 +77,11 @@ type udpAssociation struct {
 	username   string         // authenticated username, for per-datagram Policy
 	clientAddr netip.AddrPort
 	clientSet  bool
-	lastActive atomic.Int64
-	closed     atomic.Bool
-	frag       fragReassembly
+	lastActive  atomic.Int64
+	closed      atomic.Bool
+	targetPeers atomic.Int32
+	resolving   atomic.Int32
+	frag        fragReassembly
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -108,6 +114,7 @@ func newUDPRelay(opts Options) *udpRelay {
 	r := &udpRelay{
 		opts:      opts,
 		assocs:    make(map[netip.AddrPort]*udpAssociation),
+		ready:     make(chan struct{}),
 		stop:      make(chan struct{}),
 		sweepDone: make(chan struct{}),
 		dnsSem:    make(chan struct{}, maxUDPResolvers),
@@ -116,8 +123,12 @@ func newUDPRelay(opts Options) *udpRelay {
 	// 4 KiB read buffer would truncate it. Read whole datagrams.
 	// Loops and the idle sweep start lazily on the first UDP ASSOCIATE so
 	// constructing a Server (or serving CONNECT-only traffic) spawns nothing.
-	r.ev = &uio.Events{Handler: r, ReadBufferSize: 64 << 10}
+	r.ev = &uio.Events{Handler: r, Hooks: r, ReadBufferSize: 64 << 10}
 	return r
+}
+
+func (r *udpRelay) markReady() {
+	r.readyOnce.Do(func() { close(r.ready) })
 }
 
 // startLocked launches the relay's event loops and idle sweep once, under r.mu.
@@ -126,7 +137,17 @@ func (r *udpRelay) startLocked() {
 		return
 	}
 	r.started = true
-	go r.ev.Serve()
+	go func() {
+		err := r.ev.Serve()
+		if err != nil {
+			r.mu.Lock()
+			if r.serveErr == nil {
+				r.serveErr = err
+			}
+			r.mu.Unlock()
+		}
+		r.markReady()
+	}()
 	go r.sweep()
 }
 
@@ -181,23 +202,26 @@ func (r *udpRelay) associate(clientTCP uio.Conn, expect netip.AddrPort, username
 }
 
 func (r *udpRelay) listen() (uio.PacketListener, error) {
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		r.mu.Lock()
-		closed := r.closed
-		r.mu.Unlock()
-		if closed {
-			return nil, net.ErrClosed
-		}
-		ln, err := r.ev.Listen("udp://:0")
-		if err == nil {
-			return ln.(uio.PacketListener), nil
-		}
-		if time.Now().After(deadline) {
-			return nil, err
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-r.ready:
+	case <-r.stop:
+		return nil, net.ErrClosed
 	}
+	r.mu.Lock()
+	closed := r.closed
+	serveErr := r.serveErr
+	r.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	ln, err := r.ev.Listen("udp://:0")
+	if err != nil {
+		if serveErr != nil {
+			return nil, serveErr
+		}
+		return nil, err
+	}
+	return ln.(uio.PacketListener), nil
 }
 
 // close ends the association: it releases the relay socket, cancels in-flight
@@ -297,6 +321,7 @@ func (r *udpRelay) OnRead(peer uio.Conn) error {
 	a := r.assocs[local]
 	r.mu.Unlock()
 	if a == nil || a.closed.Load() {
+		_ = peer.Close()
 		return nil
 	}
 	data := peer.PeekChunk()
@@ -316,9 +341,11 @@ func (r *udpRelay) OnRead(peer uio.Conn) error {
 		// advertised a specific address AND port, require it exactly; a port of
 		// 0 means "port unknown", so it falls back to the IP pin above.
 		if remote.Addr() != a.clientIP {
+			_ = peer.Close()
 			return nil
 		}
 		if a.expectAddr.IsValid() && !a.expectAddr.Addr().IsUnspecified() && a.expectAddr.Port() != 0 && remote != a.expectAddr {
+			_ = peer.Close()
 			return nil
 		}
 		a.clientAddr = remote
@@ -350,13 +377,23 @@ func (r *udpRelay) OnRead(peer uio.Conn) error {
 	}
 
 	// A reply: accept it only from a target the client has contacted, so a
-	// foreign source cannot inject forged replies.
+	// foreign source cannot inject forged replies, and evict rejected or
+	// over-budget virtual peers so they do not accumulate in the UDP listener.
 	if !a.hasTarget(remote) {
+		_ = peer.Close()
 		return nil
 	}
 	a.lastActive.Store(time.Now().UnixNano())
 	framed := appendUDPHeader(nil, remote.Addr().String(), remote.Port(), data)
 	_, _ = a.ln.WriteTo(framed, a.clientAddr)
+	if peer.Userdata() == nil {
+		if a.targetPeers.Add(1) <= maxUDPTargets {
+			peer.SetUserdata(a)
+		} else {
+			a.targetPeers.Add(-1)
+			_ = peer.Close()
+		}
+	}
 	return nil
 }
 
@@ -437,15 +474,21 @@ func (r *udpRelay) forwardToTarget(a *udpAssociation, host string, port uint16, 
 	// A domain target: resolve off the turn, bounded by a semaphore so a flood
 	// of unique domains cannot spawn unbounded goroutines, with a timeout and
 	// the association's context so a close cancels in-flight resolutions.
+	if a.resolving.Add(1) > maxAssocUDPResolvers {
+		a.resolving.Add(-1)
+		return
+	}
 	select {
 	case r.dnsSem <- struct{}{}:
 	default:
+		a.resolving.Add(-1)
 		return // resolver budget exhausted: drop this datagram
 	}
 	cp := append([]byte(nil), payload...)
 	r.dnsWG.Add(1)
 	go func() {
 		defer r.dnsWG.Done()
+		defer a.resolving.Add(-1)
 		defer func() { <-r.dnsSem }()
 		ctx, cancel := context.WithTimeout(a.ctx, udpResolveTimeout)
 		defer cancel()
@@ -459,12 +502,16 @@ func (r *udpRelay) forwardToTarget(a *udpAssociation, host string, port uint16, 
 	}()
 }
 
-func (r *udpRelay) OnOpen(uio.Conn)              {}
-func (r *udpRelay) OnTimer(uio.Conn) error       { return nil }
-func (r *udpRelay) OnClose(uio.Conn, error)      {}
+func (r *udpRelay) OnOpen(uio.Conn)        {}
+func (r *udpRelay) OnTimer(uio.Conn) error { return nil }
+func (r *udpRelay) OnClose(peer uio.Conn, _ error) {
+	if a, ok := peer.Userdata().(*udpAssociation); ok && a != nil {
+		a.targetPeers.Add(-1)
+	}
+}
 func (r *udpRelay) OnBytesRead(uio.Conn, int)    {}
 func (r *udpRelay) OnBytesWritten(uio.Conn, int) {}
-func (r *udpRelay) OnStart(*uio.Events)          {}
+func (r *udpRelay) OnStart(*uio.Events)          { r.markReady() }
 func (r *udpRelay) OnStop(*uio.Events)           {}
 
 // boundAddr is the address to advertise for the relay: the TCP control channel's

@@ -49,11 +49,13 @@ const (
 // Governance is pluggable via Options (Authenticator/Policy/Limiter); the relay
 // data plane — backpressure, half-close, abort passthrough — is ubridge's.
 type Server struct {
-	bridge  *ubridge.Bridge
-	relay   *udpRelay
-	ev      *uio.Events
-	opts    Options
-	dialSem chan struct{}
+	bridge      *ubridge.Bridge
+	relay       *udpRelay
+	ev          *uio.Events
+	opts        Options
+	dialSem     chan struct{}
+	dialCtx     context.Context
+	cancelDials context.CancelFunc
 
 	handshakes   atomic.Uint64
 	connects     atomic.Uint64
@@ -81,7 +83,8 @@ type connState struct {
 // NewServer builds a SOCKS5 server. The zero Options is a no-auth, allow-all,
 // unlimited CONNECT and UDP ASSOCIATE proxy with default timeouts.
 func NewServer(opts Options) *Server {
-	s := &Server{opts: opts}
+	dialCtx, cancelDials := context.WithCancel(context.Background())
+	s := &Server{opts: opts, dialCtx: dialCtx, cancelDials: cancelDials}
 	if opts.MaxConcurrentDials > 0 {
 		s.dialSem = make(chan struct{}, opts.MaxConcurrentDials)
 	}
@@ -128,6 +131,9 @@ func (s *Server) Listen(addr string) (uio.Listener, error) { return s.ev.Listen(
 // Close initiates shutdown: it stops accepting and ends the live relays,
 // returning without waiting. Use Wait to block until everything has stopped.
 func (s *Server) Close() error {
+	if s.cancelDials != nil {
+		s.cancelDials()
+	}
 	s.relay.close()
 	return s.ev.Close(nil)
 }
@@ -259,6 +265,9 @@ func (s *Server) OnBytesRead(c uio.Conn, n int)    { s.bridge.OnBytesRead(c, n) 
 func (s *Server) OnBytesWritten(c uio.Conn, n int) { s.bridge.OnBytesWritten(c, n) }
 func (s *Server) OnStart(ev *uio.Events) { s.bridge.OnStart(ev) }
 func (s *Server) OnStop(ev *uio.Events) {
+	if s.cancelDials != nil {
+		s.cancelDials()
+	}
 	s.relay.close()
 	s.bridge.OnStop(ev)
 }
@@ -333,7 +342,10 @@ func (s *Server) step(c uio.Conn, st *connState) (int, error) {
 func (s *Server) completeHandshake(c uio.Conn, st *connState) {
 	req := st.req
 	s.handshakes.Add(1)
-	ctx := context.Background()
+	ctx := s.dialCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	if s.opts.Limiter != nil {
 		release, err := s.opts.Limiter.Admit(ctx, &req)
