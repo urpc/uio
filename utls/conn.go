@@ -90,10 +90,13 @@ type conn struct {
 	// ALL transport.Write calls (including on-turn alerts/KeyUpdate replies)
 	// append into directBuf under outMu so ciphertext records stay strictly
 	// ordered on the wire.
-	outMu      sync.Mutex
-	outPending []byte
-	directBuf  *uio.Buffer
-	outHeld    atomic.Int64
+	outMu             sync.Mutex
+	outPending        []byte
+	directBuf         *uio.Buffer
+	outHeld           atomic.Int64
+	outWatchOnce      sync.Once
+	readBlockedByOut  atomic.Bool
+	closeWritePending atomic.Bool
 }
 
 var (
@@ -212,12 +215,23 @@ func (c *conn) OnRead(ctx uio.LayerContext) error {
 		return nil
 	}
 	bound := c.stagingBound()
-	if ctx.Upper().Buffered() >= bound || int(c.outHeld.Load()) >= bound {
-		// A full staging (or backed-up protocol control output) leaves what
-		// arrived below unread, so the pause travels to the wire; the read or
-		// drain that makes room runs the turn that takes it.
+	if ctx.Upper().Buffered() >= bound {
+		// A full upper staging buffer leaves what arrived below unread until
+		// the consumer above reads or discards and roomMade wakes a new turn.
 		ctx.Upper().Yield()
 		return nil
+	}
+	if int(c.outHeld.Load()) >= bound {
+		// Backed-up outbound ciphertext pauses decryption without calling
+		// Upper().Yield(): Yield sets layer.stalled, which only an upper
+		// Read/Discard can clear (impossible when Upper().Buffered() == 0).
+		// flushOutPendingLocked wakes a follow-up turn once outHeld drops
+		// below bound.
+		c.readBlockedByOut.Store(true)
+		if int(c.outHeld.Load()) >= bound {
+			return nil
+		}
+		c.readBlockedByOut.Store(false)
 	}
 	c.live, c.liveAt = lower.PeekChunk(), 0
 	err := c.pump(ctx)
@@ -335,9 +349,35 @@ func (c *conn) OutboundHeld(uio.LayerContext) int {
 	return int(c.outHeld.Load())
 }
 
-func (c *conn) OnTurnEnd(uio.LayerContext) {
+func (c *conn) OnTurnEnd(ctx uio.LayerContext) {
 	if c.outHeld.Load() > 0 {
-		_ = c.flushOutPending()
+		if err := c.flushOutPending(); err != nil {
+			_ = ctx.Abort(err)
+			return
+		}
+	}
+	c.finishDeferredCloseWrite(ctx)
+}
+
+func (c *conn) ensureOutWatch() {
+	c.outWatchOnce.Do(func() {
+		if c.ctx == nil {
+			return
+		}
+		writecontrol.Watch(c.ctx.Lower(), func(int) {
+			if !c.isGone() && c.outHeld.Load() > 0 {
+				_ = c.ctx.Wake()
+			}
+		})
+	})
+}
+
+func (c *conn) finishDeferredCloseWrite(ctx uio.LayerContext) {
+	if c.outHeld.Load() > 0 || !c.closeWritePending.CompareAndSwap(true, false) {
+		return
+	}
+	if err := ctx.Lower().CloseWrite(); err != nil && !errors.Is(err, net.ErrClosed) {
+		_ = ctx.Abort(err)
 	}
 }
 
@@ -370,6 +410,13 @@ func (c *conn) flushOutPendingLocked() error {
 		}
 		if err != nil {
 			if errors.Is(err, uio.ErrOutboundOverflow) {
+				if n == 0 && len(chunk) > 1 && c.ctx.Lower().OutboundBuffered() == 0 {
+					chunkCap = max(len(chunk)/2, 1)
+					continue
+				}
+				if len(c.outPending) < c.stagingBound() && c.readBlockedByOut.Swap(false) {
+					_ = c.ctx.Wake()
+				}
 				return nil
 			}
 			c.outPending = nil
@@ -380,12 +427,17 @@ func (c *conn) flushOutPendingLocked() error {
 	if cap(c.outPending) > 64<<10 {
 		c.outPending = nil
 	}
+	if c.readBlockedByOut.Swap(false) {
+		_ = c.ctx.Wake()
+	}
 	return nil
 }
 
 // writeLowerOrStageLocked writes ciphertext to the lower connection in
-// record-sized slices, staging any tail into outPending on ErrOutboundOverflow
-// so crypto/tls AEAD sequence numbers stay intact. Caller holds outMu.
+// record-sized slices, dynamically halving when an empty lower layer enforces a
+// smaller per-write cap and staging any tail into outPending on
+// ErrOutboundOverflow so crypto/tls AEAD sequence numbers stay intact.
+// Caller holds outMu.
 func (c *conn) writeLowerOrStageLocked(data []byte) error {
 	chunkCap := c.lowerWriteChunkCap()
 	for len(data) > 0 {
@@ -394,8 +446,13 @@ func (c *conn) writeLowerOrStageLocked(data []byte) error {
 		data = data[n:]
 		if err != nil {
 			if errors.Is(err, uio.ErrOutboundOverflow) {
+				if n == 0 && len(chunk) > 1 && c.ctx.Lower().OutboundBuffered() == 0 {
+					chunkCap = max(len(chunk)/2, 1)
+					continue
+				}
 				c.outPending = append(c.outPending, data...)
 				c.outHeld.Store(int64(len(c.outPending)))
+				c.ensureOutWatch()
 				return nil
 			}
 			return err
@@ -735,9 +792,22 @@ func (c *conn) CloseWrite(ctx uio.LayerContext) error {
 	if err == nil {
 		err = c.flushOutPending()
 	}
+	deferLower := err == nil && c.outHeld.Load() > 0
+	if deferLower {
+		c.closeWritePending.Store(true)
+	}
 	c.writeMu.Unlock()
 	if err != nil {
 		return err
+	}
+	if deferLower {
+		// Lower write half shuts in OnTurnEnd once outPending (including
+		// close_notify) finishes draining; recheck now in case a concurrent
+		// turn flushed outPending to 0 before closeWritePending was published.
+		if c.outHeld.Load() == 0 {
+			c.finishDeferredCloseWrite(ctx)
+		}
+		return nil
 	}
 	// Once close_notify has been flushed below, a non-half-open peer may
 	// immediately reply with its own close_notify and FIN, closing the lower
