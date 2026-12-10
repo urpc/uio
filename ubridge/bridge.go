@@ -42,6 +42,10 @@ var pairHashSeed = maphash.MakeSeed()
 // b.shards and before writecontrol.Watch is installed; nil outside tests.
 var testHookPairBeforeWatch atomic.Pointer[func()]
 
+// testHookOnReadBeforeHold runs inside OnRead after own.waiting is set and
+// before drains/hold checks; nil outside tests.
+var testHookOnReadBeforeHold atomic.Pointer[func(uio.Conn)]
+
 // pairShard holds a slice of the bridge's live leg table on its own cache line,
 // avoiding a single global mutex across every leg's OnRead and OnClose.
 type pairShard struct {
@@ -150,6 +154,8 @@ type Bridge struct {
 
 	mu           sync.Mutex
 	events       *uio.Events
+	dialBase     context.Context
+	cancelDials  context.CancelFunc
 	shards       [pairShards]pairShard
 	totalPaired  atomic.Uint64
 	dialFailures atomic.Uint64
@@ -305,6 +311,16 @@ func (b *Bridge) Pair(a, c uio.Conn) error {
 		delete(sa.pairs, a)
 		delete(sc.pairs, c)
 		unlock()
+		p.a.drains.Add(1)
+		p.b.drains.Add(1)
+		p.a.waiting.Store(false)
+		p.b.waiting.Store(false)
+		if p.a.pause.Paused() {
+			_ = p.a.pause.Resume()
+		}
+		if p.b.pause.Paused() {
+			_ = p.b.pause.Resume()
+		}
 		return ErrPeerGone
 	}
 	b.totalPaired.Add(1)
@@ -406,7 +422,7 @@ func (b *Bridge) OnOpen(c uio.Conn) {
 		helper = up
 		return up, err
 	}
-	ctx := context.Background()
+	ctx := b.dialContext()
 	var cancel context.CancelFunc
 	if b.DialTimeout > 0 {
 		ctx, cancel = context.WithTimeout(ctx, b.DialTimeout)
@@ -507,9 +523,13 @@ func (b *Bridge) OnRead(c uio.Conn) error {
 	// The destination is behind. A drain claims the waiting mark and runs
 	// this callback again; one that came before the mark was set did not see
 	// it, so this leg goes on by itself.
+	if hook := testHookOnReadBeforeHold.Load(); hook != nil {
+		(*hook)(c)
+	}
 	own.waiting.Store(true)
-	if own.drains.Load() != drains {
-		if own.waiting.CompareAndSwap(true, false) {
+	if p.closed.Load() || own.drains.Load() != drains {
+		if own.waiting.CompareAndSwap(true, false) || p.closed.Load() {
+			own.waiting.Store(false)
 			_ = c.Wake()
 		}
 		return nil
@@ -521,9 +541,9 @@ func (b *Bridge) OnRead(c uio.Conn) error {
 }
 
 // hold pauses a waiting leg whose unforwarded input reached the limit, so an
-// Events without a receive bound stops reading it too. A drain that claimed
-// the waiting mark before the pause was published could not release it, so
-// the pause looks once more.
+// Events without a receive bound stops reading it too. A drain or close that
+// cleared the waiting mark before the pause was published could not release it,
+// so the pause looks once more.
 func (b *Bridge) hold(leg *bridgeLeg) {
 	if leg.pause.Pause() != nil {
 		return
@@ -601,12 +621,13 @@ func (b *Bridge) OnClose(c uio.Conn, err error) {
 	}
 	_, other := p.legs(c)
 	peer := other.conn
-	if err == nil || errors.Is(err, io.EOF) {
+	if isCleanBridgeClose(err) {
 		if cwErr := peer.CloseWrite(); errors.Is(cwErr, uio.ErrUnsupported) {
 			_ = peer.Close()
 		}
-		// Its next callback takes the orphan path; a pause of the bridge's
-		// own would keep that from running.
+		// Its next callback takes the orphan path; bump drains before clearing
+		// waiting so an OnRead racing OnClose cannot hold() after partner exit.
+		other.drains.Add(1)
 		other.waiting.Store(false)
 		if other.pause.Paused() {
 			_ = other.pause.Resume()
@@ -619,6 +640,28 @@ func (b *Bridge) OnClose(c uio.Conn, err error) {
 	// open, and bytes still arriving for a client that is gone would never be
 	// consumed.
 	bridgeAbort(peer, err)
+}
+
+func isCleanBridgeClose(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, uio.ErrUnflushedData) {
+		return false
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		parts := multi.Unwrap()
+		if len(parts) == 0 {
+			return false
+		}
+		for _, part := range parts {
+			if !isCleanBridgeClose(part) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, io.EOF)
 }
 
 // peerGone reports a peer the bridge can no longer deliver to: it closed or
@@ -657,12 +700,24 @@ func (b *Bridge) OnBytesWritten(c uio.Conn, n int) {
 	}
 }
 
+func (b *Bridge) dialContext() context.Context {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dialBase == nil {
+		b.dialBase, b.cancelDials = context.WithCancel(context.Background())
+	}
+	return b.dialBase
+}
+
 // OnStart records the Events when the application wired one by hand, then
 // runs the configured hooks.
 func (b *Bridge) OnStart(ev *uio.Events) {
 	b.mu.Lock()
 	if b.events == nil {
 		b.events = ev
+	}
+	if b.dialBase == nil || b.dialBase.Err() != nil {
+		b.dialBase, b.cancelDials = context.WithCancel(context.Background())
 	}
 	hooks := b.Hooks
 	b.mu.Unlock()
@@ -671,8 +726,14 @@ func (b *Bridge) OnStart(ev *uio.Events) {
 	}
 }
 
-// OnStop runs the configured hooks.
+// OnStop cancels any still-running dial contexts and runs the configured hooks.
 func (b *Bridge) OnStop(ev *uio.Events) {
+	b.mu.Lock()
+	cancel := b.cancelDials
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if b.Hooks != nil {
 		b.Hooks.OnStop(ev)
 	}
