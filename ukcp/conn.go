@@ -30,6 +30,7 @@ import (
 
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/plocal"
+	"github.com/urpc/uio/internal/writecontrol"
 	"github.com/urpc/uio/ukcp/internal/kcp"
 )
 
@@ -67,6 +68,10 @@ type conn struct {
 	ended    bool  // no further output or delivery, or the close ran
 	closed   bool  // OnClose ran
 	writeErr error // the first write below that failed
+
+	streamPending    []byte
+	hasStreamPending atomic.Bool
+	lowerWatchOnce   sync.Once
 
 	lastInbound time.Time // the last valid segment heard
 	lastProbe   time.Time // the last keepalive probe sent
@@ -206,7 +211,11 @@ func (c *conn) output(buf []byte, size int) {
 			c.outEnds[n-1] = len(c.out)
 			return
 		}
-		if c.packet && (n >= maxStagedDatagrams || len(c.out)+size > 64<<10) {
+		if c.packet {
+			if n >= maxStagedDatagrams || len(c.out)+size > 64<<10 {
+				c.sendBatch()
+			}
+		} else if len(c.out)+size > c.streamBatchLimit() {
 			c.sendBatch()
 		}
 	}
@@ -217,7 +226,65 @@ func (c *conn) output(buf []byte, size int) {
 	c.outEnds = append(c.outEnds, len(c.out))
 }
 
+func (c *conn) streamBatchLimit() int {
+	limit := 16 << 10
+	if ctrl := writecontrol.ControlOf(c.ctx.Lower()); ctrl != nil {
+		if bound := ctrl.OutboundLimit(); bound > 0 && bound < limit {
+			limit = bound
+		}
+	}
+	return max(limit, c.opts.MTU)
+}
+
 func (c *conn) SelfPaced() bool { return true }
+
+func (c *conn) ensureLowerWriteWatch() {
+	c.lowerWatchOnce.Do(func() {
+		writecontrol.Watch(c.ctx.Lower(), func(int) {
+			if c.hasStreamPending.Load() {
+				_ = c.ctx.Wake()
+			}
+		})
+	})
+}
+
+func (c *conn) flushStreamPendingLocked() {
+	if c.packet || len(c.streamPending) == 0 || c.closed || c.ended {
+		return
+	}
+	step := c.streamBatchLimit()
+	for len(c.streamPending) > 0 {
+		chunk := c.streamPending
+		if len(chunk) > step {
+			chunk = chunk[:step]
+		}
+		written, err := c.ctx.Lower().Write(chunk)
+		if written > 0 {
+			c.streamPending = c.streamPending[written:]
+		}
+		if err != nil {
+			if errors.Is(err, uio.ErrOutboundOverflow) {
+				if written == 0 && step > 1 {
+					step = max(step/2, 1)
+					continue
+				}
+				c.hasStreamPending.Store(len(c.streamPending) > 0)
+				c.ensureLowerWriteWatch()
+				return
+			}
+			c.streamPending = nil
+			c.hasStreamPending.Store(false)
+			c.fatal(err)
+			return
+		}
+	}
+	if cap(c.streamPending) > 64<<10 {
+		c.streamPending = nil
+	} else {
+		c.streamPending = c.streamPending[:0]
+	}
+	c.hasStreamPending.Store(false)
+}
 
 func (c *conn) sendBatch() {
 	n := len(c.outEnds)
@@ -225,11 +292,25 @@ func (c *conn) sendBatch() {
 		return
 	}
 	if !c.packet {
-		written, err := c.ctx.Lower().Write(c.out)
-		c.releaseStaging()
-		if err != nil && !(written == 0 && errors.Is(err, uio.ErrOutboundOverflow)) {
-			c.fatal(err)
+		if len(c.streamPending) == 0 {
+			written, err := c.ctx.Lower().Write(c.out)
+			if err == nil {
+				c.releaseStaging()
+				return
+			}
+			if !errors.Is(err, uio.ErrOutboundOverflow) {
+				c.releaseStaging()
+				c.fatal(err)
+				return
+			}
+			c.streamPending = append(c.streamPending, c.out[written:]...)
+			c.releaseStaging()
+			c.flushStreamPendingLocked()
+			return
 		}
+		c.streamPending = append(c.streamPending, c.out...)
+		c.releaseStaging()
+		c.flushStreamPendingLocked()
 		return
 	}
 	if cap(c.outVec) < n {
@@ -278,6 +359,8 @@ func (c *conn) fatal(err error) {
 		c.writeErr = err
 	}
 	c.ended = true
+	c.streamPending = nil
+	c.hasStreamPending.Store(false)
 	c.held.Store(0)
 	c.stateLive.Store(false)
 	_ = c.ctx.Abort(err)
@@ -336,10 +419,28 @@ func (c *conn) OnTurnEnd(uio.LayerContext) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.inReadTurn = false
-	if !c.turnDirty || c.closed || c.ended || c.kcp == nil {
+	if c.closed || c.ended || c.kcp == nil {
+		return
+	}
+	if !c.packet && len(c.streamPending) > 0 {
+		c.flushStreamPendingLocked()
+		if c.ended {
+			return
+		}
+		if len(c.streamPending) > 0 {
+			c.noteHeld()
+			return
+		}
+		if !c.turnDirty {
+			c.maintain()
+			return
+		}
+	}
+	if !c.turnDirty {
 		return
 	}
 	if c.packet && morePacketsInBatch(c.ctx.Lower()) && c.kcp.PendingAckCount() < 128 && c.kcp.Queued() < 32 {
+		c.noteHeld()
 		return
 	}
 	c.turnDirty = false
@@ -347,6 +448,13 @@ func (c *conn) OnTurnEnd(uio.LayerContext) {
 }
 
 func (c *conn) flushReadTurnLocked() {
+	if !c.packet && len(c.streamPending) > 0 {
+		c.flushStreamPendingLocked()
+		if c.ended || len(c.streamPending) > 0 {
+			c.noteHeld()
+			return
+		}
+	}
 	if c.needFullFlush || c.kcp.Queued() > 0 {
 		c.needFullFlush = false
 		next := c.kcp.Flush()
@@ -400,6 +508,13 @@ func (c *conn) OnTimer(uio.LayerContext) error {
 func (c *conn) maintain() {
 	c.needFullFlush = false
 	c.turnDirty = false
+	if !c.packet && len(c.streamPending) > 0 {
+		c.flushStreamPendingLocked()
+		if c.ended || len(c.streamPending) > 0 {
+			c.noteHeld()
+			return
+		}
+	}
 	next := c.kcp.Flush()
 	c.sendBatch()
 	c.noteHeld()
@@ -458,16 +573,28 @@ func (c *conn) inputPacket(packet []byte) bool {
 		}
 	}
 
+	sawTrailing := false
 	for rest := packet; len(rest) > 0; {
 		length := int(binary.LittleEndian.Uint32(rest[20:24]))
 		total := kcpOverhead + length
-		if c.feed(rest[:total]) {
+		seg := rest[:total]
+		if c.kcp == nil && !c.layer.client && seg[5] == 0 && knownCommand(seg[4]) && !canFoundSession(seg) {
+			sawTrailing = true
+		}
+		if c.feed(seg) {
 			fed = true
 		}
 		if c.ended {
 			return fed
 		}
 		rest = rest[total:]
+	}
+	if c.packet && c.kcp == nil && !c.layer.client && !fed && sawTrailing {
+		// Late trailing ACK/WINS (or una > 0) datagram from an already-closed UDP
+		// session: retire the unopened transient peer immediately rather than
+		// holding the 4-tuple in udp.peers until HandshakeTimeout.
+		c.ended = true
+		_ = c.ctx.Close()
 	}
 	return fed
 }
@@ -511,7 +638,7 @@ func (c *conn) feed(seg []byte) bool {
 		return false
 	}
 	if c.kcp == nil {
-		if c.layer.client || !knownCommand(seg[4]) {
+		if c.layer.client || !canFoundSession(seg) {
 			return false
 		}
 		c.establish(binary.LittleEndian.Uint32(seg[0:4]))
@@ -638,6 +765,7 @@ func (c *conn) OnClosing(_ uio.LayerContext, cause error) {
 	c.inReadTurn = false
 	graceful := cause == nil || errors.Is(cause, io.EOF)
 	if !c.ended && !c.closed && c.kcp != nil && graceful {
+		c.flushStreamPendingLocked()
 		if !c.finQueued {
 			c.finQueued = true
 			if c.kcp.Send(nil) == 0 {
@@ -649,6 +777,8 @@ func (c *conn) OnClosing(_ uio.LayerContext, cause error) {
 		}
 	}
 	c.ended = true
+	c.streamPending = nil
+	c.hasStreamPending.Store(false)
 	c.held.Store(0)
 	c.stateLive.Store(false)
 }
@@ -658,6 +788,8 @@ func (c *conn) OnClose(_ uio.LayerContext, _ error) {
 	c.closed, c.ended = true, true
 	c.kcp = nil
 	c.pending = nil
+	c.streamPending = nil
+	c.hasStreamPending.Store(false)
 	c.releaseStaging()
 	c.out, c.outEnds, c.outVec = nil, nil, nil
 	c.held.Store(0)
@@ -665,7 +797,8 @@ func (c *conn) OnClose(_ uio.LayerContext, _ error) {
 	c.mu.Unlock()
 }
 
-func (c *conn) OutboundHeld(uio.LayerContext) int { return int(c.held.Load()) }
+func (c *conn) OutboundHeld(uio.LayerContext) int  { return int(c.held.Load()) }
+func (c *conn) OutboundLimit(uio.LayerContext) int { return c.opts.MaxBuffered }
 
 func (c *conn) State() SessionState {
 	if !c.stateLive.Load() {
@@ -705,15 +838,16 @@ func (c *conn) noteHeld() {
 		c.stateLive.Store(false)
 		return
 	}
-	held := int64(c.kcp.QueuedBytes())
+	held := int64(c.kcp.QueuedBytes()) + int64(len(c.streamPending))
 	start := 0
 	for _, end := range c.outEnds {
 		held += pushBytes(c.out[start:end])
 		start = end
 	}
-	if held == 0 && c.kcp.WaitSnd() >= c.opts.SendWindow {
-		// Sentinel non-zero hold while the send window is full so writecontrol
-		// and ubridge observe capacity reopening when ACKs drain inflight.
+	if held == 0 && (c.kcp.WaitSnd() >= c.opts.SendWindow || (c.finQueued && c.kcp.WaitSnd() > 0)) {
+		// Sentinel non-zero hold while the send window is full (so writecontrol
+		// and ubridge observe capacity reopening) or while a half-close FIN and
+		// the data ahead of it await peer acknowledgement.
 		held = 1
 	}
 	c.held.Store(held)
@@ -775,6 +909,14 @@ func knownCommand(cmd byte) bool {
 	switch cmd {
 	case kcp.IKCP_CMD_PUSH, kcp.IKCP_CMD_ACK, kcp.IKCP_CMD_WASK, kcp.IKCP_CMD_WINS:
 		return true
+	}
+	return false
+}
+
+func canFoundSession(seg []byte) bool {
+	switch seg[4] {
+	case kcp.IKCP_CMD_PUSH, kcp.IKCP_CMD_WASK:
+		return binary.LittleEndian.Uint32(seg[16:20]) == 0
 	}
 	return false
 }

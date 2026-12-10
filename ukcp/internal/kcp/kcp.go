@@ -590,6 +590,10 @@ func (kcp *KCP) parse_una(una uint32) int {
 
 // ack append
 func (kcp *KCP) ack_push(sn, ts uint32) {
+	if n := len(kcp.acklist); n > 0 && kcp.acklist[n-1].sn == sn {
+		kcp.acklist[n-1].ts = ts
+		return
+	}
 	kcp.acklist = append(kcp.acklist, ackItem{sn, ts})
 }
 
@@ -663,7 +667,9 @@ func (kcp *KCP) inputCore(data []byte, pktType PacketType) (flushSegments int, r
 	}
 
 	var latest uint32 // the latest ack packet
+	var maxack uint32
 	var updateRTT int
+	var hasMaxAck bool
 
 	for {
 		if len(data) < int(IKCP_OVERHEAD) {
@@ -701,10 +707,12 @@ func (kcp *KCP) inputCore(data []byte, pktType PacketType) (flushSegments int, r
 		if pktType == IKCP_PACKET_REGULAR {
 			kcp.rmt_wnd = uint32(wnd)
 		}
-		if kcp.parse_una(una) > 0 {
-			flushSegments |= 1
+		if _itimediff(una, kcp.snd_una) > 0 {
+			if kcp.parse_una(una) > 0 {
+				flushSegments |= 1
+			}
+			kcp.shrink_buf()
 		}
-		kcp.shrink_buf()
 
 		switch cmd {
 		case IKCP_CMD_ACK:
@@ -712,9 +720,16 @@ func (kcp *KCP) inputCore(data []byte, pktType PacketType) (flushSegments int, r
 				kcp.debugLog(IKCP_LOG_IN_ACK, "conv", conv, "sn", sn, "una", una, "ts", ts, "rto", kcp.rx_rto)
 			}
 			kcp.parse_ack(sn)
-			flushSegments |= kcp.parse_fastack(sn, ts)
+			kcp.shrink_buf()
+			if !hasMaxAck {
+				hasMaxAck = true
+				maxack = sn
+				latest = ts
+			} else if _itimediff(sn, maxack) > 0 {
+				maxack = sn
+				latest = ts
+			}
 			updateRTT |= 1
-			latest = ts
 		case IKCP_CMD_PUSH:
 			repeat := true
 			if _itimediff(sn, kcp.rcv_nxt+kcp.rcv_wnd) < 0 {
@@ -742,6 +757,10 @@ func (kcp *KCP) inputCore(data []byte, pktType PacketType) (flushSegments int, r
 		}
 
 		data = data[length:]
+	}
+
+	if hasMaxAck {
+		flushSegments |= kcp.parse_fastack(maxack, latest)
 	}
 
 	if updateRTT != 0 && pktType == IKCP_PACKET_REGULAR {
