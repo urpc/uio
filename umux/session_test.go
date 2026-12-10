@@ -150,6 +150,10 @@ type recWire struct {
 	failWrite error
 }
 
+func (*recWire) Peek([]byte) []byte {
+	return nil
+}
+
 func (*recWire) Wake() error {
 	return nil
 }

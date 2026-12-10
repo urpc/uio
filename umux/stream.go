@@ -291,11 +291,7 @@ func (st *Stream) pushData(payload []byte, fin bool, borrowed bool) error {
 	halfStarted := false
 	if fin && !st.peerFIN {
 		st.peerFIN = true
-		if st.localFIN {
-			// Both directions ended; the session settles the stream after
-			// the read callback sees the end.
-			st.halfSince = time.Time{}
-		} else {
+		if st.halfSince.IsZero() {
 			st.halfSince = time.Now()
 			halfStarted = true
 		}
@@ -356,6 +352,9 @@ func (st *Stream) resetLocal(err error) {
 	released := st.dropLocked()
 	st.mu.Unlock()
 	st.sess.releaseInbound(released)
+	if ctrl := st.writeControl.Load(); ctrl != nil {
+		ctrl.Notify(0)
+	}
 	st.deliverClose(err)
 }
 
@@ -371,6 +370,9 @@ func (st *Stream) resetRemote(err error) {
 	released := st.dropLocked()
 	st.mu.Unlock()
 	st.sess.releaseInbound(released)
+	if ctrl := st.writeControl.Load(); ctrl != nil {
+		ctrl.Notify(0)
+	}
 	st.deliverClose(err)
 }
 
@@ -740,7 +742,9 @@ func (st *Stream) CloseWrite() error {
 		return nil
 	}
 	st.localFIN = true
-	st.halfSince = time.Now()
+	if st.halfSince.IsZero() {
+		st.halfSince = time.Now()
+	}
 	st.mu.Unlock()
 	st.sess.enqueueFin(st)
 	st.wmu.Unlock()

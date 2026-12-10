@@ -100,7 +100,7 @@ func (s *Session) onTimer(c uio.Conn) error {
 			due = append(due, st)
 		}
 		opening := st.opening && now.Sub(st.openedAt) > s.cfg.StreamOpenTimeout
-		half := st.peerFIN != st.localFIN && !st.halfSince.IsZero() &&
+		half := (st.peerFIN || st.localFIN) && !st.halfSince.IsZero() &&
 			now.Sub(st.halfSince) > s.cfg.StreamCloseTimeout
 		st.mu.Unlock()
 		if opening {
@@ -204,7 +204,7 @@ func (s *Session) nextTimerLocked(now time.Time) time.Time {
 		if st.opening {
 			after(st.openedAt.Add(s.cfg.StreamOpenTimeout))
 		}
-		if st.peerFIN != st.localFIN && !st.halfSince.IsZero() {
+		if (st.peerFIN || st.localFIN) && !st.halfSince.IsZero() {
 			after(st.halfSince.Add(s.cfg.StreamCloseTimeout))
 		}
 		st.mu.Unlock()

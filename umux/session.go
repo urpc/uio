@@ -83,6 +83,8 @@ type Session struct {
 	goAwayFlushed   bool
 	closed          bool
 	controlOverflow bool
+	flushing        bool
+	flushMore       bool
 	// closeErr is why the transport went away, for streams closed by it.
 	closeErr error
 	// draining reports a Shutdown in progress: new streams are refused while
@@ -370,18 +372,12 @@ func (s *Session) onRead(c uio.Conn) error {
 	s.enterOwnTurn()
 	defer s.leaveOwnTurn()
 	s.flushReq.Store(false)
-	if s.heldReads() {
-		// The session is over its receive budget: the transport's bytes stay
-		// buffered, and a consumption below the low-water mark wakes this
-		// turn to parse them. Closes queued meanwhile still run: a held
-		// session with no other timer would otherwise never deliver them.
-		s.flush()
-		s.runWakes()
-		s.drainCloses()
-		return nil
-	}
+	// When over SessionWindow, pause payload-carrying frames but continue
+	// parsing 12-byte control frames (WindowUpdate, Ping, GoAway, 0-length
+	// FIN/RST) so bidirectional flow control and keepalives never deadlock.
+	held := s.heldReads()
 	for {
-		fr, ok, err := s.readFrame(c)
+		fr, ok, err := s.readFrame(c, held)
 		if err != nil {
 			_ = c.Abort(err)
 			return err
@@ -400,8 +396,10 @@ func (s *Session) onRead(c uio.Conn) error {
 			_ = c.Abort(herr)
 			return herr
 		}
-		if s.exhaustedBudget() {
-			break
+		if held {
+			held = s.heldReads()
+		} else {
+			held = s.exhaustedBudget()
 		}
 	}
 	s.flush()
@@ -462,8 +460,11 @@ type frame struct {
 	consumed bool
 }
 
-func (s *Session) readFrame(c uio.Conn) (frame, bool, error) {
+func (s *Session) readFrame(c uio.Conn, controlOnly bool) (frame, bool, error) {
 	if s.partialActive {
+		if controlOnly {
+			return frame{}, false, nil
+		}
 		for len(s.partialBuf) < int(s.partialHdr.length) {
 			chunk := c.PeekChunk()
 			if len(chunk) == 0 {
@@ -493,6 +494,9 @@ func (s *Session) readFrame(c uio.Conn) (frame, bool, error) {
 	}
 	if err := validateFrame(h, uint32(s.cfg.WindowSize), uint32(s.cfg.MaxMetadata)); err != nil {
 		return frame{}, false, err
+	}
+	if controlOnly && ((h.typ == typeData && h.length > 0) || h.typ == typeSynMetadata) {
+		return frame{}, false, nil
 	}
 	total := headerSize
 	if h.typ == typeData || h.typ == typeSynMetadata {
@@ -1026,15 +1030,18 @@ func (s *Session) tryFinish(st *Stream) {
 		return
 	}
 	st.mu.Lock()
-	// FIN completion waits for the consumer: unread input, a callback
-	// running, or a pause / owed resume turn — its final callback sees the
-	// end first.
+	// FIN completion waits for the consumer in Handler mode: unread input, a
+	// callback running, or a pause / owed resume turn — its final callback sees
+	// the end first (bounded by StreamCloseTimeout if abandoned). When Handler
+	// is nil and the caller called Close(), no consumer remains to drain st.in.
+	abandoned := s.cfg.Handler == nil && st.localClosed.Load()
 	owed := s.cfg.Handler != nil && st.readControl.Load().Held()
-	if st.closedLocal || st.callbackActive || !st.peerFIN || !st.localFIN || st.finState != finSent || len(st.out) != 0 || st.in.len() != 0 || owed {
+	if st.closedLocal || st.callbackActive || !st.peerFIN || !st.localFIN || st.finState != finSent || len(st.out) != 0 || (!abandoned && st.in.len() != 0) || owed {
 		st.mu.Unlock()
 		s.mu.Unlock()
 		return
 	}
+	released := st.dropLocked()
 	st.closedLocal = true
 	cause := st.closedErr
 	if cause == nil {
@@ -1049,6 +1056,12 @@ func (s *Session) tryFinish(st *Stream) {
 	delete(s.openWait, st.id)
 	st.dropOutLocked()
 	s.mu.Unlock()
+	if released > 0 {
+		s.releaseInbound(released)
+	}
+	if ctrl := st.writeControl.Load(); ctrl != nil {
+		ctrl.Notify(0)
+	}
 	st.deliverClose(cause)
 	s.maybeFinishDrain()
 }
@@ -1060,26 +1073,65 @@ func (s *Session) flushLocked() error {
 	if s.controlOverflow {
 		return ErrProtocol
 	}
+	if s.flushing {
+		s.flushMore = true
+		return nil
+	}
+	s.flushing = true
+	defer func() {
+		s.flushing = false
+		if s.flushMore {
+			s.flushMore = false
+			if !s.closed && (len(s.control) > 0 || len(s.pending) > 0) {
+				s.hasDrained.Store(true)
+			}
+		}
+	}()
+
+	conn := s.conn
 	for budget := 0; budget < maxFlushFrames; budget++ {
+		if s.closed || s.conn == nil {
+			return nil
+		}
+		if s.controlOverflow {
+			return ErrProtocol
+		}
 		if s.goAwaySent && len(s.control) == 0 {
 			s.goAwayFlushed = true
 		}
 		if len(s.control) > 0 {
 			frame := s.control[0]
-			if _, err := s.conn.Write(frame); err != nil {
-				if errors.Is(err, uio.ErrOutboundOverflow) {
-					return nil // retried when the transport reports progress
-				}
-				return err
-			}
 			s.control[0] = nil
 			s.control = s.control[1:]
 			if len(s.control) == 0 {
 				s.control = nil
 			}
+			s.mu.Unlock()
+			_, err := conn.Write(frame)
+			s.mu.Lock()
+			if err != nil {
+				if errors.Is(err, uio.ErrOutboundOverflow) {
+					if !s.closed {
+						s.control = append([][]byte{frame}, s.control...)
+					}
+					if s.flushMore {
+						s.flushMore = false
+						continue
+					}
+					return nil // retried when the transport reports progress
+				}
+				return err
+			}
+			if s.goAwaySent && len(s.control) == 0 {
+				s.goAwayFlushed = true
+			}
 			continue
 		}
 		if len(s.pending) == 0 {
+			if s.flushMore {
+				s.flushMore = false
+				continue
+			}
 			return nil
 		}
 		id := s.pending[0]
@@ -1095,51 +1147,86 @@ func (s *Session) flushLocked() error {
 				st.queued = false
 				continue
 			}
-			// Keep the FIN queued until the transport accepts it. In particular,
-			// overflow must neither expose a sent FIN nor allocate a retry queue.
+			// Detach from pending while writing outside s.mu; restore at head on overflow.
+			s.pending = s.pending[1:]
+			st.queued = false
 			frame := uio.AcquireBuffer(headerSize)
 			var hb [headerSize]byte
 			encodeHeader(hb[:], frameHeader{typ: typeWindowUpdate, flags: flagFIN, streamID: id})
 			_, _ = frame.Write(hb[:])
-			if _, err := s.conn.WriteOwned(frame); err != nil {
+			s.mu.Unlock()
+			_, err := conn.WriteOwned(frame)
+			s.mu.Lock()
+			if err != nil {
 				if errors.Is(err, uio.ErrOutboundOverflow) {
 					uio.ReleaseBuffer(frame)
+					if !s.closed && s.streams[id] == st && st.finState == finQueued && !st.queued {
+						st.queued = true
+						s.pending = append([]uint32{id}, s.pending...)
+					}
+					if s.flushMore {
+						s.flushMore = false
+						continue
+					}
 					return nil
 				}
-				// Not our closed state: the transport's close path releases
-				// the streams, and skipping it would leave them live and the
-				// Open waiters asleep.
 				return err
 			}
-			s.pending = s.pending[1:]
-			st.queued = false
-			st.finState = finSent
-			s.finFlushed = append(s.finFlushed, st)
-			s.hasDrained.Store(true)
+			if s.streams[id] == st {
+				st.finState = finSent
+				if len(st.out) > 0 && !st.queued {
+					st.queued = true
+					s.pending = append(s.pending, id)
+				}
+				s.finFlushed = append(s.finFlushed, st)
+				s.hasDrained.Store(true)
+			}
 			continue
 		}
 		frame := st.out[0]
+		st.out[0] = nil
 		st.out = st.out[1:]
-		if _, err := s.conn.WriteOwned(frame); err != nil {
+		s.pending = s.pending[1:]
+		st.queued = false
+		s.mu.Unlock()
+		_, err := conn.WriteOwned(frame)
+		s.mu.Lock()
+		if err != nil {
 			if errors.Is(err, uio.ErrOutboundOverflow) {
-				st.out = append([]*uio.Buffer{frame}, st.out...)
+				if !s.closed && s.streams[id] == st {
+					st.out = append([]*uio.Buffer{frame}, st.out...)
+					if !st.queued {
+						st.queued = true
+						s.pending = append([]uint32{id}, s.pending...)
+					}
+				} else {
+					uio.ReleaseBuffer(frame)
+				}
+				if s.flushMore {
+					s.flushMore = false
+					continue
+				}
 				return nil
 			}
 			return err
 		}
-		if len(st.out) == 0 && st.finState != finQueued {
-			s.pending = s.pending[1:]
-			st.queued = false
-			if st.writeControl.Load() != nil {
-				s.drained = append(s.drained, st)
-				s.hasDrained.Store(true)
+		if s.streams[id] == st {
+			if len(st.out) == 0 && st.finState != finQueued {
+				if st.writeControl.Load() != nil {
+					s.drained = append(s.drained, st)
+					s.hasDrained.Store(true)
+				}
+			} else if !st.queued {
+				st.queued = true
+				s.pending = append(s.pending, id)
 			}
-		} else {
-			// Rotate: move this stream to the back of the queue.
-			s.pending = append(s.pending[1:], id)
 		}
 	}
-	if len(s.control) > 0 || len(s.pending) > 0 {
+	if s.goAwaySent && len(s.control) == 0 {
+		s.goAwayFlushed = true
+	}
+	if len(s.control) > 0 || len(s.pending) > 0 || s.flushMore {
+		s.flushMore = false
 		s.hasDrained.Store(true)
 	}
 	return nil
