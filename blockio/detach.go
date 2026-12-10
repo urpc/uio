@@ -35,6 +35,14 @@ import (
 // (for example, call raw.SetUserdata(bridge) before ubridge.Bridge.Pair,
 // which wakes both legs).
 func (c *Conn) Detach() (raw uio.Conn, buffered []byte, err error) {
+	return c.DetachWith(nil)
+}
+
+// DetachWith is [Conn.Detach] with an atomic handoff hook invoked while raw's
+// reads remain paused: install the next [uio.Handler] in raw.SetUserdata inside
+// handoff so resuming reads delivers any already-queued socket input straight
+// to the new handler without a userdata race window.
+func (c *Conn) DetachWith(handoff func(raw uio.Conn, buffered []byte)) (raw uio.Conn, buffered []byte, err error) {
 	if c.onTurn() {
 		return nil, nil, ErrOnTurn
 	}
@@ -45,6 +53,7 @@ func (c *Conn) Detach() (raw uio.Conn, buffered []byte, err error) {
 	}
 	c.life = lifeDetached
 	c.pausing = false
+	c.handingOff = handoff != nil
 	if c.rtimer != nil {
 		c.rtimer.Stop()
 	}
@@ -62,8 +71,20 @@ func (c *Conn) Detach() (raw uio.Conn, buffered []byte, err error) {
 	c.mu.Unlock()
 
 	putWindowBlocks(blocks)
-	// Always release our pause owner so the next consumer receives input
-	// (Pause.Resume is an idempotent no-op when not paused).
-	_ = c.pause.Resume()
+	defer func() {
+		if handoff != nil {
+			c.mu.Lock()
+			c.handingOff = false
+			c.mu.Unlock()
+		}
+		// Always release our pause owner so the next consumer receives input
+		// (Pause.Resume is an idempotent no-op when not paused, and schedules a
+		// turn when paused).
+		_ = c.pause.Resume()
+	}()
+	if handoff != nil {
+		_ = c.pause.Pause()
+		handoff(c.raw, buffered)
+	}
 	return c.raw, buffered, nil
 }

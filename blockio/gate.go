@@ -143,6 +143,7 @@ func (g *writeGate) close(err error) {
 
 // setWriteDeadline updates the write deadline and wakes any waiting writers.
 func (g *writeGate) setWriteDeadline(t time.Time) {
+	t = normalizeDeadline(t)
 	g.mu.Lock()
 	g.wdl = t
 	g.hasDeadline.Store(!t.IsZero())
@@ -222,7 +223,11 @@ func (g *writeGate) writeLocked(p []byte) (int, error) {
 	}
 
 	written := 0
-	piece := min(len(p), writeWindow/2)
+	maxPiece := writeWindow / 2
+	if g.outboundLimit > 0 && g.outboundLimit < maxPiece {
+		maxPiece = g.outboundLimit
+	}
+	piece := min(len(p), maxPiece)
 	mustWait := false
 	var waitSeq uint64
 	for len(p) > 0 {
@@ -275,7 +280,7 @@ func (g *writeGate) writeLocked(p []byte) (int, error) {
 		}
 		mustWait = true
 		waitSeq = beforeSeq
-		piece = min(len(p), writeWindow/2)
+		piece = min(len(p), maxPiece)
 	}
 	return written, nil
 }
@@ -296,6 +301,10 @@ func (g *writeGate) waitRoom(n int, mustWait bool, waitSeq uint64) error {
 			timer.Stop()
 		}
 	}()
+	limit := writeWindow
+	if g.outboundLimit > 0 && g.outboundLimit < limit {
+		limit = g.outboundLimit
+	}
 	for {
 		g.mu.Lock()
 		cause, deadline, notify := g.cause, g.wdl, g.notify
@@ -307,7 +316,7 @@ func (g *writeGate) waitRoom(n int, mustWait bool, waitSeq uint64) error {
 			return os.ErrDeadlineExceeded
 		case mustWait && g.seq.Load() != waitSeq:
 			return nil
-		case !mustWait && g.raw.OutboundBuffered()+n <= writeWindow:
+		case !mustWait && g.raw.OutboundBuffered()+n <= limit:
 			return nil
 		case g.writeEnding():
 			return nil
@@ -554,6 +563,13 @@ func onOwnTurn(raw uio.Conn) bool {
 	}
 	t, ok := raw.(interface{ InOwnTurn() bool })
 	return ok && t.InOwnTurn()
+}
+
+func normalizeDeadline(t time.Time) time.Time {
+	if t.IsZero() {
+		return t
+	}
+	return time.Now().Add(time.Until(t))
 }
 
 func expired(deadline time.Time) bool {

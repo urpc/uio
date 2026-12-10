@@ -89,10 +89,11 @@ type Conn struct {
 	head    *windowBlock
 	tail    *windowBlock
 	unread  int
-	filling bool      // turn is copying into window and discarding from raw
-	reading bool      // reader is copying out of head outside mu
-	pausing bool      // R2: turn decided to pause delivery; reader clears below half window
-	rphase  readPhase // inbound stream phase
+	filling    bool      // turn is copying into window and discarding from raw
+	reading    bool      // reader is copying out of head outside mu
+	pausing    bool      // R2: turn decided to pause delivery; reader clears below half window
+	handingOff bool      // DetachWith handoff holds pause until next consumer is installed
+	rphase     readPhase // inbound stream phase
 	rcause  error     // cause when rphase == readFailed
 	life    lifePhase // adapter lifecycle phase
 	rdl     time.Time
@@ -265,7 +266,7 @@ func (c *Conn) onRead(raw uio.Conn) {
 		// R2: if a fast reader drained the window before this pause landed,
 		// its Resume may have run before Pause; resume again (idempotent).
 		c.mu.Lock()
-		taken := !c.pausing
+		taken := !c.pausing && !c.handingOff
 		c.mu.Unlock()
 		if taken {
 			_ = c.pause.Resume()
@@ -486,6 +487,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 // Expiry unblocks Read with [os.ErrDeadlineExceeded] without closing the
 // connection. A zero value clears the deadline.
 func (c *Conn) SetReadDeadline(t time.Time) error {
+	t = normalizeDeadline(t)
 	c.mu.Lock()
 	if c.life == lifeClosed || c.life == lifeDetached {
 		c.mu.Unlock()
