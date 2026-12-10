@@ -265,7 +265,12 @@ func (c *Conn) sendHeartbeatPing(now time.Time) error {
 		heartbeat.cancelPing(nonce)
 		return err
 	}
-	heartbeat.armPing(now, c.raw.OutboundBuffered(), c.inexactWire())
+	queued := c.raw.OutboundBuffered()
+	if queued > 0 {
+		c.ensureCloseWatch()
+		queued = c.raw.OutboundBuffered()
+	}
+	heartbeat.armPing(now, queued, c.inexactWire())
 	return nil
 }
 
@@ -333,10 +338,10 @@ func (c *Conn) Close(code uint16, reason string) error {
 		}
 		return err
 	}
+	c.startCloseTimer()
 	if deferred {
 		c.sendDeferredClose()
 	}
-	c.startCloseTimer()
 	return nil
 }
 
@@ -398,6 +403,7 @@ func (c *Conn) sendCloseFrameLocked(payload []byte) (deferred bool, err error) {
 func (c *Conn) sendDeferredClose() {
 	state := &c.writes.close
 	for {
+		epoch := state.progressEpoch()
 		payload := state.takeDeferredClose()
 		if payload == nil {
 			return
@@ -432,9 +438,11 @@ func (c *Conn) sendDeferredClose() {
 			return
 		}
 		state.restoreDeferredClose(payload)
-		// A retirement between the refusal and the restore found nothing to
-		// send, so the room it made must be noticed here.
-		if limit := c.maxOutbound(); limit <= 0 || wireSize > limit || c.raw.OutboundBuffered() > limit-wireSize {
+		// Retry only when outbound progress arrived while we held payload
+		// outside aux (so a concurrent transportSent saw takeDeferredClose == nil).
+		// Checking OutboundBuffered alone spins forever on flow-controlled
+		// transports (e.g. umux.Stream with sendWin == 0 and OutboundBuffered == 0).
+		if state.progressEpoch() == epoch {
 			return
 		}
 	}
@@ -1069,6 +1077,7 @@ func fragmentedWireSize(payload int, maxFrame uint64, masked bool) int {
 // transportSent is the transport's report that n bytes left its queue: it
 // advances Ping send progress and retries any Close frame waiting for room.
 func (c *Conn) transportSent(n int) {
+	c.writes.close.noteProgress()
 	if c.heartbeat != nil {
 		queued := 0
 		if c.raw != nil {
@@ -1133,6 +1142,7 @@ func (heartbeat *heartbeatState) beginPing(now time.Time, nonce uint64) bool {
 	heartbeat.pingWaitEmpty = false
 	heartbeat.pingOutstanding.Store(true)
 	heartbeat.deferredAt = heartbeat.parsed.Load() // progress is measured from the Ping
+	heartbeat.deferredWaiting = 0
 	return true
 }
 
@@ -1196,25 +1206,37 @@ func (heartbeat *heartbeatState) expirePing(now time.Time, timeout time.Duration
 // streams on without answering, and input nobody parses (a paused
 // connection's, a stopped peer's), still end the connection. A refused
 // send's stall has no Pong to wait for and no deferral.
-func (heartbeat *heartbeatState) deferExpiry(now time.Time, timeout time.Duration, inputWaiting bool) bool {
+func (heartbeat *heartbeatState) deferExpiry(now time.Time, timeout time.Duration, waitingBytes int) (time.Time, bool) {
 	heartbeat.mu.Lock()
 	defer heartbeat.mu.Unlock()
 	if !heartbeat.pingOutstanding.Load() || heartbeat.pingSentAt == 0 {
-		return false
+		return time.Time{}, false
 	}
 	deadline := heartbeat.expiryLocked(timeout)
-	if deadline.IsZero() || now.Before(deadline) || !now.Before(deadline.Add(timeout)) {
-		return false
+	hardEnd := deadline.Add(timeout)
+	if deadline.IsZero() || now.Before(deadline) || !now.Before(hardEnd) {
+		return time.Time{}, false
 	}
-	if inputWaiting {
-		heartbeat.deferredAt = heartbeat.parsed.Load()
-		return true
-	}
-	if parsed := heartbeat.parsed.Load(); parsed != heartbeat.deferredAt {
+	parsed := heartbeat.parsed.Load()
+	if waitingBytes > 0 {
+		if parsed == heartbeat.deferredAt && waitingBytes <= heartbeat.deferredWaiting {
+			return time.Time{}, false
+		}
 		heartbeat.deferredAt = parsed
-		return true
+		heartbeat.deferredWaiting = waitingBytes
+	} else {
+		if parsed == heartbeat.deferredAt {
+			return time.Time{}, false
+		}
+		heartbeat.deferredAt = parsed
+		heartbeat.deferredWaiting = 0
 	}
-	return false
+	step := max(timeout/4, 2*time.Millisecond)
+	next := now.Add(step)
+	if next.After(hardEnd) {
+		next = hardEnd
+	}
+	return next, true
 }
 
 // expiry is the moment the current ping state ends at: the timeout past a
@@ -1251,6 +1273,7 @@ func (heartbeat *heartbeatState) clearPingLocked() {
 	heartbeat.pingNonce = 0
 	heartbeat.pingWireWait = 0
 	heartbeat.pingWaitEmpty = false
+	heartbeat.deferredWaiting = 0
 }
 
 func (c *Conn) flush() error {

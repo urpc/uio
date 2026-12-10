@@ -65,9 +65,18 @@ func (c *Conn) timerTick(now time.Time, unparsed bool) {
 	if heartbeat == nil || st&(stateClosed|stateClosing) != 0 {
 		return
 	}
-	if unparsed && st&stateReadPaused == 0 && heartbeat.deferExpiry(now, c.config.heartbeatTimeout, true) {
-		c.armHeartbeatWake(now)
-		return
+	if unparsed && st&stateReadPaused == 0 {
+		waiting := 1
+		if c.raw != nil {
+			waiting = max(c.raw.InboundBuffered(), 1)
+		}
+		if next, ok := heartbeat.deferExpiry(now, c.config.heartbeatTimeout, waiting); ok {
+			c.armHeartbeatWake(next)
+			if c.raw != nil {
+				_ = c.raw.Wake()
+			}
+			return
+		}
 	}
 	c.heartbeatTick(now)
 }
@@ -93,10 +102,14 @@ func (c *Conn) heartbeatTick(now time.Time) {
 		return
 	}
 	heartbeat.mu.Unlock()
-	if heartbeat.deferExpiry(now, c.config.heartbeatTimeout, false) {
-		// The deadline passed with input waiting or the parser making
-		// progress — a Pong may still be behind it: wait, and come back.
-		c.armHeartbeatWake(now)
+	if next, ok := heartbeat.deferExpiry(now, c.config.heartbeatTimeout, 0); ok {
+		// The deadline passed while the parser made progress through buffered
+		// frames — a Pong may still be behind them: schedule another turn and
+		// arm a bounded future fallback wake.
+		c.armHeartbeatWake(next)
+		if c.raw != nil {
+			_ = c.raw.Wake()
+		}
 		return
 	}
 	if heartbeat.expirePing(now, c.config.heartbeatTimeout) {

@@ -167,11 +167,26 @@ type connCloseProgress struct {
 	flags atomic.Uint32
 }
 
-// closeAux is one close's cold state: its transition mutex and any Close frame
-// waiting for outbound room.
+// closeAux is one close's cold state: its transition mutex, any Close frame
+// waiting for outbound room, and a monotonic counter bumped on every outbound
+// progress report so sendDeferredClose retries only when new room arrived.
 type closeAux struct {
-	mu      sync.Mutex
-	payload []byte // a deferred Close frame; guarded by mu
+	mu            sync.Mutex
+	payload       []byte // a deferred Close frame; guarded by mu
+	progressEpoch atomic.Uint64
+}
+
+func (state *connCloseProgress) noteProgress() {
+	if aux := state.aux.Load(); aux != nil {
+		aux.progressEpoch.Add(1)
+	}
+}
+
+func (state *connCloseProgress) progressEpoch() uint64 {
+	if aux := state.aux.Load(); aux != nil {
+		return aux.progressEpoch.Load()
+	}
+	return 0
 }
 
 func (state *connCloseProgress) ensureAux() *closeAux {
@@ -248,6 +263,7 @@ type heartbeatState struct {
 	pingWaitEmpty   bool  // Ping waits for OutboundBuffered == 0; guarded by mu
 	parsed          atomic.Int64
 	deferredAt      int64
+	deferredWaiting int
 }
 
 // closeTimerState protects lazy creation, replacement, and cancellation of the
