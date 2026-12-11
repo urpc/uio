@@ -42,6 +42,12 @@ func newLayer(opts Options, client bool) uio.Layer {
 // one per turn, and hands the layers above the stream it makes of them.
 func (l *kcpLayer) CarriesPackets() {}
 
+// AcceptsInboundPackets reports whether an arriving datagram from an unknown
+// peer address on a PacketListener may open a passive inbound session.
+// ServerLayer accepts inbound sessions; ClientLayer only initiates outbound
+// ones via Dial or PacketListener.DialPeer.
+func (l *kcpLayer) AcceptsInboundPackets() bool { return !l.client }
+
 // Attach starts one session. The LayerContext is kept: it stays valid until
 // the connection's OnClose.
 func (l *kcpLayer) Attach(ctx uio.LayerContext) uio.LayerHandler {

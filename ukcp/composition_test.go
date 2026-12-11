@@ -32,6 +32,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -404,5 +405,106 @@ func TestLayeredDialPeer(t *testing.T) {
 	waitUntil(t, "the echo through the dialed stack", func() bool { return client.count() >= len(payload) })
 	if got := client.bytes(); !bytes.Equal(got[:len(payload)], payload) {
 		t.Fatalf("echo corrupted: %d bytes", len(got))
+	}
+}
+
+// Closing a layered DialPeer client session and re-dialing the same 4-tuple
+// must not allow the peer's trailing KCP ACK/FIN or unsolicited datagrams to
+// spawn a phantom inbound session on the client PacketListener (which would
+// fire spurious OnOpen callbacks, trigger unsolicited handshakes/keepalives,
+// and wedge subsequent DialPeerContext calls with uio.ErrPeerExists).
+func TestLayeredDialPeerRedialAfterClose(t *testing.T) {
+	serverTLS, clientTLS := testTLSConfigs(t)
+	opts := Options{
+		NoDelay:   true,
+		Interval:  10 * time.Millisecond,
+		Resend:    2,
+		KeepAlive: 40 * time.Millisecond,
+	}
+
+	var srvOpens atomic.Int64
+	echo := newServer(t, uio.FuncHandler{
+		Open: func(uio.Conn) { srvOpens.Add(1) },
+		Read: echoHandler.Read,
+	}, ServerLayer(opts), utls.ServerLayer(utls.LayerOptions{TLSConfig: serverTLS}))
+	echoLn, err := echo.Listen("udp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = echoLn.Close() })
+	echoAddr := echoLn.Addr().(*net.UDPAddr).AddrPort()
+	echoPkt := echoLn.(uio.PacketListener)
+
+	var (
+		cliOpens  atomic.Int64
+		cliCloses atomic.Int64
+		gotMu     sync.Mutex
+		gotBuf    []byte
+	)
+	dialer := newServer(t, uio.FuncHandler{
+		Open: func(uio.Conn) { cliOpens.Add(1) },
+		Read: func(c uio.Conn) error {
+			ch := c.PeekChunk()
+			if len(ch) > 0 {
+				gotMu.Lock()
+				gotBuf = append(gotBuf, ch...)
+				gotMu.Unlock()
+				_, _ = c.Discard(len(ch))
+			}
+			return nil
+		},
+		Close: func(uio.Conn, error) { cliCloses.Add(1) },
+	}, ClientLayer(opts), utls.ClientLayer(utls.LayerOptions{TLSConfig: clientTLS}))
+	dialLn, err := dialer.Listen("udp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dialLn.Close() })
+	packets := dialLn.(uio.PacketListener)
+	dialAddr := dialLn.Addr().(*net.UDPAddr).AddrPort()
+
+	// Unsolicited raw punch or stray UDP packet arriving before DialPeerContext
+	// must not create a passive inbound client session.
+	if _, err := echoPkt.WriteTo([]byte("punch"), dialAddr); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if n := cliOpens.Load(); n != 0 {
+		t.Fatalf("unsolicited packet opened %d client sessions before DialPeer", n)
+	}
+
+	for round := 1; round <= 3; round++ {
+		gotMu.Lock()
+		gotBuf = gotBuf[:0]
+		gotMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), testWait)
+		top, err := packets.DialPeerContext(ctx, echoAddr, nil)
+		cancel()
+		if err != nil {
+			t.Fatalf("round %d: DialPeerContext: %v", round, err)
+		}
+		msg := []byte("round-payload")
+		if _, err := top.Write(msg); err != nil {
+			t.Fatalf("round %d: write: %v", round, err)
+		}
+		waitUntil(t, "round echo", func() bool {
+			gotMu.Lock()
+			defer gotMu.Unlock()
+			return bytes.Equal(gotBuf, msg)
+		})
+		_ = top.Close()
+		waitUntil(t, "client peer OnClose", func() bool {
+			return cliCloses.Load() == int64(round)
+		})
+		// Give the server's trailing KCP ACK of client's close_notify/FIN time
+		// to arrive back at dialLn after peer removal from udp.peers.
+		time.Sleep(30 * time.Millisecond)
+		if opens := cliOpens.Load(); opens != int64(round) {
+			t.Fatalf("round %d: client opens = %d, want %d (trailing packet spawned phantom session)", round, opens, round)
+		}
+		if sOpens := srvOpens.Load(); sOpens != int64(round) {
+			t.Fatalf("round %d: server opens = %d, want %d (trailing packet triggered phantom TLS handshake)", round, sOpens, round)
+		}
 	}
 }

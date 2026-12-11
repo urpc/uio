@@ -42,10 +42,9 @@
 //
 // On loopback there is no NAT, so only the dialer sends raw punches (they
 // pre-create the acceptor's session peer); the acceptor's handshake response
-// punches back. Behind a symmetric NAT both sides send raw punches first, and
-// the dialer then finds the peer already present — ErrPeerExists — returning
-// the stack's top Conn once open, or nil while still opening (in which case
-// Handler.OnOpen delivers the session). In a real deployment the address a peer
+// punches back. Behind a symmetric NAT both sides send raw punches first: the
+// acceptor's punches open its outbound NAT mapping and are ignored by the
+// dialer's ClientLayer listener, so DialPeerContext still dials cleanly. In a real deployment the address a peer
 // registers is its STUN-discovered public mapping (not its bind address, as
 // here) and the rendezvous runs over the network — the DialPeer flow is
 // unchanged. Roles are agreed over the rendezvous: the dialer's listener
@@ -195,9 +194,9 @@ func runPeer(role, sigAddr string, serverTLS, clientTLS *tls.Config) error {
 	// its NAT mapping and pre-create the acceptor's session peer; the handshake
 	// below then completes it, and the acceptor's response punches back. On
 	// loopback there is no NAT, so this is illustrative. Behind a symmetric NAT
-	// both sides punch first, and the dialer finds the peer already present
-	// (ErrPeerExists): on a layered listener that returns the stack's top Conn
-	// once open, or nil while still opening (Handler.OnOpen delivers it).
+	// both sides punch first: the acceptor's raw punches open its outbound NAT
+	// mapping and are ignored by the dialer's ClientLayer listener, so
+	// DialPeerContext below dials cleanly without ErrPeerExists.
 	if role == "dial" {
 		for i := 0; i < 5; i++ {
 			if _, err := packets.WriteTo([]byte("punch"), peerAddr); err != nil {
