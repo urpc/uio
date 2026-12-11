@@ -313,27 +313,19 @@ func TestOnTimerErrorClosesStream(t *testing.T) {
 
 func TestBridgePairRejectsClosedStream(t *testing.T) {
 	echo := newEchoServer()
-	echoAddr := freeAddr(t)
 	srv := NewServer(Config{Handler: echo})
-	go func() {
-		_ = srv.Serve(echoAddr)
-	}()
+	echoLn, err := srv.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoAddr := echoLn.Addr().String()
 	t.Cleanup(func() {
 		_ = srv.Close(nil)
 	})
 	cli := NewClient(Config{})
-	var sess *Session
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var err error
-		sess, err = cli.Dial(context.Background(), echoAddr)
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dial: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	sess, err := cli.Dial(context.Background(), echoAddr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = cli.Close(nil)
@@ -347,30 +339,22 @@ func TestBridgePairRejectsClosedStream(t *testing.T) {
 		return st, nil
 	}}
 	ev := br.Events()
-	userAddr := freeAddr(t)
-	go func() {
-		_ = ev.Serve("tcp://" + userAddr)
-	}()
+	serveWait(ev)
 	t.Cleanup(func() {
 		_ = ev.Close(nil)
 	})
-	var conn net.Conn
-	deadline = time.Now().Add(5 * time.Second)
-	for {
-		var err error
-		conn, err = net.Dial("tcp", userAddr)
-		if err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dial user: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	userLn, err := ev.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", userLn.Addr().String())
+	if err != nil {
+		t.Fatalf("dial user: %v", err)
 	}
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	start := time.Now()
-	_, err := conn.Read(make([]byte, 1))
+	_, err = conn.Read(make([]byte, 1))
 	if err == nil {
 		t.Fatal("user read succeeded on a dead pair")
 	}
@@ -869,11 +853,12 @@ func TestServerMaxStreamsRejects(t *testing.T) {
 }
 
 func TestBacklogFullRejects(t *testing.T) {
-	addr := freeAddr(t)
 	srv := NewServer(Config{AcceptBacklog: 1})
-	go func() {
-		_ = srv.Serve(addr)
-	}()
+	ln, err := srv.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
 	t.Cleanup(func() {
 		_ = srv.Close(nil)
 	})
@@ -1070,15 +1055,15 @@ func expectFrame(t *testing.T, conn net.Conn, match func(frameHeader) bool) fram
 
 func rawServer(t *testing.T) string {
 	t.Helper()
-	addr := freeAddr(t)
 	srv := NewServer(Config{Handler: newEchoServer()})
-	go func() {
-		_ = srv.Serve(addr)
-	}()
+	ln, err := srv.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		_ = srv.Close(nil)
 	})
-	return addr
+	return ln.Addr().String()
 }
 
 func TestRawUnknownStreamAndPing(t *testing.T) {
@@ -2201,17 +2186,6 @@ func (h *echoServer) OnClose(c uio.Conn, err error) {
 	}
 }
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
-}
-
 func writeAll(t *testing.T, st *Stream, p []byte) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -2251,34 +2225,28 @@ func dialTCP(t *testing.T, addr string) net.Conn {
 
 func startPair(t *testing.T, serverCfg, clientCfg Config) (*Session, *echoServer) {
 	t.Helper()
-	addr := freeAddr(t)
 	echo := newEchoServer()
 	if serverCfg.Handler == nil {
 		serverCfg.Handler = echo
 	}
 	srv := NewServer(serverCfg)
-	go func() {
-		_ = srv.Serve(addr)
-	}()
+	ln, err := srv.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cli := NewClient(clientCfg)
 	t.Cleanup(func() {
 		_ = cli.Close(nil)
 		_ = srv.Close(nil)
 	})
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		sess, err := cli.Dial(context.Background(), "tcp://"+addr)
-		if err == nil {
-			t.Cleanup(func() {
-				_ = sess.Close(nil)
-			})
-			return sess, echo
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("dial: %v", err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	sess, err := cli.Dial(context.Background(), "tcp://"+ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
 	}
+	t.Cleanup(func() {
+		_ = sess.Close(nil)
+	})
+	return sess, echo
 }
 
 func readFull(t *testing.T, st *Stream, n int) []byte {

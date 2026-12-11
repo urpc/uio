@@ -63,15 +63,19 @@ func serveWait(ev *uio.Events, addrs ...string) <-chan struct{} {
 func startTCPEcho(t *testing.T) string {
 	t.Helper()
 	ev := &uio.Events{Handler: streamEcho, AllowHalfOpen: true}
-	addr := freeAddr(t)
 	stopped := make(chan struct{})
-	started := serveWaitWithStop(ev, &stopped, "tcp://"+addr)
-	_ = started
+	_ = serveWaitWithStop(ev, &stopped)
+	ln, err := ev.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		_ = ev.Close(nil)
+		<-stopped
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		_ = ev.Close(nil)
 		<-stopped
 	})
-	return addr
+	return ln.Addr().String()
 }
 
 func serveWaitWithStop(ev *uio.Events, stopped *chan struct{}, addrs ...string) <-chan struct{} {
@@ -107,11 +111,12 @@ func TestBridgeAgentHop(t *testing.T) {
 	t.Cleanup(func() {
 		_ = targets.Close(nil)
 	})
-	srvAddr := freeAddr(t)
 	srv := NewServer(Config{Handler: br, Observer: br})
-	go func() {
-		_ = srv.Serve(srvAddr)
-	}()
+	srvLn, err := srv.Listen("tcp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvAddr := srvLn.Addr().String()
 	t.Cleanup(func() {
 		_ = srv.Close(nil)
 	})
