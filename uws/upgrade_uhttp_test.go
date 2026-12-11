@@ -31,6 +31,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -890,5 +891,137 @@ func TestUpgradeUHTTPSlowOnOpenShortHeartbeatStartsAfterHandoff(t *testing.T) {
 	}
 	if hdr[0] != 0x89 {
 		t.Fatalf("first frame opcode byte = 0x%x, want 0x89 (Ping)", hdr[0])
+	}
+}
+
+type asyncUpgradeExec struct{}
+
+func (asyncUpgradeExec) Submit(task uio.IOTask) bool {
+	go task.RunTask()
+	return true
+}
+
+func (asyncUpgradeExec) SubmitBatch(tasks []uio.IOTask) int {
+	for _, task := range tasks {
+		go task.RunTask()
+	}
+	return len(tasks)
+}
+
+func TestAsyncTLSUpgradeUHTTPConcurrentDisconnectNoDataRace(t *testing.T) {
+	tlsCfg := makeTestTLSConfig(t)
+	for _, earlyFrame := range []bool{false, true} {
+		name := "plain_layer_node"
+		if earlyFrame {
+			name = "hijack_prefix_conn"
+		}
+		t.Run(name, func(t *testing.T) {
+			const workers = 8
+			openChs := make([]chan chan struct{}, workers)
+			closedChs := make([]chan struct{}, workers)
+			for i := range workers {
+				openChs[i] = make(chan chan struct{}, 4)
+				closedChs[i] = make(chan struct{}, 4)
+			}
+			ws := uws.NewServer(uws.Options{
+				Handler: &cbHandler{
+					onOpen: func(c *uws.Conn) {
+						idx := c.Userdata().(int)
+						rel := make(chan struct{})
+						openChs[idx] <- rel
+						<-rel
+					},
+					onClose: func(c *uws.Conn, _ uws.CloseEvent) {
+						idx := c.Userdata().(int)
+						closedChs[idx] <- struct{}{}
+					},
+				},
+			})
+			t.Cleanup(func() { _ = ws.Close(nil) })
+
+			srv := uhttp.NewServer(uhttp.Options{
+				MaxOutboundBuffered: 64 << 10,
+				Executor:            asyncUpgradeExec{},
+				Handler: uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
+					idx := int(r.URI.RawQuery[0] - '0')
+					_, _ = ws.UpgradeUHTTP(w, r, uws.WithUpgradeUserdata(idx))
+				}),
+			})
+			done := make(chan error, 1)
+			go func() { done <- srv.Serve() }()
+			t.Cleanup(func() {
+				_ = srv.Close()
+				<-done
+			})
+
+			var addr string
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				ln, err := srv.Listen("127.0.0.1:0", uio.WithLayers(utls.ServerLayer(utls.LayerOptions{TLSConfig: tlsCfg})))
+				if err == nil {
+					addr = ln.Addr().String()
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("Listen: %v", err)
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			var wg sync.WaitGroup
+			for wIdx := range workers {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					reqBytes := fmt.Sprintf("GET /ws?%d HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", idx)
+					if earlyFrame {
+						// Masked 2-byte text frame ("hi") pipelined behind the HTTP upgrade
+						// forces w.Hijack() to return *hijackPrefixConn wrapping *layerNode,
+						// and leaves decrypted bytes in layerNode's delivery buffer.
+						reqBytes += "\x81\x82\x01\x02\x03\x04\x69\x6b"
+					}
+					for range 16 {
+						rawTCP, err := net.DialTimeout("tcp", addr, 2*time.Second)
+						if err != nil {
+							t.Errorf("Dial: %v", err)
+							return
+						}
+						cli := tls.Client(rawTCP, &tls.Config{InsecureSkipVerify: true})
+						_ = cli.SetDeadline(time.Now().Add(2 * time.Second))
+						if _, err := io.WriteString(cli, reqBytes); err != nil {
+							_ = rawTCP.Close()
+							t.Errorf("WriteString: %v", err)
+							return
+						}
+						var rel chan struct{}
+						select {
+						case rel = <-openChs[idx]:
+						case <-time.After(2 * time.Second):
+							_ = rawTCP.Close()
+							t.Errorf("worker %d timed out waiting for OnOpen", idx)
+							return
+						}
+						// Send TLS close_notify first so utls processes it on a turn
+						// and sets layerNode.ended = true while OnOpen is still paused.
+						_ = cli.CloseWrite()
+						time.Sleep(100 * time.Microsecond)
+						if tc, ok := rawTCP.(*net.TCPConn); ok {
+							_ = tc.SetLinger(0)
+						}
+						// Now race stack.closed -> releaseDelivery() on the turn against
+						// finishUpgradeConn resuming off-turn after OnOpen returns.
+						close(rel)
+						_ = rawTCP.Close()
+						select {
+						case <-closedChs[idx]:
+						case <-time.After(2 * time.Second):
+							t.Errorf("worker %d timed out waiting for OnClose after concurrent disconnect", idx)
+							return
+						}
+					}
+				}(wIdx)
+			}
+			wg.Wait()
+		})
 	}
 }

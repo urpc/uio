@@ -365,13 +365,7 @@ func (s *Server) finishUpgradeConn(raw uio.Conn, config *connConfig, upgrade *ht
 	}
 	raw.SetUserdata(&upgradeDriver{s: s, c: conn})
 	handedOff = true
-	rawClosed := false
-	if st, ok := writecontrol.StateOf(raw); ok {
-		rawClosed = st&writecontrol.StateClosed != 0
-	} else {
-		rawClosed = raw.State()&uio.StateClosed != 0
-	}
-	if rawClosed {
+	if isRawClosed(raw) {
 		// Peer closed between Flush(101)/OnOpen and driver handoff: the owning
 		// server's OnClose saw the previous userdata instead of upgradeDriver.
 		s.closeConn(conn, net.ErrClosed)
@@ -382,10 +376,19 @@ func (s *Server) finishUpgradeConn(raw uio.Conn, config *connConfig, upgrade *ht
 	}
 	// Wake the loop so any early WebSocket frame buffered during OnOpen is
 	// drained by upgradeDriver.OnRead; also catches a close racing with Wake.
-	if err := raw.Wake(); errors.Is(err, net.ErrClosed) && raw.State()&uio.StateClosed != 0 {
+	if err := raw.Wake(); errors.Is(err, net.ErrClosed) && isRawClosed(raw) {
 		s.closeConn(conn, net.ErrClosed)
 	}
 	return conn, nil
+}
+
+// isRawClosed reports whether raw has finished closing without touching
+// turn-owned inbound state on built-in connections.
+func isRawClosed(raw uio.Conn) bool {
+	if st, ok := writecontrol.StateOf(raw); ok {
+		return st&writecontrol.StateClosed != 0
+	}
+	return raw.State()&uio.StateClosed != 0
 }
 
 // upgradeDriver drives an UpgradeConn connection from the owning server's
