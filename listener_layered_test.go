@@ -296,3 +296,93 @@ func TestLayeredDialPeerCloseWhileOpening(t *testing.T) {
 		t.Fatal("the dial did not return when the listener closed")
 	}
 }
+
+type outboundOnlyPacketLayer struct{}
+
+func (outboundOnlyPacketLayer) CarriesPackets()             {}
+func (outboundOnlyPacketLayer) AcceptsInboundPackets() bool { return false }
+func (outboundOnlyPacketLayer) Attach(LayerContext) LayerHandler {
+	return PassThrough{}
+}
+
+// An outbound-only PacketLayer (such as ukcp.ClientLayer) installed on a
+// PacketListener drops unsolicited inbound datagrams from unknown peers rather
+// than creating passive peer entries that would block DialPeerContext with
+// ErrPeerExists or fire spurious OnOpen callbacks.
+func TestLayeredDialPeerOutboundOnlyPacketLayerIgnoresUnsolicited(t *testing.T) {
+	var opens, closes atomic.Int64
+	got := make(chan string, 4)
+	_, ln := layeredPacketListener(t, FuncHandler{
+		Open: func(Conn) { opens.Add(1) },
+		Read: func(c Conn) error {
+			ch := c.PeekChunk()
+			if len(ch) > 0 {
+				got <- string(ch)
+				_, _ = c.Discard(len(ch))
+			}
+			return nil
+		},
+		Close: func(Conn, error) { closes.Add(1) },
+	}, outboundOnlyPacketLayer{})
+
+	peer, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	raddr := peer.LocalAddr().(*net.UDPAddr).AddrPort()
+
+	// Unsolicited datagram before DialPeerContext must be dropped without OnOpen.
+	if _, err := peer.WriteTo([]byte("unsolicited-before"), ln.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if n := opens.Load(); n != 0 {
+		t.Fatalf("unsolicited datagram opened %d peers, want 0", n)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	top, err := ln.DialPeerContext(ctx, raddr, "dialed")
+	if err != nil {
+		t.Fatalf("first DialPeerContext: %v", err)
+	}
+	if _, err := peer.WriteTo([]byte("reply-1"), ln.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-got:
+		if msg != "reply-1" {
+			t.Fatalf("got %q, want reply-1", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("dialed peer did not receive reply-1")
+	}
+
+	_ = top.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for closes.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if closes.Load() != 1 {
+		t.Fatalf("closes = %d, want 1", closes.Load())
+	}
+
+	// Trailing datagram after close must not spawn a ghost peer or block re-dial.
+	if _, err := peer.WriteTo([]byte("trailing-after-close"), ln.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if n := opens.Load(); n != 1 {
+		t.Fatalf("trailing datagram opened %d peers, want 1", n)
+	}
+
+	top2, err := ln.DialPeerContext(ctx, raddr, "redialed")
+	if err != nil {
+		t.Fatalf("re-dial after trailing datagram: %v", err)
+	}
+	if top2.Userdata() != "redialed" {
+		t.Fatalf("userdata = %v, want redialed", top2.Userdata())
+	}
+	_ = top2.Close()
+}

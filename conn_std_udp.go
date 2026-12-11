@@ -331,7 +331,7 @@ func (fc *fdConn) listenUDP() error {
 			fc.mux.Lock()
 			udpConn, ok = fc.udp.unixPeers[peerPath]
 			// A closed server leaves unixPeers nil; drop late datagrams.
-			if !ok && fc.udp.unixPeers != nil {
+			if !ok && fc.udp.unixPeers != nil && !fc.entry.noInboundPeers {
 				udpConn = &fdConn{}
 				udpConn.entry = fc.entry
 				udpConn.udp = &stdUDPState{sock: fc.udp.sock, svr: fc, unixKey: peerPath, isUnix: true}
@@ -355,7 +355,7 @@ func (fc *fdConn) listenUDP() error {
 			udpConn, ok = fc.udp.peers[rAddr]
 			// A closed server leaves peers nil; a lookup on the nil map misses,
 			// and inserting would panic. The datagram is dropped instead.
-			if !ok && fc.udp.peers != nil {
+			if !ok && fc.udp.peers != nil && !fc.entry.noInboundPeers {
 				udpConn = &fdConn{}
 				udpConn.entry = fc.entry
 				udpConn.udp = &stdUDPState{sock: fc.udp.sock, svr: fc}

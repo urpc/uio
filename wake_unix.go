@@ -199,10 +199,11 @@ func (conn *fdConn) fireWakeTimer() (skipRead bool, err error) {
 func (conn *fdConn) armWake(when time.Time, every time.Duration) {
 	w := conn.wakeState()
 	due := monoDeadlineNano(when)
+	anchored := monoTime(due)
 	w.mu.Lock()
 	w.armed, w.due, w.period = true, due, int64(every)
 	w.dueNano.Store(due)
-	conn.loop.wakeWheel().Arm(w.entry, when, every)
+	conn.loop.wakeWheel().Arm(w.entry, anchored, every)
 	w.mu.Unlock()
 }
 
@@ -237,12 +238,12 @@ func (loop *eventLoop) expireWakeTimers() {
 	if wheel == nil {
 		return
 	}
-	now := time.Now()
-	advanceWakeCoarseNow(now.UnixNano())
+	nowMono := monoNowNano()
+	advanceWakeCoarseNow(nowMono)
 	// Waiters of one loop can expire at once, so the slices come from pools
 	// rather than the loop; they go back cleared, holding no connection.
 	buffer := dueEntries.Get().(*[]*timewheel.Entry[*fdConn])
-	due := wheel.AdvanceInto(now, (*buffer)[:0])
+	due := wheel.AdvanceInto(monoTime(nowMono), (*buffer)[:0])
 	if len(due) > 0 {
 		connsBuf := dueConns.Get().(*[]*fdConn)
 		batch := (*connsBuf)[:0]
@@ -407,7 +408,7 @@ func (loop *eventLoop) wakeWheel() *timewheel.Wheel[*fdConn] {
 		acquireWakeCoarseClock()
 		loop.wakeClockHeld = true
 	}
-	w := timewheel.New[*fdConn](wheelTick, wheelBuckets, time.Now(), loop.armWakeTimerLocked)
+	w := timewheel.New[*fdConn](wheelTick, wheelBuckets, monoTime(monoNowNano()), loop.armWakeTimerLocked)
 	loop.wake.Store(w)
 	return w
 }

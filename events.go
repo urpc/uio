@@ -83,6 +83,7 @@ type entry struct {
 	ev             *Events // the Events the endpoint dials or listens through
 	cb             callbacks
 	directConsumer bool                                              // true when cb.onRead directly consumes socket input
+	noInboundPeers bool                                              // true when the bottom PacketLayer is outbound-only (Dial / DialPeer)
 	dial           func(*fdConn) func(context.Context) (Conn, error) // optional post-registration settlement hook
 }
 

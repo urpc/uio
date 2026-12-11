@@ -423,10 +423,15 @@ func (ev *Events) newEntry(layers []Layer) (*entry, error) {
 		next := cb.onBytesWritten
 		cb.onBytesWritten = func(c Conn, n int) { next(observedConn(c), n) }
 	}
+	noInboundPeers := false
+	if policy, ok := layers[0].(interface{ AcceptsInboundPackets() bool }); ok && !policy.AcceptsInboundPackets() {
+		noInboundPeers = true
+	}
 	return &entry{
 		ev:             ev,
 		cb:             cb,
 		directConsumer: false,
+		noInboundPeers: noInboundPeers,
 		dial:           prepareLayeredDial,
 	}, nil
 }

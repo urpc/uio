@@ -225,7 +225,7 @@ func (conn *fdConn) handleUDPPacketCached(packet []byte, source socket.UDPAddres
 			udp.peerMu.Lock()
 			packetConn = udp.peers[source]
 			created := false
-			if packetConn == nil && udp.peers != nil {
+			if packetConn == nil && udp.peers != nil && !conn.entry.noInboundPeers {
 				sockaddr := source.Sockaddr()
 				if sockaddr == nil {
 					udp.peerMu.Unlock()
@@ -311,7 +311,7 @@ func (conn *fdConn) handleUnixGramPacket(packet []byte, peerPath string) {
 	udp.peerMu.Lock()
 	packetConn := udp.unixPeers[peerPath]
 	created := false
-	if packetConn == nil && udp.unixPeers != nil {
+	if packetConn == nil && udp.unixPeers != nil && !conn.entry.noInboundPeers {
 		var sockaddr syscall.Sockaddr
 		var remoteAddr net.Addr
 		if peerPath != "" {

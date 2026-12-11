@@ -349,8 +349,10 @@ func (fc *fdConn) armWake(when time.Time, every time.Duration) {
 	fc.wakeMu.Lock()
 	defer fc.wakeMu.Unlock()
 	fc.wakeGen++
-	fc.wakeAt, fc.wakeEvery = when, every
-	fc.wakeArmed, fc.wakeDue, fc.wakePeriod = true, monoDeadlineNano(when), int64(every)
+	due := monoDeadlineNano(when)
+	anchored := monoTime(due)
+	fc.wakeAt, fc.wakeEvery = anchored, every
+	fc.wakeArmed, fc.wakeDue, fc.wakePeriod = true, due, int64(every)
 	generation := fc.wakeGen
 	// A fresh timer each arm, never Reset: the callback carries this arm's
 	// generation, which Reset would leave stale in the old closure. A timer
@@ -359,7 +361,7 @@ func (fc *fdConn) armWake(when time.Time, every time.Duration) {
 	if fc.wakeTimer != nil {
 		fc.wakeTimer.Stop()
 	}
-	delay := time.Until(when)
+	delay := time.Duration(due - monoNowNano())
 	if delay < 0 {
 		delay = 0
 	}
@@ -421,12 +423,13 @@ func (fc *fdConn) expireWake(generation uint64) {
 	}
 	every := fc.wakeEvery
 	if every > 0 {
+		now := monoTime(monoNowNano())
 		when := fc.wakeAt.Add(every)
-		if !when.After(time.Now()) {
-			when = time.Now().Add(every)
+		if !when.After(now) {
+			when = now.Add(every)
 		}
 		fc.wakeAt = when
-		fc.wakeTimer.Reset(time.Until(when))
+		fc.wakeTimer.Reset(when.Sub(now))
 	} else {
 		fc.wakeAt = time.Time{}
 		fc.wakeEvery = 0

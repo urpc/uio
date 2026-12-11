@@ -180,3 +180,94 @@ func TestOnBytesWrittenPanicInCloseFlushDuringEventsCloseDeliversOnClose(t *test
 		t.Fatalf("OnClose calls = %d, want 1", got)
 	}
 }
+
+// TestWallOnlyWakeDeadlineAndFarFutureClamp verifies that wall-only deadlines
+// (such as time.Unix(0, due) stripped of Go's monotonic reading) are anchored
+// into the same monotonic domain across both the wheel/runtime timer and
+// fireWakeTimer without corrupting wakeCoarseNow or overflowing on far-future
+// dates (e.g. year 2500).
+func TestWallOnlyWakeDeadlineAndFarFutureClamp(t *testing.T) {
+	farFuture := time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC)
+	if got := monoDeadlineNano(farFuture); got <= monoNowNano() {
+		t.Fatalf("far-future monoDeadlineNano(%v) overflowed to %d (now=%d)", farFuture, got, monoNowNano())
+	}
+
+	for _, layered := range []bool{false, true} {
+		name := "plain"
+		if layered {
+			name = "layered"
+		}
+		t.Run(name, func(t *testing.T) {
+			fired := make(chan struct{}, 4)
+			var serverConn atomic.Value
+			ev := &Events{
+				Pollers: 1,
+				Handler: FuncHandler{
+					Open: func(c Conn) {
+						serverConn.Store(c)
+						// First arm a year-2500 wall-only deadline: must not overflow to past.
+						_ = c.SetWakeDeadline(farFuture)
+					},
+					Read: func(c Conn) error {
+						_, _ = c.Discard(-1)
+						// Re-arm a short wall-only deadline (no monotonic clock reading).
+						dueWall := time.Now().Add(25 * time.Millisecond).UnixNano()
+						_ = c.SetWakeDeadline(time.Unix(0, dueWall))
+						return nil
+					},
+					Timer: func(Conn) error {
+						select {
+						case fired <- struct{}{}:
+						default:
+						}
+						return nil
+					},
+				},
+			}
+			started := make(chan struct{})
+			ev.Hooks = FuncHandler{Start: func(*Events) { close(started) }}
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- ev.Serve() }()
+			<-started
+			t.Cleanup(func() {
+				_ = ev.Close(nil)
+				<-serveDone
+			})
+
+			var (
+				ln  Listener
+				err error
+			)
+			if layered {
+				ln, err = ev.Listen("127.0.0.1:0", WithLayers(expandingBottomLayer{}))
+			} else {
+				ln, err = ev.Listen("127.0.0.1:0")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cli, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cli.Close()
+
+			// Year-2500 deadline must NOT fire prematurely.
+			select {
+			case <-fired:
+				t.Fatalf("%s year-2500 wake deadline fired prematurely", name)
+			case <-time.After(30 * time.Millisecond):
+			}
+
+			// Trigger Read -> arm 25ms wall-only time.Unix(0, dueWall) deadline.
+			if _, err := cli.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-fired:
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("%s wall-only SetWakeDeadline(time.Unix(0, due)) did not fire", name)
+			}
+		})
+	}
+}
