@@ -737,10 +737,10 @@ func TestCiphertextTransportClosureSuspensionAndDelegation(t *testing.T) {
 	if err := wire.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := wire.Read(make([]byte, 1)); n != 0 || err != errClosed {
+	if n, err := wire.Read(make([]byte, 1)); n != 0 || err != errClosed || !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("closed transport read=%d,%v", n, err)
 	}
-	if n, err := wire.Write([]byte("closed")); n != 0 || err != errClosed {
+	if n, err := wire.Write([]byte("closed")); n != 0 || err != errClosed || !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("closed transport write=%d,%v", n, err)
 	}
 	if errWouldBlock.Error() == "" || !errWouldBlock.(net.Error).Temporary() || errWouldBlock.(net.Error).Timeout() {
@@ -1066,14 +1066,18 @@ func TestUTLSOutboundOverflowStagingPreservesSession(t *testing.T) {
 	wl.limit.Store(-1) // unlimited during handshake
 
 	gotData := make(chan []byte, 4)
-	var acc bytes.Buffer
 	transport := serveTLS(t, uio.FuncHandler{
+		Open: func(c uio.Conn) {
+			c.SetUserdata(new(bytes.Buffer))
+		},
 		Read: func(c uio.Conn) error {
-			_, _ = c.WriteTo(&acc)
+			_, _ = c.WriteTo(c.Userdata().(*bytes.Buffer))
 			return nil
 		},
-		Close: func(uio.Conn, error) {
-			gotData <- append([]byte(nil), acc.Bytes()...)
+		Close: func(c uio.Conn, _ error) {
+			if acc, ok := c.Userdata().(*bytes.Buffer); ok {
+				gotData <- append([]byte(nil), acc.Bytes()...)
+			}
 		},
 	}, ServerLayer(LayerOptions{TLSConfig: srvCfg}))
 	ln, err := transport.Listen("tcp://127.0.0.1:0")
@@ -1121,18 +1125,32 @@ func TestUTLSOutboundOverflowStagingPreservesSession(t *testing.T) {
 		t.Fatal("server did not receive recovered TLS stream")
 	}
 
-	// Also exercise fatal non-overflow error during flushOutPendingLocked!
+	// Also exercise fatal non-overflow error during flushOutPendingLocked:
+	// dropping staged ciphertext permanently breaks the AEAD sequence, so utls
+	// must shut down the transport and abort the connection with boom (whether
+	// this Write or an asynchronous post-handshake OnTurnEnd hits flush first).
 	wlFail := &windowedLowerLayer{}
 	wlFail.limit.Store(-1)
-	cli2, _ := dialTLS(t, wlFail, ClientLayer(LayerOptions{TLSConfig: cliCfg}), addr)
+	cli2, cli2Rec := dialTLS(t, wlFail, ClientLayer(LayerOptions{TLSConfig: cliCfg}), addr)
+	for deadline := time.Now().Add(time.Second); cli2.OutboundBuffered() > 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	wlFail.limit.Store(0)
 	_, _ = cli2.Write(bytes.Repeat([]byte("Z"), 70<<10))
 	boom := errors.New("lower broken")
 	wlFail.failErr.Store(&boom)
-	if _, err := cli2.Write([]byte("fail")); !errors.Is(err, boom) {
-		t.Fatalf("fatal lower error = %v, want %v", err, boom)
+	_, err = cli2.Write([]byte("fail"))
+	if !errors.Is(err, boom) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("fatal lower error = %v, want %v or net.ErrClosed", err, boom)
 	}
-	_ = cli2.Abort(boom)
+	wlFail.failErr.Store(nil)
+	wlFail.limit.Store(-1)
+	if _, err2 := cli2.Write([]byte("after-drop")); !errors.Is(err2, net.ErrClosed) {
+		t.Fatalf("Write after staged TLS ciphertext drop = %v, want net.ErrClosed", err2)
+	}
+	if closeErr := wait(t, cli2Rec.closed, "fatal lower close"); !errors.Is(closeErr, boom) {
+		t.Fatalf("connection closed with %v, want %v", closeErr, boom)
+	}
 }
 
 func TestPostCloseNotifyTrailingBytesDoNotAccumulatePending(t *testing.T) {
@@ -1919,4 +1937,148 @@ func TestOffTurnDirectWriteObserverReentry(t *testing.T) {
 	if !bytes.Contains(got, part2Body) || !bytes.Contains(got, part3) {
 		t.Fatal("one or more off-turn TLS payloads corrupted")
 	}
+}
+
+// holdSecondFlightLayer withholds the client's second TLS flight until the
+// turn driven by utls's HandshakeTimeout timer, delivering it into utls's
+// Lower() right before stack.run invokes utls.OnTimer ahead of utls.OnRead.
+type holdSecondFlightLayer struct {
+	truncate int // if > 0, deliver at most truncate bytes of flight 2
+}
+
+func (l *holdSecondFlightLayer) Attach(ctx uio.LayerContext) uio.LayerHandler {
+	ctx.Open()
+	return &holdSecondFlightHandler{truncate: l.truncate}
+}
+
+type holdSecondFlightHandler struct {
+	uio.PassThrough
+	truncate int
+	flights  int
+	held     []byte
+}
+
+func (h *holdSecondFlightHandler) OnOpen(ctx uio.LayerContext) { ctx.Open() }
+
+func (h *holdSecondFlightHandler) OnRead(ctx uio.LayerContext) error {
+	chunk := ctx.Lower().PeekChunk()
+	if len(chunk) > 0 {
+		h.flights++
+		if h.flights == 1 {
+			_, _ = ctx.Upper().Write(chunk)
+			_, _ = ctx.Lower().Discard(len(chunk))
+			return nil
+		}
+		h.held = append(h.held, chunk...)
+		_, _ = ctx.Lower().Discard(len(chunk))
+		return nil
+	}
+	if len(h.held) > 0 {
+		out := h.held
+		h.held = nil
+		if h.truncate > 0 && len(out) > h.truncate {
+			out = out[:h.truncate]
+		}
+		_, _ = ctx.Upper().Write(out)
+	}
+	return nil
+}
+
+func TestHandshakeTimeoutProcessesBufferedFlightBeforeExpiring(t *testing.T) {
+	srvCfg, cliCfg := testConfigs(t)
+
+	t.Run("complete_flight_buffered", func(t *testing.T) {
+		ev := &uio.Events{
+			Handler: uio.FuncHandler{
+				Read: func(c uio.Conn) error {
+					chunk := c.PeekChunk()
+					if len(chunk) == 0 {
+						return nil
+					}
+					_, err := c.Write(chunk)
+					_, _ = c.Discard(len(chunk))
+					return err
+				},
+			},
+		}
+		started := make(chan struct{})
+		ev.Hooks = uio.FuncHandler{Start: func(*uio.Events) { close(started) }}
+		done := make(chan error, 1)
+		go func() { done <- ev.Serve() }()
+		<-started
+		t.Cleanup(func() {
+			_ = ev.Close(nil)
+			<-done
+		})
+
+		ln, err := ev.Listen("tcp://127.0.0.1:0", uio.WithLayers(
+			&holdSecondFlightLayer{},
+			ServerLayer(LayerOptions{TLSConfig: srvCfg, HandshakeTimeout: 45 * time.Millisecond}),
+		))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		raw, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		cli := tls.Client(raw, cliCfg.Clone())
+		_ = cli.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := cli.Write([]byte("ping")); err != nil {
+			t.Fatalf("client Write: %v", err)
+		}
+		var reply [4]byte
+		if _, err := io.ReadFull(cli, reply[:]); err != nil {
+			t.Fatalf("expected buffered final handshake flight to succeed on OnTimer turn, got: %v", err)
+		}
+		if string(reply[:]) != "ping" {
+			t.Fatalf("echo = %q, want %q", reply[:], "ping")
+		}
+	})
+
+	t.Run("incomplete_flight_still_times_out", func(t *testing.T) {
+		closeErrCh := make(chan error, 1)
+		ev := &uio.Events{
+			Handler: uio.FuncHandler{
+				Close: func(_ uio.Conn, err error) {
+					select {
+					case closeErrCh <- err:
+					default:
+					}
+				},
+			},
+		}
+		started := make(chan struct{})
+		ev.Hooks = uio.FuncHandler{Start: func(*uio.Events) { close(started) }}
+		done := make(chan error, 1)
+		go func() { done <- ev.Serve() }()
+		<-started
+		t.Cleanup(func() {
+			_ = ev.Close(nil)
+			<-done
+		})
+
+		ln, err := ev.Listen("tcp://127.0.0.1:0", uio.WithLayers(
+			&holdSecondFlightLayer{truncate: 3},
+			ServerLayer(LayerOptions{TLSConfig: srvCfg, HandshakeTimeout: 45 * time.Millisecond}),
+		))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		raw, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		cli := tls.Client(raw, cliCfg.Clone())
+		_ = cli.SetDeadline(time.Now().Add(time.Second))
+		_, _ = cli.Write([]byte("ping"))
+		var buf [4]byte
+		if _, err := cli.Read(buf[:]); err == nil {
+			t.Fatal("expected truncated flight to be closed by HandshakeTimeout")
+		}
+	})
 }

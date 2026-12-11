@@ -320,11 +320,20 @@ func (c *conn) noteLowerEnd(lower uio.Lower) {
 	}
 }
 
-// OnTimer is the handshake's bound: a connection still negotiating when it
-// comes due closes.
-func (c *conn) OnTimer(uio.LayerContext) error {
+// OnTimer is the handshake's bound: any handshake bytes already buffered
+// below on this turn are processed first so a delayed turn never aborts a
+// completed flight; a connection still negotiating after draining closes.
+func (c *conn) OnTimer(ctx uio.LayerContext) error {
 	if c.ready.Load() {
 		return nil
+	}
+	if ctx.Lower().InboundBuffered() > 0 {
+		if err := c.OnRead(ctx); err != nil {
+			return err
+		}
+		if c.ready.Load() {
+			return nil
+		}
 	}
 	return errHandshakeTimeout
 }
@@ -383,8 +392,12 @@ func (c *conn) finishDeferredCloseWrite(ctx uio.LayerContext) {
 
 func (c *conn) flushOutPending() error {
 	c.outMu.Lock()
-	defer c.outMu.Unlock()
-	return c.flushOutPendingLocked()
+	err := c.flushOutPendingLocked()
+	c.outMu.Unlock()
+	if err != nil && c.ctx != nil {
+		_ = c.ctx.Abort(err)
+	}
+	return err
 }
 
 // lowerWriteChunkCap bounds each Lower().Write call so ciphertext staged in
@@ -421,6 +434,7 @@ func (c *conn) flushOutPendingLocked() error {
 			}
 			c.outPending = nil
 			c.outHeld.Store(0)
+			c.transportShutdown()
 			return err
 		}
 	}
@@ -450,10 +464,14 @@ func (c *conn) writeLowerOrStageLocked(data []byte) error {
 					chunkCap = max(len(chunk)/2, 1)
 					continue
 				}
+				// Arm the drain watcher and publish outHeld before re-probing via
+				// flushOutPendingLocked: otherwise a concurrent drain that empties
+				// the lower queue between Lower().Write failing and outHeld/watch
+				// publication misses the Wake and strands outPending forever.
+				c.ensureOutWatch()
 				c.outPending = append(c.outPending, data...)
 				c.outHeld.Store(int64(len(c.outPending)))
-				c.ensureOutWatch()
-				return nil
+				return c.flushOutPendingLocked()
 			}
 			return err
 		}
@@ -480,6 +498,9 @@ func (c *conn) flushDirectBuf(dst writecontrol.DirectSocket, stage *uio.Buffer) 
 	}
 	if len(c.outPending) > 0 {
 		if err := c.flushOutPendingLocked(); err != nil {
+			if c.ctx != nil {
+				defer func() { _ = c.ctx.Abort(err) }()
+			}
 			return err
 		}
 		if len(c.outPending) > 0 {

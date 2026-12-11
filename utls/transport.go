@@ -110,6 +110,9 @@ func (t *transport) Write(p []byte) (int, error) {
 	if len(c.outPending) > 0 {
 		if err := c.flushOutPendingLocked(); err != nil {
 			c.outMu.Unlock()
+			if c.ctx != nil {
+				_ = c.ctx.Abort(err)
+			}
 			return 0, err
 		}
 		if len(c.outPending) > 0 {

@@ -74,6 +74,7 @@ import (
 	stdtls "crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"time"
 
@@ -116,7 +117,7 @@ func (wouldBlockError) Error() string   { return "utls: tls read would block" }
 func (wouldBlockError) Timeout() bool   { return false }
 func (wouldBlockError) Temporary() bool { return true }
 
-var errClosed = errors.New("utls: connection closed")
+var errClosed = fmt.Errorf("utls: connection closed: %w", net.ErrClosed)
 
 // ErrInvalidOptions reports options no connection through the layer can run
 // with; every one of them fails with it. LayerOptions.Validate says so up
