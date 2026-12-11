@@ -127,7 +127,7 @@ type connectDriver struct {
 }
 
 func (d *connectDriver) touch() {
-	d.last.Store(time.Now().UnixNano())
+	d.last.Store(monoNowNano())
 }
 
 func (d *connectDriver) OnRead(c uio.Conn) error {
@@ -160,7 +160,7 @@ func (d *connectDriver) OnTimer(c uio.Conn) error {
 	if d.idle <= 0 {
 		return nil
 	}
-	remaining := d.idle - time.Since(time.Unix(0, d.last.Load()))
+	remaining := d.idle - time.Duration(monoNowNano()-d.last.Load())
 	if remaining <= 0 {
 		d.closeBoth()
 		return nil

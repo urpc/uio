@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -683,4 +684,242 @@ func TestFailBodyHoldAfterHandlerReturnFinalizes(t *testing.T) {
 		t.Fatalf("after 408 reply: got %v, want io.EOF (connection stuck read-paused without finalizeAsync)", err)
 	}
 }
+
+type holdUntilClosingLayer struct {
+	uio.PassThrough
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (l *holdUntilClosingLayer) OnWrite(_ uio.LayerContext, p []byte) (int, error) {
+	l.mu.Lock()
+	l.buf = append(l.buf, p...)
+	l.mu.Unlock()
+	return len(p), nil
+}
+
+func (l *holdUntilClosingLayer) OutboundHeld(uio.LayerContext) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.buf)
+}
+
+func (l *holdUntilClosingLayer) OnTurnEnd(ctx uio.LayerContext) {
+	l.mu.Lock()
+	out := l.buf
+	l.buf = nil
+	l.mu.Unlock()
+	if len(out) > 0 {
+		_, _ = ctx.Lower().Write(out)
+	}
+}
+
+// TestArmIfQueuedFlushRaceDoesNotAbortGracefulCloseDrain deterministically pins
+// the race between a turn entering armIfQueued (when output is queued and wdAt
+// is still 0) and an off-turn handler completing a graceful Close (e.g.
+// Connection: close or AllowHalfOpen peerEOF). Returning c.Flush()'s
+// net.ErrClosed from Server.onRead/onTimer would escalate the graceful drain
+// into an immediate abort and truncate the queued HTTP response.
+func TestArmIfQueuedFlushRaceDoesNotAbortGracefulCloseDrain(t *testing.T) {
+	exec := doneNotifyExecutor{done: make(chan struct{})}
+	wroteCh := make(chan struct{})
+	allowFinishCh := make(chan struct{})
+	hookHit := make(chan struct{})
+
+	var hookOnce sync.Once
+	hook := func() {
+		hookOnce.Do(func() {
+			close(hookHit)
+			close(allowFinishCh)
+			<-exec.done
+		})
+	}
+	testHookArmIfQueuedFlush.Store(&hook)
+	t.Cleanup(func() { testHookArmIfQueuedFlush.Store(nil) })
+
+	wantBody := bytes.Repeat([]byte("graceful-drain-"), 5000) // 75 KiB > 32 KiB asyncCoalesceCap -> sent directly to layer without arming wdAt
+	srv := NewServer(Options{
+		Executor:      exec,
+		AllowHalfOpen: true,
+		Handler: HandlerFunc(func(w ResponseWriter, _ *Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(wantBody)))
+			w.Header().Set("Connection", "close")
+			_, _ = w.Write(wantBody)
+			close(wroteCh)
+			<-allowFinishCh
+		}),
+	})
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve() }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+
+	var (
+		ln   uio.Listener
+		lerr error
+	)
+	layer := uio.LayerFunc(func(uio.LayerContext) uio.LayerHandler {
+		return &holdUntilClosingLayer{}
+	})
+	for dl := time.Now().Add(2 * time.Second); ; {
+		ln, lerr = srv.Listen("127.0.0.1:0", uio.WithLayers(layer))
+		if lerr == nil || time.Now().After(dl) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+
+	cli, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SetDeadline(time.Now().Add(3 * time.Second))
+
+	if _, err := cli.Write([]byte("GET / HTTP/1.1\r\nHost: x\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-wroteCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for handler write")
+	}
+
+	// Send client FIN to trigger OnRead -> armIfQueued while OutboundBuffered > 0 and wdAt == 0.
+	if err := cli.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-hookHit:
+	case <-time.After(2 * time.Second):
+		close(allowFinishCh)
+		t.Fatal("timed out waiting for testHookArmIfQueuedFlush")
+	}
+
+	br := bufio.NewReader(cli)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v (graceful close drain aborted by armIfQueued Flush!)", err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || !bytes.Equal(got, wantBody) {
+		t.Fatalf("body len=%d err=%v, want %d bytes", len(got), err, len(wantBody))
+	}
+}
+
+// TestOnTimerProcessesBufferedRequestBeforeExpiring reproduces the S05 soak
+// race ("s05 legit read: unexpected EOF"): when a read turn receives a complete
+// HTTP request into InboundBuffered() after HeaderTimeout/IdleTimeout elapsed
+// while the turn was queued, uio runs OnTimer before OnRead. onTimer must parse
+// unpaused buffered bytes first rather than closing the connection or replying
+// 408 over an already-received complete request.
+func TestOnTimerProcessesBufferedRequestBeforeExpiring(t *testing.T) {
+	srv := NewServer(Options{
+		HeaderTimeout: 30 * time.Millisecond,
+		IdleTimeout:   40 * time.Millisecond,
+		Handler: HandlerFunc(func(w ResponseWriter, r *Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(StatusBadRequest)
+				return
+			}
+			_, _ = w.WriteString("ok:")
+			_, _ = w.Write(body)
+		}),
+	})
+	ev := srv.Events()
+	prevObs := ev.Observer
+	var delayNextRead atomic.Bool
+	delayNextRead.Store(true)
+	ev.Observer = uio.FuncHandler{
+		BytesRead: func(c uio.Conn, n int) {
+			if prevObs != nil {
+				prevObs.OnBytesRead(c, n)
+			}
+			if delayNextRead.CompareAndSwap(true, false) {
+				// Simulate turn scheduling delay after socket.Recv / conn.Read
+				// already placed the full request into InboundBuffered() right
+				// before fireWakeTimer runs OnTimer.
+				time.Sleep(45 * time.Millisecond)
+			}
+		},
+		BytesWritten: func(c uio.Conn, n int) {
+			if prevObs != nil {
+				prevObs.OnBytesWritten(c, n)
+			}
+		},
+	}
+	started := make(chan string, 1)
+	prevHooks := ev.Hooks
+	ev.Hooks = uio.FuncHandler{
+		Start: func(e *uio.Events) {
+			if prevHooks != nil {
+				prevHooks.OnStart(e)
+			}
+			ln, err := srv.Listen("tcp://127.0.0.1:0")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			started <- ln.Addr().String()
+		},
+		Stop: func(e *uio.Events) {
+			if prevHooks != nil {
+				prevHooks.OnStop(e)
+			}
+		},
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve() }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-serveDone
+	})
+	addr := <-started
+
+	cli, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SetDeadline(time.Now().Add(2 * time.Second))
+	br := bufio.NewReader(cli)
+
+	// 1. First request (races against HeaderTimeout = 30ms with bytes buffered).
+	if _, err := cli.Write([]byte("POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("first request ReadResponse: %v", err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != StatusOK || string(got) != "ok:hello" {
+		t.Fatalf("first response = %d %q, want 200 ok:hello", resp.StatusCode, got)
+	}
+
+	// 2. Keep-alive second request (races against IdleTimeout = 40ms with bytes buffered).
+	delayNextRead.Store(true)
+	if _, err := cli.Write([]byte("POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nworld")); err != nil {
+		t.Fatal(err)
+	}
+	resp2, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("second request ReadResponse: %v", err)
+	}
+	got2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != StatusOK || string(got2) != "ok:world" {
+		t.Fatalf("second response = %d %q, want 200 ok:world", resp2.StatusCode, got2)
+	}
+}
+
+
 

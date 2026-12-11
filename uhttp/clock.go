@@ -53,7 +53,7 @@ func makeCoarseSnapshot(now time.Time, prev *coarseSnapshot) *coarseSnapshot {
 		okDate = "HTTP/1.1 200 OK\r\n" + dateLine
 	}
 	return &coarseSnapshot{
-		nano:     now.UnixNano(),
+		nano:     max(int64(now.Sub(rescueEpoch))+1, 1),
 		sec:      sec,
 		date:     date,
 		dateLine: dateLine,
@@ -117,20 +117,32 @@ func runCoarseClock(prev *coarseSnapshot, stop <-chan struct{}, done chan<- stru
 	}
 }
 
-// coarseNowNano returns the cached unix timestamp in nanoseconds while a server
-// is serving, falling back to time.Now() otherwise.
+// monoNowNano returns positive monotonic nanoseconds since rescueEpoch.
+func monoNowNano() int64 {
+	return max(int64(time.Since(rescueEpoch))+1, 1)
+}
+
+// monoDeadlineTime reconstructs a time.Time in rescueEpoch's monotonic domain
+// so uio.Conn.SetWakeDeadline takes its zero-syscall monotonic fast path and
+// deadlines remain immune to CLOCK_REALTIME jumps or slews.
+func monoDeadlineTime(dueNano int64) time.Time {
+	return rescueEpoch.Add(time.Duration(dueNano - 1))
+}
+
+// coarseNowNano returns the cached monotonic timestamp in nanoseconds while a
+// server is serving, falling back to monoNowNano() otherwise.
 func coarseNowNano() int64 {
 	if s := coarseState.Load(); s != nil {
 		return s.nano
 	}
-	return time.Now().UnixNano()
+	return monoNowNano()
 }
 
-// nowNanoFor returns the cached coarse timestamp when timeout d is at least
-// one second, or a fresh wall-clock timestamp for sub-second timeouts.
+// nowNanoFor returns the cached coarse monotonic timestamp when timeout d is at
+// least one second, or a fresh monotonic timestamp for sub-second timeouts.
 func nowNanoFor(d time.Duration) int64 {
 	if d >= time.Second {
 		return coarseNowNano()
 	}
-	return time.Now().UnixNano()
+	return monoNowNano()
 }

@@ -546,7 +546,7 @@ func (a *asyncState) setupBody(req *Request) *asyncBody {
 			_, _ = conn.Write(respContinue)
 			// The client sends from now on: start the body clock,
 			// and wake the turn to arm the timeout.
-			a.progressAt.Store(time.Now().UnixNano())
+			a.progressAt.Store(monoNowNano())
 			_ = conn.Wake()
 		}
 	}
@@ -951,7 +951,7 @@ func (hc *httpConn) dispatchAsync() error {
 		a.body = newStreamBody(hc.conn)
 		hc.stream = a
 		if !req.ExpectContinue {
-			a.progressAt.Store(time.Now().UnixNano())
+			a.progressAt.Store(monoNowNano())
 		}
 	case a.remaining == 0:
 		a.finished = true // no body, so no window
@@ -1010,7 +1010,7 @@ func (hc *httpConn) dispatchAsync() error {
 			// Still arriving: the body timeout counts from here. A body
 			// already inbound whole is produced on this turn and needs no
 			// clock.
-			a.progressAt.Store(time.Now().UnixNano())
+			a.progressAt.Store(monoNowNano())
 		}
 	}
 	if !a.finished || hc.conn.InboundBuffered() > 0 {
@@ -1060,7 +1060,7 @@ func (hc *httpConn) onAsyncRead() error {
 			// The handler drained the window and resumed reads: the time the
 			// window was full does not count against the client.
 			a.held = false
-			a.progressAt.Store(time.Now().UnixNano())
+			a.progressAt.Store(monoNowNano())
 		}
 		full, progressed := false, false
 		if a.dec != nil {
@@ -1087,7 +1087,7 @@ func (hc *httpConn) onAsyncRead() error {
 			}
 		}
 		if progressed {
-			a.progressAt.Store(time.Now().UnixNano())
+			a.progressAt.Store(monoNowNano())
 		}
 		ended := a.remaining == 0
 		if a.dec != nil {

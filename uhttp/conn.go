@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -196,7 +197,7 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	if (headerTimeout <= 0 || headerTimeout >= time.Second) && (idleTimeout <= 0 || idleTimeout >= time.Second) {
 		nowNano = coarseNowNano()
 	} else {
-		nowNano = time.Now().UnixNano()
+		nowNano = monoNowNano()
 	}
 	hc.headSince = nowNano
 	hc.idle.Store(true)
@@ -204,11 +205,11 @@ func newHTTPConn(srv *Server, c uio.Conn) *httpConn {
 	if headerTimeout > 0 {
 		due := nowNano + int64(headerTimeout) + hc.wakeJitter(headerTimeout)
 		hc.wakeArmedDue.Store(due)
-		_ = hc.conn.SetWakeDeadline(time.Unix(0, due))
+		_ = hc.conn.SetWakeDeadline(monoDeadlineTime(due))
 	} else if idleTimeout > 0 {
 		due := nowNano + int64(idleTimeout) + hc.wakeJitter(idleTimeout)
 		hc.wakeArmedDue.Store(due)
-		_ = hc.conn.SetWakeDeadline(time.Unix(0, due))
+		_ = hc.conn.SetWakeDeadline(monoDeadlineTime(due))
 	}
 	return hc
 }
@@ -331,15 +332,15 @@ func (hc *httpConn) scheduleWake() {
 		return
 	}
 	hc.wakeArmedDue.Store(due)
-	_ = hc.conn.SetWakeDeadline(time.Unix(0, due))
+	_ = hc.conn.SetWakeDeadline(monoDeadlineTime(due))
 }
 
 // armLingerWake bounds the drain after an error reply; the lingering state is
 // ended only by the timer or the peer's close.
 func (hc *httpConn) armLingerWake() {
-	due := time.Now().Add(lingerTimeout)
-	hc.wakeArmedDue.Store(due.UnixNano())
-	_ = hc.conn.SetWakeDeadline(due)
+	due := monoNowNano() + int64(lingerTimeout)
+	hc.wakeArmedDue.Store(due)
+	_ = hc.conn.SetWakeDeadline(monoDeadlineTime(due))
 }
 
 // onRead drives the state machine while inbound data is available. Every
@@ -808,7 +809,7 @@ func (hc *httpConn) armWriteDeadline() {
 		// after updating OutboundBuffered, so either it sees them non-zero and
 		// clears under wdMu, or we see 0 and roll back.
 		hc.srv.activeWriteDeadlines.Add(1)
-		hc.wdAt.Store(now.UnixNano())
+		hc.wdAt.Store(max(int64(now.Sub(rescueEpoch))+1, 1))
 		if hc.conn.OutboundBuffered() > 0 {
 			_ = hc.conn.SetWriteDeadline(now.Add(d))
 		} else {
@@ -855,6 +856,11 @@ func (hc *httpConn) releaseReadAhead() {
 // and pausing for it. Tests use it to complete the response inside that gap.
 var testHookReadAhead atomic.Pointer[func()]
 
+// testHookArmIfQueuedFlush runs on the turn inside armIfQueued after confirming
+// output is queued and before calling c.Flush(), allowing tests to complete an
+// off-turn graceful Close inside that race window.
+var testHookArmIfQueuedFlush atomic.Pointer[func()]
+
 // armIfQueued starts the write deadline at the end of a turn that left output
 // queued. A flush that stalls without sending anything reports nothing, so the
 // write observer alone cannot arm it: a handler slower than the socket keeps
@@ -863,19 +869,32 @@ var testHookReadAhead atomic.Pointer[func()]
 func (hc *httpConn) armIfQueued(c uio.Conn) error {
 	// A hijacked or closing connection no longer belongs to HTTP: its driver
 	// owns the deadlines now (Hijack/SwitchProtocols set retained; handOver sets
-	// closed), so leave them alone.
-	if hc.closed || hc.retained.Load() || hc.customWD.Load() {
+	// closed), and an off-turn graceful Close already runs under uio's linger
+	// drain timer.
+	if hc.closed || hc.retained.Load() || hc.customWD.Load() || c.State()&uio.StateClosing != 0 {
 		return nil
 	}
 	if hc.srv.opts.writeTimeout() <= 0 || hc.wdAt.Load() != 0 || c.OutboundBuffered() == 0 {
 		return nil
 	}
+	if hook := testHookArmIfQueuedFlush.Load(); hook != nil {
+		(*hook)()
+	}
 	// On a native turn, writes produced during OnRead/OnTimer stay corked until
 	// the turn flushes; flushing here sends the batch before checking the queue,
 	// so a response that drains in one send never arms and immediately cancels
-	// the write deadline timer.
+	// the write deadline timer. An off-turn graceful Close (e.g. Connection:
+	// close or peerEOF completion) racing between the State check and Flush
+	// makes Flush return net.ErrClosed; ignore it so OnRead/OnTimer does not
+	// escalate the graceful drain into an immediate abort.
 	if err := c.Flush(); err != nil {
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
 		return err
+	}
+	if c.State()&uio.StateClosing != 0 {
+		return nil
 	}
 	if hc.wdAt.Load() == 0 && c.OutboundBuffered() > 0 {
 		hc.armWriteDeadline()
@@ -896,7 +915,8 @@ func (hc *httpConn) noteWriteProgress() {
 		return
 	}
 	now := time.Now()
-	if at := hc.wdAt.Load(); at != 0 && now.Sub(time.Unix(0, at)) < d/8 {
+	nowMono := max(int64(now.Sub(rescueEpoch))+1, 1)
+	if at := hc.wdAt.Load(); at != 0 && time.Duration(nowMono-at) < d/8 {
 		return
 	}
 	hc.wdMu.Lock()
@@ -904,11 +924,11 @@ func (hc *httpConn) noteWriteProgress() {
 		hc.wdMu.Unlock()
 		return
 	}
-	if at := hc.wdAt.Load(); at == 0 || now.Sub(time.Unix(0, at)) >= d/8 {
+	if at := hc.wdAt.Load(); at == 0 || time.Duration(nowMono-at) >= d/8 {
 		if at == 0 {
 			hc.srv.activeWriteDeadlines.Add(1)
 		}
-		hc.wdAt.Store(now.UnixNano())
+		hc.wdAt.Store(nowMono)
 		if hc.conn.OutboundBuffered() > 0 {
 			_ = hc.conn.SetWriteDeadline(now.Add(d))
 		} else {
@@ -1151,11 +1171,20 @@ func (hc *httpConn) onTimer() error {
 			return err
 		}
 	}
+	// On a read turn, uio runs OnTimer before OnRead with newly received socket
+	// bytes already sitting in InboundBuffered(). Advance the parser through any
+	// unpaused buffered input first so a complete request or body progress that
+	// already arrived is never falsely reaped as a timeout.
+	if hc.conn.InboundBuffered() > 0 && !hc.conn.ReadPaused() {
+		if err := hc.onRead(); err != nil || hc.closed || hc.lingering {
+			return err
+		}
+	}
 	due := hc.wakeDue()
 	if due == 0 {
 		return nil // nothing pending: timeouts disabled or no phase deadline
 	}
-	if time.Now().UnixNano() < due {
+	if monoNowNano() < due {
 		if hc.state == stateHead && hc.lenHead() == 0 {
 			if a := hc.cached; a != nil {
 				hc.cached = nil
@@ -1170,6 +1199,7 @@ func (hc *httpConn) onTimer() error {
 		// The handler owns the response: its body read fails, and the
 		// connection closes once it returns (the body was not read whole).
 		hc.failBody(ErrBodyTimeout)
+		hc.scheduleWake()
 		if hc.asyncFinished() {
 			return hc.finalizeAsync()
 		}

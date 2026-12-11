@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"sync"
@@ -30,6 +31,9 @@ import (
 	"unsafe"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/peeraddr"
+	"github.com/urpc/uio/internal/readcontrol"
+	"github.com/urpc/uio/internal/userdata"
 	"github.com/urpc/uio/internal/writecontrol"
 )
 
@@ -867,11 +871,73 @@ func (w *responseWriter) finishHijack() uio.Conn {
 
 // hijackPrefixConn preserves unconsumed pipelined bytes that were already
 // discarded from hc.conn into a pipeline batch when a non-last request calls
-// Hijack().
+// Hijack(). Zero-sized capability accessors forward off-turn state, backpressure,
+// peer-address, and boxed-userdata queries to the underlying connection.
 type hijackPrefixConn struct {
+	hijackReadAccess
+	hijackWriteAccess
+	hijackPeerAddrAccess
+	hijackUserdataAccess
 	uio.Conn
 	mu  sync.Mutex
 	buf []byte
+}
+
+type (
+	hijackReadAccess     = readcontrol.Access[hijackPrefixReadGetter]
+	hijackWriteAccess    = writecontrol.Access[hijackPrefixWriteGetter]
+	hijackPeerAddrAccess = peeraddr.Access[hijackPrefixPeerAddrGetter]
+	hijackUserdataAccess = userdata.Access[hijackPrefixUserdataSetter]
+)
+
+type hijackPrefixReadGetter struct{}
+
+func (hijackPrefixReadGetter) GetReadControl(source any) *readcontrol.Control {
+	if c, ok := source.(*hijackPrefixConn); ok {
+		return readcontrol.ControlOf(c.Conn)
+	}
+	return nil
+}
+
+type hijackPrefixWriteGetter struct{}
+
+func (hijackPrefixWriteGetter) GetWriteControl(source any) *writecontrol.Control {
+	if c, ok := source.(*hijackPrefixConn); ok {
+		return writecontrol.ControlOf(c.Conn)
+	}
+	return nil
+}
+
+func (hijackPrefixWriteGetter) GetDirectSender(source any) writecontrol.DirectSender {
+	if c, ok := source.(*hijackPrefixConn); ok {
+		return writecontrol.DirectSenderOf(c.Conn)
+	}
+	return nil
+}
+
+func (hijackPrefixWriteGetter) GetWriteState(source any) (writecontrol.StateBits, bool) {
+	if c, ok := source.(*hijackPrefixConn); ok {
+		return writecontrol.StateOf(c.Conn)
+	}
+	return 0, false
+}
+
+type hijackPrefixPeerAddrGetter struct{}
+
+func (hijackPrefixPeerAddrGetter) GetPeerAddrPort(source any) (netip.AddrPort, bool) {
+	if c, ok := source.(*hijackPrefixConn); ok {
+		return peeraddr.RemoteAddrPort(c.Conn)
+	}
+	return netip.AddrPort{}, false
+}
+
+type hijackPrefixUserdataSetter struct{}
+
+func (hijackPrefixUserdataSetter) SetUserdataBox(target any, box *any) bool {
+	if c, ok := target.(*hijackPrefixConn); ok {
+		return userdata.SetBox(c.Conn, box)
+	}
+	return false
 }
 
 func (c *hijackPrefixConn) Unwrap() uio.Conn { return c.Conn }
