@@ -21,8 +21,11 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/urpc/uio"
@@ -214,11 +217,44 @@ func (r *udpRelay) listen() (uio.PacketListener, error) {
 	if closed {
 		return nil, net.ErrClosed
 	}
-	ln, err := r.ev.Listen("udp://:0")
+	ln, err := r.listenDualStack()
 	if err != nil {
 		if serveErr != nil {
 			return nil, serveErr
 		}
+		return nil, err
+	}
+	return ln, nil
+}
+
+// listenDualStack binds an ephemeral dual-stack UDP relay socket. On BSD/Darwin,
+// binding an AF_INET6 wildcard socket with port 0 ([::]:0) picks an ephemeral
+// port from in6pcbinfo without consulting inpcbinfo, so it can select a port
+// already bound by a specific AF_INET socket (such as 127.0.0.1:P) and be
+// shadowed for IPv4 datagrams. Probing an ephemeral port via udp4 first and
+// binding [::]:P explicitly checks both PCB tables while preserving dual-stack
+// relay support.
+func (r *udpRelay) listenDualStack() (uio.PacketListener, error) {
+	switch runtime.GOOS {
+	case "darwin", "freebsd", "netbsd", "openbsd", "dragonfly":
+		for range 16 {
+			p4, err := net.ListenPacket("udp4", ":0")
+			if err != nil {
+				break
+			}
+			port := p4.LocalAddr().(*net.UDPAddr).Port
+			_ = p4.Close()
+			ln, err := r.ev.Listen("udp://:" + strconv.Itoa(port))
+			if err == nil {
+				return ln.(uio.PacketListener), nil
+			}
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				return nil, err
+			}
+		}
+	}
+	ln, err := r.ev.Listen("udp://:0")
+	if err != nil {
 		return nil, err
 	}
 	return ln.(uio.PacketListener), nil
@@ -339,17 +375,30 @@ func (r *udpRelay) OnRead(peer uio.Conn) error {
 		// Pin the client to the TCP control peer's IP (RFC 1928 §7): a datagram
 		// from another IP cannot claim the association. When the request
 		// advertised a specific address AND port, require it exactly; a port of
-		// 0 means "port unknown", so it falls back to the IP pin above.
+		// 0 means "port unknown", so it falls back to the IP pin above plus a
+		// valid RFC 1928 §7 UDP header so a stray or spoofed non-SOCKS5 packet
+		// from the same IP cannot hijack clientAddr before the legitimate client
+		// sends its first datagram.
 		if remote.Addr() != a.clientIP {
 			_ = peer.Close()
 			return nil
 		}
-		if a.expectAddr.IsValid() && !a.expectAddr.Addr().IsUnspecified() && a.expectAddr.Port() != 0 && remote != a.expectAddr {
+		exactExpected := a.expectAddr.IsValid() && !a.expectAddr.Addr().IsUnspecified() && a.expectAddr.Port() != 0
+		if exactExpected && remote != a.expectAddr {
 			_ = peer.Close()
+			return nil
+		}
+		frag, host, port, payload, ok, err := parseUDPHeader(data)
+		if err != nil || !ok || (frag != 0 && (frag&0x7F) == 0) {
+			if !exactExpected {
+				_ = peer.Close()
+			}
 			return nil
 		}
 		a.clientAddr = remote
 		a.clientSet = true
+		a.lastActive.Store(time.Now().UnixNano())
+		return r.handleClientDatagram(a, frag, host, port, payload)
 	}
 
 	if remote == a.clientAddr {
@@ -358,22 +407,7 @@ func (r *udpRelay) OnRead(peer uio.Conn) error {
 		if err != nil || !ok {
 			return nil // malformed: drop silently (RFC 1928 §7)
 		}
-		out := payload
-		if frag != 0 {
-			complete, full := r.reassemble(a, frag, payload)
-			if !complete {
-				return nil
-			}
-			out = full
-		}
-		if r.opts.Policy != nil {
-			req := Request{Cmd: CmdUDPAssociate, Host: host, Port: port, ClientAddr: a.clientAddr, Username: a.username}
-			if r.opts.Policy.Allow(context.Background(), &req) != nil {
-				return nil
-			}
-		}
-		r.forwardToTarget(a, host, port, out)
-		return nil
+		return r.handleClientDatagram(a, frag, host, port, payload)
 	}
 
 	// A reply: accept it only from a target the client has contacted, so a
@@ -394,6 +428,25 @@ func (r *udpRelay) OnRead(peer uio.Conn) error {
 			_ = peer.Close()
 		}
 	}
+	return nil
+}
+
+func (r *udpRelay) handleClientDatagram(a *udpAssociation, frag byte, host string, port uint16, payload []byte) error {
+	out := payload
+	if frag != 0 {
+		complete, full := r.reassemble(a, frag, payload)
+		if !complete {
+			return nil
+		}
+		out = full
+	}
+	if r.opts.Policy != nil {
+		req := Request{Cmd: CmdUDPAssociate, Host: host, Port: port, ClientAddr: a.clientAddr, Username: a.username}
+		if r.opts.Policy.Allow(context.Background(), &req) != nil {
+			return nil
+		}
+	}
+	r.forwardToTarget(a, host, port, out)
 	return nil
 }
 
