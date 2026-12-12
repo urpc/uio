@@ -62,11 +62,15 @@ func TestCompleteMessageDoesNotAllocateAssembler(t *testing.T) {
 
 func TestFragmentedMessageAssemblerPoolReusesState(t *testing.T) {
 	conn := &Conn{config: testDialerConfig(NewDialer(Options{}))}
-	first := frame.Frame{Opcode: frame.Binary}
-	last := frame.Frame{Fin: true, Opcode: frame.Continuation}
+	first := frame.Frame{Opcode: frame.Binary, Payload: make([]byte, 4<<10)}
+	cont := frame.Frame{Opcode: frame.Continuation, Payload: make([]byte, 4<<10)}
+	last := frame.Frame{Fin: true, Opcode: frame.Continuation, Payload: make([]byte, 4<<10)}
 	accept := func() {
 		if err := conn.acceptFrame(first); err != nil || conn.assembler == nil {
 			panic("first fragment did not retain assembler state")
+		}
+		if err := conn.acceptFrame(cont); err != nil || conn.assembler == nil {
+			panic("middle fragment did not retain assembler state")
 		}
 		if err := conn.acceptFrame(last); err != nil || conn.assembler != nil {
 			panic("last fragment retained assembler state")

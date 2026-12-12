@@ -47,6 +47,7 @@ var (
 const (
 	initialPayloadBuffer        = 32 << 10
 	maxPooledIncrementalPayload = 64 << 10
+	maxPooledAssemblerPayload   = 64 << 10
 )
 
 // parserPayloadBuffer owns payload bytes only when a frame spans input chunks.
@@ -59,12 +60,13 @@ var parserPayloadPool = pool.New[*parserPayloadBuffer](maxPooledIncrementalPaylo
 // Frame is one validated wire frame. Borrowed payloads alias parser input and
 // are valid only during the callback that receives them.
 type Frame struct {
-	Fin      bool
-	RSV1     bool
-	Opcode   OpCode
-	Masked   bool
-	Borrowed bool // When true, Payload is valid only during the Feed callback.
-	Payload  []byte
+	Fin          bool
+	RSV1         bool
+	Opcode       OpCode
+	Masked       bool
+	Borrowed     bool // When true, Payload is valid only during the Feed callback.
+	preAssembled bool // Continuation payload already appended into attached Assembler.
+	Payload      []byte
 }
 
 // ParserConfig contains immutable wire-level validation policy.
@@ -111,6 +113,8 @@ type Parser struct {
 	payload     []byte
 	payloadBuf  *parserPayloadBuffer
 	payloadSize int
+	assembler   *Assembler
+	direct      bool
 }
 
 // NewParser returns an incremental parser initialized with cfg.
@@ -130,7 +134,15 @@ func (p *Parser) Init(cfg *ParserConfig) {
 // Reset releases retained payload and returns p to a frame boundary.
 func (p *Parser) Reset() {
 	p.releasePayload()
+	p.assembler = nil
 	p.resetState()
+}
+
+// AttachAssembler binds an open message assembler so incremental Continuation
+// frames check remaining message limits at header parse time and unmask
+// directly into the assembler's backing buffer without an intermediate copy.
+func (p *Parser) AttachAssembler(a *Assembler) {
+	p.assembler = a
 }
 
 func (p *Parser) resetState() {
@@ -147,6 +159,7 @@ func (p *Parser) resetState() {
 	p.payload = nil
 	p.payloadBuf = nil
 	p.payloadSize = 0
+	p.direct = false
 }
 
 // AtFrameBoundary reports whether p has no incremental frame state.
@@ -219,7 +232,7 @@ func (p *Parser) feedTo(src []byte, sink Sink, finish bool) (int, error) {
 					continue
 				}
 			}
-			if p.payload == nil && p.payloadLen > 0 {
+			if !p.direct && p.payload == nil && p.payloadLen > 0 {
 				if err := p.finishHeader(); err != nil {
 					return consumed, err
 				}
@@ -229,7 +242,7 @@ func (p *Parser) feedTo(src []byte, sink Sink, finish bool) (int, error) {
 		if p.headerLen < p.headerNeed {
 			continue
 		}
-		if p.payload == nil && p.payloadLen == 0 {
+		if !p.direct && p.payload == nil && p.payloadLen == 0 {
 			if err := p.finishHeader(); err != nil {
 				return consumed, err
 			}
@@ -241,16 +254,48 @@ func (p *Parser) feedTo(src []byte, sink Sink, finish bool) (int, error) {
 			if n > remaining {
 				n = remaining
 			}
-			start := len(p.payload)
-			p.growPayload(start + n)
-			p.payload = append(p.payload, src[consumed:consumed+n]...)
-			unmask(p.payload[start:], p.maskKey, p.maskOffset)
-			p.maskOffset = (p.maskOffset + n) & 3
+			if p.direct {
+				a := p.assembler
+				start := len(a.payload)
+				a.payload = append(a.payload, src[consumed:consumed+n]...)
+				if p.masked {
+					unmask(a.payload[start:], p.maskKey, p.maskOffset)
+					p.maskOffset = (p.maskOffset + n) & 3
+				}
+			} else {
+				start := len(p.payload)
+				p.growPayload(start + n)
+				p.payload = append(p.payload, src[consumed:consumed+n]...)
+				if p.masked {
+					unmask(p.payload[start:], p.maskKey, p.maskOffset)
+					p.maskOffset = (p.maskOffset + n) & 3
+				}
+			}
 			p.payloadRead += uint64(n)
 			consumed += n
 			if p.payloadRead < p.payloadLen {
 				continue
 			}
+		}
+
+		if p.direct {
+			f := Frame{
+				Fin:          p.fin,
+				RSV1:         p.rsv1,
+				Opcode:       p.opcode,
+				Masked:       p.masked,
+				Borrowed:     true,
+				preAssembled: true,
+			}
+			if p.fin {
+				p.assembler = nil
+			}
+			p.resetState()
+			if err := sink.AcceptFrame(f); err != nil {
+				p.assembler = nil
+				return consumed, err
+			}
+			continue
 		}
 
 		f := Frame{
@@ -440,6 +485,18 @@ func (p *Parser) finishHeader() error {
 	if p.masked {
 		copy(p.maskKey[:], p.header[maskOffset:maskOffset+4])
 	}
+	if p.opcode == Continuation && p.assembler != nil && p.assembler.fragmented && !p.rsv1 {
+		if p.assembler.exceedsPayloadLimit(int(p.payloadLen), p.assembler.compressed) {
+			return ErrMessageTooBig
+		}
+		if p.payloadLen > 0 {
+			p.assembler.growPayloadFor(int(p.payloadLen))
+		}
+		p.direct = true
+		p.payloadRead = 0
+		p.maskOffset = 0
+		return nil
+	}
 	if p.payloadLen > 0 {
 		p.acquirePayload(initialPayloadCapacity(p.payloadLen))
 	} else {
@@ -586,6 +643,23 @@ func (a *Assembler) Init(cfg *AssemblerConfig) {
 	a.cfg = cfg
 }
 
+// InitReuse resets fragmented-message state and assigns cfg while keeping a
+// bounded backing payload slice (up to maxPooledAssemblerPayload) across pooled
+// reuse so multi-fragment messages do not reallocate geometrically.
+func (a *Assembler) InitReuse(cfg *AssemblerConfig) {
+	a.fragmented = false
+	a.opcode = 0
+	a.compressed = false
+	if a.payload != nil {
+		if cap(a.payload) <= maxPooledAssemblerPayload {
+			a.payload = a.payload[:0]
+		} else {
+			a.payload = nil
+		}
+	}
+	a.cfg = cfg
+}
+
 // Reset drops fragmented-message state and retained payload.
 func (a *Assembler) Reset() {
 	a.fragmented = false
@@ -659,7 +733,11 @@ func (a *Assembler) Accept(f Frame, onControl func(Frame) error, onMessage func(
 		a.fragmented = true
 		a.opcode = f.Opcode
 		a.compressed = f.RSV1
-		a.payload = append(a.payload[:0], f.Payload...)
+		if a.payload != nil {
+			a.payload = a.payload[:0]
+		}
+		a.growPayloadFor(len(f.Payload))
+		a.payload = append(a.payload, f.Payload...)
 		return nil
 	case Continuation:
 		if !a.fragmented {
@@ -668,19 +746,53 @@ func (a *Assembler) Accept(f Frame, onControl func(Frame) error, onMessage func(
 		if f.RSV1 {
 			return protocolError("RSV1 on continuation frame")
 		}
-		if a.exceedsPayloadLimit(len(f.Payload), a.compressed) {
-			return ErrMessageTooBig
+		if !f.preAssembled {
+			if a.exceedsPayloadLimit(len(f.Payload), a.compressed) {
+				return ErrMessageTooBig
+			}
+			a.growPayloadFor(len(f.Payload))
+			a.payload = append(a.payload, f.Payload...)
 		}
-		a.payload = append(a.payload, f.Payload...)
 		if !f.Fin {
 			return nil
 		}
 		message := Message{Opcode: a.opcode, Payload: a.payload, Compressed: a.compressed}
-		a.Reset()
+		a.fragmented = false
+		a.opcode = 0
+		a.compressed = false
+		if cap(a.payload) <= maxPooledAssemblerPayload {
+			a.payload = a.payload[:0]
+		} else {
+			a.payload = nil
+		}
 		return a.emitMessage(message, onMessage)
 	default:
 		return protocolError("invalid data opcode 0x%x", byte(f.Opcode))
 	}
+}
+
+func (a *Assembler) growPayloadFor(add int) {
+	need := len(a.payload) + add
+	if need <= cap(a.payload) {
+		return
+	}
+	limit := assemblerMaxMessage(a.cfg)
+	if a.compressed {
+		limit = assemblerMaxCompressedPayload(a.cfg)
+	}
+	target := max(cap(a.payload)*2, need)
+	if need >= 4<<10 {
+		pooledCap := int(min(uint64(maxPooledAssemblerPayload), limit))
+		if target < pooledCap {
+			target = pooledCap
+		}
+	}
+	if uint64(target) > limit {
+		target = int(limit)
+	}
+	next := make([]byte, len(a.payload), target)
+	copy(next, a.payload)
+	a.payload = next
 }
 
 func (a *Assembler) exceedsPayloadLimit(incoming int, compressed bool) bool {

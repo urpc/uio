@@ -37,6 +37,9 @@ func (c *Conn) notifyMessage(message Message) error {
 		// round keeps consuming so the peer's Close completes the handshake.
 		return nil
 	}
+	if st&stateControlActive != 0 {
+		c.clearControlBurst()
+	}
 	if handler := c.handler; handler != nil {
 		handler.OnMessage(c, message)
 	}

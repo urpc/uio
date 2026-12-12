@@ -144,6 +144,9 @@ func (c *Conn) inexactWire() bool {
 
 func (c *Conn) onTransportProgress(sent int) {
 	c.transportSent(sent)
+	if c.state.Load()&statePongPaused != 0 {
+		c.maybeResumePongBackpressure()
+	}
 	if c.writes.close.closePending() {
 		_, _ = c.tryCloseTransport()
 	}
@@ -235,11 +238,16 @@ const (
 	stateDeferredClose                      // Close frame waiting for outbound room
 	stateFastSend                           // plain server connection eligible for fast send
 	stateEnforceOutbound                    // conn enforces MaxOutboundBuffered locally (UpgradeConn)
+	statePongPaused                         // inbound paused on sustained auto-Pong outbound backpressure
+	stateControlActive                      // non-zero pingBurst or pongDrops tracked in connReadPauses
 )
 
-// stateSendMask ignores read pause when checking fast-send eligibility: a
-// paused reader may still send messages on the fast path.
-const stateSendMask = ^stateReadPaused
+const stateAnyReadPaused = stateReadPaused | statePongPaused
+
+// stateSendMask ignores read pause and control-tracking bits when checking
+// fast-send eligibility: a paused reader or Ping responder may still send
+// messages on the fast path.
+const stateSendMask = ^(stateAnyReadPaused | stateControlActive)
 
 // compressionState holds negotiated direction-specific RFC 7692 contexts.
 type compressionState struct {

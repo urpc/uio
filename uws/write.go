@@ -656,14 +656,17 @@ func (c *Conn) sendMessageLocked(opcode frame.OpCode, compressed bool, payload [
 	return nil
 }
 
-// sendPong answers a Ping with a Pong carrying its payload.
+// sendPong answers a Ping with a Pong carrying its payload. When the current
+// read round is batching replies, the Pong joins the round's write batch and
+// flushes once when the round ends rather than issuing a syscall per Ping.
 func (c *Conn) sendPong(payload []byte) error {
 	if !c.isOpened() {
 		return ErrNotReady
 	}
 	c.writes.mu.Lock()
 	defer c.unlockWrite()
-	if _, _, err := c.queueFrameLocked(frame.Frame{Fin: true, Opcode: frame.Pong, Payload: payload}); err != nil {
+	_, batched, err := c.queueFrameLocked(frame.Frame{Fin: true, Opcode: frame.Pong, Payload: payload})
+	if err != nil || batched {
 		return err
 	}
 	return c.flushLocked()
@@ -1038,6 +1041,9 @@ func (c *Conn) endRound(st uint32) {
 			_ = c.flushBatchLocked()
 		}
 		c.writes.mu.Unlock()
+		if c.reserver == nil {
+			_ = c.flush()
+		}
 		if c.writes.close.closePending() {
 			_, _ = c.tryCloseTransport()
 		}

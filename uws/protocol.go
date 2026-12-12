@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/readcontrol"
 	"github.com/urpc/uio/uws/internal/compress"
 	"github.com/urpc/uio/uws/internal/extension"
 	"github.com/urpc/uio/uws/internal/frame"
@@ -455,6 +456,9 @@ func (c *Conn) consumeShortFrame(src []byte, limit int) (int, bool, error) {
 	if st&stateClosing != 0 {
 		return size, true, nil
 	}
+	if st&stateControlActive != 0 {
+		c.clearControlBurst()
+	}
 	if handler := c.handler; handler != nil {
 		handler.OnMessage(c, Message{typ: messageType(opcode), payload: payload})
 	}
@@ -488,18 +492,26 @@ func unmaskShort(payload []byte, key uint32) bool {
 	return seen&0x8080808080808080 == 0
 }
 
+// maxFragmentReadFrames caps the frames one read round consumes while a
+// fragmented message is open, yielding via Wake so multi-fragment streams
+// interleave fairly with pending handshakes and short requests on the shard.
+const maxFragmentReadFrames = 8
+
 // countFrame charges a delivered frame against the round's budget.
 func (c *Conn) countFrame() error {
 	c.readFrames++
 	if c.heartbeat != nil {
 		c.heartbeat.parsed.Add(1)
 	}
-	if c.state.Load()&stateReadPaused != 0 {
+	if c.state.Load()&stateAnyReadPaused != 0 {
 		return errReadPaused
 	}
 	frameBudget := int32(minFramesPerDataEvent)
 	if c.config != nil && c.config.maxFramesPerDataEvent > 0 {
 		frameBudget = int32(c.config.maxFramesPerDataEvent)
+	}
+	if c.assembler != nil && frameBudget > maxFragmentReadFrames {
+		frameBudget = maxFragmentReadFrames
 	}
 	if c.readFrames >= frameBudget {
 		return errReadBudget
@@ -534,7 +546,7 @@ func (c *Conn) consumeFrames(data []byte) (int, error) {
 // other frame shape or incomplete frame so consumeFramesSlow can take over.
 func (c *Conn) consumeShortFrames(data []byte) (int, bool, error) {
 	st := c.state.Load()
-	if st&stateReadPaused != 0 {
+	if st&stateAnyReadPaused != 0 {
 		return 0, true, errReadPaused
 	}
 	cfg := c.config
@@ -550,9 +562,9 @@ func (c *Conn) consumeShortFrames(data []byte) (int, bool, error) {
 		if pos != 0 {
 			st = c.state.Load()
 		}
-		if st&(stateReadPaused|stateClosed) != 0 {
+		if st&(stateAnyReadPaused|stateClosed) != 0 {
 			c.readFrames = frames
-			if st&stateReadPaused != 0 {
+			if st&stateAnyReadPaused != 0 {
 				return pos, true, errReadPaused
 			}
 			return pos, true, ErrClosed
@@ -619,13 +631,16 @@ func (c *Conn) consumeShortFrames(data []byte) (int, bool, error) {
 			return pos, true, frame.ErrInvalidUTF8
 		}
 		if st&stateClosing == 0 && handler != nil {
+			if c.metadata.Load() != nil {
+				c.clearControlBurst()
+			}
 			// frame.Text == 1 == TextMessage and frame.Binary == 2 == BinaryMessage.
 			handler.OnMessage(c, Message{typ: MessageType(op), payload: payload})
 		}
 		frames++
 		if frames >= frameBudget {
 			c.readFrames = frames
-			if c.state.Load()&stateReadPaused != 0 {
+			if c.state.Load()&stateAnyReadPaused != 0 {
 				return pos, true, errReadPaused
 			}
 			return pos, true, errReadBudget
@@ -636,7 +651,7 @@ func (c *Conn) consumeShortFrames(data []byte) (int, bool, error) {
 }
 
 func (c *Conn) consumeFramesSlow(data []byte) (int, error) {
-	if c.state.Load()&stateReadPaused != 0 {
+	if c.state.Load()&stateAnyReadPaused != 0 {
 		return 0, errReadPaused
 	}
 	sink := (*connFrameSink)(c)
@@ -647,6 +662,7 @@ func (c *Conn) consumeFramesSlow(data []byte) (int, error) {
 			c.beginWriteBatch()
 			batching = true
 		}
+		c.parser.AttachAssembler(c.assembler)
 		n, err := c.parser.FinishFrame(data, sink)
 		consumed = n
 		if err != nil || c.parser.AtFrameBoundary() {
@@ -669,7 +685,7 @@ func (c *Conn) consumeFramesSlow(data []byte) (int, error) {
 	heartbeat := c.heartbeat
 	frames := c.readFrames
 	for consumed < len(data) {
-		if c.state.Load()&stateReadPaused != 0 {
+		if c.state.Load()&stateAnyReadPaused != 0 {
 			c.readFrames = frames
 			return consumed, errReadPaused
 		}
@@ -683,7 +699,7 @@ func (c *Conn) consumeFramesSlow(data []byte) (int, error) {
 				if heartbeat != nil {
 					heartbeat.parsed.Add(1)
 				}
-				if c.state.Load()&stateReadPaused != 0 {
+				if c.state.Load()&stateAnyReadPaused != 0 {
 					return consumed, errReadPaused
 				}
 				if frames >= frameBudget {
@@ -703,6 +719,7 @@ func (c *Conn) consumeFramesSlow(data []byte) (int, error) {
 				batching = true
 			}
 			parser := acquireIncrementalParser(cfg)
+			parser.AttachAssembler(c.assembler)
 			n, err := parser.FeedTo(src, sink)
 			consumed += n
 			if err != nil || parser.AtFrameBoundary() {
@@ -753,7 +770,7 @@ func acquireMessageAssembler(cfg *frame.AssemblerConfig) *frame.Assembler {
 	if assembler == nil {
 		assembler = &frame.Assembler{}
 	}
-	assembler.Init(cfg)
+	assembler.InitReuse(cfg)
 	return assembler
 }
 
@@ -761,7 +778,7 @@ func releaseMessageAssembler(assembler *frame.Assembler) {
 	if assembler == nil {
 		return
 	}
-	assembler.Init(nil)
+	assembler.InitReuse(nil)
 	fragmentedMessagePool.Put(assembler)
 }
 
@@ -1227,17 +1244,28 @@ func (c *Conn) acceptMessage(message frame.Message) error {
 func (c *Conn) acceptControl(f frame.Frame) error {
 	switch f.Opcode {
 	case frame.Ping:
+		if c.readFrames >= minRoundPingBurst && c.notePingBurst() {
+			return errControlBurst
+		}
 		err := c.sendPong(f.Payload)
 		if errors.Is(err, ErrBackpressure) {
 			// The outbound limit is full: the Pong cannot be sent now and must
-			// not close the connection over it. Dropping it loses only this
-			// keepalive exchange; the peer's next Ping retries.
+			// not close the connection over it. A single drop loses only this
+			// keepalive exchange; sustained drops pause inbound reads until
+			// half of MaxOutboundBuffered drains so a peer that never reads
+			// experiences TCP backpressure instead of burning server CPU.
+			if c.notePongBackpressure() {
+				return errReadPaused
+			}
 			return nil
 		}
 		if errors.Is(err, ErrClosed) {
 			// A close in progress answers no Pings; the round goes on
 			// consuming so the peer's Close still completes the handshake.
 			return nil
+		}
+		if err == nil && c.state.Load()&stateControlActive != 0 {
+			c.clearPongDrops()
 		}
 		return err
 	case frame.Pong:
@@ -1287,6 +1315,8 @@ func (c *Conn) protocolClose(err error) error {
 	code := uint16(1002)
 	if errors.Is(err, frame.ErrInvalidUTF8) {
 		code = 1007
+	} else if errors.Is(err, errControlBurst) {
+		code = 1008
 	} else if errors.Is(err, frame.ErrMessageTooBig) || errors.Is(err, compress.ErrTooLarge) {
 		code = 1009
 	}
@@ -1297,6 +1327,11 @@ func (c *Conn) protocolClose(err error) error {
 		c.abortTransport(errors.Join(err, writeErr))
 		return errors.Join(err, writeErr)
 	}
+	// Pause inbound reads before starting graceful transport close: once a
+	// protocol/UTF-8/size violation occurred, no peer Close handshake is waited
+	// for, and pausing stops a noisy peer from pumping further read turns
+	// while any queued outbound bytes drain.
+	_ = readcontrol.NewPause(c.raw).Pause()
 	if closeErr := c.closeTransport(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
 		c.abortTransport(errors.Join(err, closeErr))
 		return errors.Join(err, closeErr)

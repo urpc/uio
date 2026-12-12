@@ -968,3 +968,233 @@ func TestServerZeroValueReadyAndServe(t *testing.T) {
 		t.Fatal("s2.Ready() called after Serve did not close")
 	}
 }
+
+func TestServerFragmentedMessageYieldAndOversizeClose1009(t *testing.T) {
+	msgCh := make(chan Message, 4)
+	closeCh := make(chan CloseEvent, 4)
+	server, addr, serveDone := startTestServer(t, func() *Server {
+		return NewServer(Options{
+			Pollers:         1,
+			MaxFramePayload: 16 << 10,
+			MaxMessageSize:  16 << 10,
+			Handler: handlerFuncs{
+				onMessage: func(c *Conn, m Message) {
+					msgCh <- m.Clone()
+					_ = c.Send(m.Type(), m.Bytes())
+				},
+				onClose: func(_ *Conn, ev CloseEvent) {
+					signal(closeCh, ev)
+				},
+			},
+		})
+	})
+	defer stopTestServer(t, server, serveDone)
+
+	// 1. Multi-fragment valid message (> maxFragmentReadFrames = 64 fragments)
+	// reassembles cleanly across yielded turns and echoes whole.
+	dialAndUpgrade := func() (net.Conn, *bufio.Reader) {
+		t.Helper()
+		raw, err := net.DialTimeout("tcp", addr, testIOTimeout())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = raw.Close() })
+		_ = raw.SetDeadline(time.Now().Add(testIOTimeout()))
+		req := "GET / HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + testKey + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+		if _, err := io.WriteString(raw, req); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(raw)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("upgrade status = %d, want 101", resp.StatusCode)
+		}
+		return raw, br
+	}
+
+	c1, br1 := dialAndUpgrade()
+	var wire []byte
+	chunk := []byte(strings.Repeat("x", 102))
+	mask := [4]byte{1, 2, 3, 4}
+	for i := 0; i < 80; i++ {
+		op := frame.Continuation
+		if i == 0 {
+			op = frame.Text
+		}
+		wire = frame.Append(wire, frame.Frame{
+			Fin:     i == 79,
+			Opcode:  op,
+			Masked:  true,
+			Payload: chunk,
+		}, mask)
+	}
+	if _, err := c1.Write(wire); err != nil {
+		t.Fatal(err)
+	}
+	first, payload, fin, err := readServerFrame(br1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fin || frame.OpCode(first&0x0f) != frame.Text || len(payload) != 80*102 {
+		t.Fatalf("echoed frame fin=%v op=%x len=%d, want true text %d", fin, first&0x0f, len(payload), 80*102)
+	}
+	_ = c1.Close()
+	select {
+	case <-closeCh:
+	case <-time.After(testIOTimeout()):
+		t.Fatal("c1 close event did not fire")
+	}
+
+	// 2. Fragmented message exceeding MaxMessageSize followed by pipelined
+	// trailing continuation frames answers Close(1009) and shuts down cleanly.
+	c2, br2 := dialAndUpgrade()
+	var oversize []byte
+	frag := []byte(strings.Repeat("y", 4096))
+	for i := 0; i < 10; i++ {
+		op := frame.Continuation
+		if i == 0 {
+			op = frame.Text
+		}
+		oversize = frame.Append(oversize, frame.Frame{
+			Fin:     false,
+			Opcode:  op,
+			Masked:  true,
+			Payload: frag,
+		}, mask)
+	}
+	if _, err := c2.Write(oversize); err != nil {
+		t.Fatal(err)
+	}
+	first, closePayload, fin, err := readServerFrame(br2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fin || frame.OpCode(first&0x0f) != frame.Close || frame.CloseCode(closePayload) != 1009 {
+		t.Fatalf("oversize close frame fin=%v op=%x code=%d, want true Close 1009", fin, first&0x0f, frame.CloseCode(closePayload))
+	}
+	select {
+	case ev := <-closeCh:
+		if !errors.Is(ev.Err, frame.ErrMessageTooBig) {
+			t.Fatalf("server OnClose err = %v, want ErrMessageTooBig", ev.Err)
+		}
+	case <-time.After(testIOTimeout()):
+		t.Fatal("c2 close event did not fire")
+	}
+}
+
+func TestServerPongBackpressurePausesAndRecovers(t *testing.T) {
+	server, addr, serveDone := startTestServer(t, func() *Server {
+		return NewServer(Options{
+			MaxFramePayload:     1024,
+			MaxMessageSize:      1024,
+			MaxOutboundBuffered: 512,
+			Handler: handlerFuncs{
+				onMessage: func(c *Conn, m Message) {
+					_ = c.Send(m.Type(), m.Bytes())
+				},
+			},
+		})
+	})
+	defer stopTestServer(t, server, serveDone)
+
+	raw, err := net.DialTimeout("tcp", addr, testIOTimeout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if tcp, ok := raw.(*net.TCPConn); ok {
+		_ = tcp.SetReadBuffer(1024)
+	}
+	_ = raw.SetDeadline(time.Now().Add(testIOTimeout()))
+	req := "GET / HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + testKey + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := io.WriteString(raw, req); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(raw)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("upgrade resp=%v err=%v", resp, err)
+	}
+
+	// Send a large burst of 125-byte Pings without reading first so outbound
+	// hits MaxOutboundBuffered and pauses inbound reads, then drain the queued
+	// Pong frames and verify a subsequent Text message echoes cleanly once the
+	// outbound queue has drained.
+	mask := [4]byte{5, 6, 7, 8}
+	pingPayload := []byte(strings.Repeat("p", 125))
+	var burst []byte
+	for range 256 {
+		burst = frame.Append(burst, frame.Frame{
+			Fin:     true,
+			Opcode:  frame.Ping,
+			Masked:  true,
+			Payload: pingPayload,
+		}, mask)
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, werr := raw.Write(burst)
+		writeDone <- werr
+	}()
+
+	// Wait for the burst write to complete while draining server Pongs.
+	if tcp, ok := raw.(*net.TCPConn); ok {
+		_ = tcp.SetReadDeadline(time.Now().Add(testIOTimeout()))
+	}
+	for {
+		select {
+		case werr := <-writeDone:
+			if werr != nil {
+				t.Fatalf("burst write error: %v", werr)
+			}
+			writeDone = nil
+		default:
+		}
+		if writeDone == nil {
+			// Drain any already-queued Pongs with a short deadline, then send
+			// an application message once outbound has drained.
+			_ = raw.SetReadDeadline(time.Now().Add(30 * time.Millisecond))
+			_, _, _, rerr := readServerFrame(br)
+			if rerr != nil {
+				break
+			}
+			continue
+		}
+		first, _, _, rerr := readServerFrame(br)
+		if rerr != nil {
+			t.Fatalf("readServerFrame during ping burst: %v", rerr)
+		}
+		if op := frame.OpCode(first & 0x0f); op != frame.Pong {
+			t.Fatalf("unexpected opcode 0x%x during ping burst", op)
+		}
+	}
+
+	_ = raw.SetDeadline(time.Now().Add(testIOTimeout()))
+	probe := frame.Append(nil, frame.Frame{
+		Fin:     true,
+		Opcode:  frame.Text,
+		Masked:  true,
+		Payload: []byte("after-pongs"),
+	}, mask)
+	if _, err := raw.Write(probe); err != nil {
+		t.Fatalf("write probe after ping burst: %v", err)
+	}
+	for {
+		first, payload, fin, rerr := readServerFrame(br)
+		if rerr != nil {
+			t.Fatalf("readServerFrame for echoed probe: %v", rerr)
+		}
+		op := frame.OpCode(first & 0x0f)
+		if op == frame.Pong {
+			continue
+		}
+		if !fin || op != frame.Text || string(payload) != "after-pongs" {
+			t.Fatalf("got fin=%v op=%x payload=%q, want Text after-pongs", fin, op, payload)
+		}
+		break
+	}
+}

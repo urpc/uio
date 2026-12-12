@@ -24,12 +24,24 @@ import (
 	"github.com/urpc/uio/internal/readcontrol"
 )
 
-// connReadPauses holds this connection's application read pause on the
-// transport. The mutex orders transitions and its mirror bit in stateReadPaused
-// against a local Close; it covers no protocol callback and no socket I/O.
+const (
+	maxConsecutivePongDrops = 8
+	minRoundPingBurst       = 32
+	maxControlPingBurst     = 512
+)
+
+var errControlBurst = errors.New("uws: excessive control frame burst")
+
+// connReadPauses holds this connection's application read pause, internal
+// auto-Pong backpressure pause, and data-free control burst counter. The mutex
+// orders transitions and their mirror bits against a local Close; it covers no
+// protocol callback and no socket I/O.
 type connReadPauses struct {
-	mu       sync.Mutex
-	external *readcontrol.Pause
+	mu        sync.Mutex
+	external  *readcontrol.Pause
+	pong      *readcontrol.Pause
+	pongDrops uint8
+	pingBurst uint16
 }
 
 func (c *Conn) ensureReadPauses() *connReadPauses {
@@ -210,6 +222,133 @@ func (c *Conn) checkReadControl() error {
 
 func (c *Conn) externalReadPaused() bool { return c.state.Load()&stateReadPaused != 0 }
 
+// clearControlBurst resets the data-free Ping burst counter once an application
+// data message is delivered.
+func (c *Conn) clearControlBurst() {
+	pauses := c.loadReadPauses()
+	if pauses == nil {
+		c.state.And(^stateControlActive)
+		return
+	}
+	pauses.mu.Lock()
+	pauses.pingBurst = 0
+	if pauses.pongDrops == 0 {
+		c.state.And(^stateControlActive)
+	}
+	pauses.mu.Unlock()
+}
+
+// notePingBurst counts high-rate Ping frames within multi-Ping socket reads
+// that carry no application data frames, returning true once maxControlPingBurst
+// is exceeded so the connection closes with 1008 Policy Violation rather than
+// filling kernel socket buffers endlessly.
+func (c *Conn) notePingBurst() bool {
+	if c == nil {
+		return false
+	}
+	pauses := c.ensureReadPauses()
+	pauses.mu.Lock()
+	if pauses.pingBurst == 0 {
+		c.state.Or(stateControlActive)
+	}
+	pauses.pingBurst++
+	exceeded := pauses.pingBurst > maxControlPingBurst
+	pauses.mu.Unlock()
+	return exceeded
+}
+
+// clearPongDrops resets the consecutive Pong-drop streak once a Pong is queued.
+func (c *Conn) clearPongDrops() {
+	pauses := c.loadReadPauses()
+	if pauses == nil {
+		c.state.And(^stateControlActive)
+		return
+	}
+	pauses.mu.Lock()
+	pauses.pongDrops = 0
+	if pauses.pingBurst == 0 {
+		c.state.And(^stateControlActive)
+	}
+	pauses.mu.Unlock()
+}
+
+// notePongBackpressure counts a Pong rejected by MaxOutboundBuffered and pauses
+// inbound transport reads once maxConsecutivePongDrops is reached, returning
+// true if reads are now paused for Pong backpressure.
+func (c *Conn) notePongBackpressure() bool {
+	if c == nil || c.raw == nil {
+		return false
+	}
+	if c.state.Load()&(stateClosed|stateClosing) != 0 {
+		return false
+	}
+	pauses := c.ensureReadPauses()
+	pauses.mu.Lock()
+	if c.state.Load()&(stateClosed|stateClosing) != 0 {
+		pauses.mu.Unlock()
+		return false
+	}
+	if pauses.pongDrops < maxConsecutivePongDrops {
+		if pauses.pongDrops == 0 {
+			c.state.Or(stateControlActive)
+		}
+		pauses.pongDrops++
+	}
+	if pauses.pongDrops < maxConsecutivePongDrops {
+		pauses.mu.Unlock()
+		return false
+	}
+	if pauses.pong == nil {
+		pauses.pong = readcontrol.NewPause(c.raw)
+	}
+	err := pauses.pong.Pause()
+	if err == nil {
+		c.state.Or(statePongPaused)
+	}
+	pauses.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	c.ensureCloseWatch()
+	c.maybeResumePongBackpressure()
+	return c.state.Load()&statePongPaused != 0
+}
+
+// maybeResumePongBackpressure releases the internal Pong backpressure pause
+// once OutboundBuffered has drained to at most half of MaxOutboundBuffered.
+func (c *Conn) maybeResumePongBackpressure() {
+	if c.state.Load()&statePongPaused == 0 {
+		return
+	}
+	limit := 0
+	if c.config != nil {
+		limit = c.config.maxOutbound
+	}
+	if limit > 0 && c.OutboundBuffered() > limit/2 {
+		return
+	}
+	pauses := c.loadReadPauses()
+	if pauses == nil {
+		return
+	}
+	pauses.mu.Lock()
+	if c.state.Load()&statePongPaused == 0 {
+		pauses.mu.Unlock()
+		return
+	}
+	pauses.pongDrops = 0
+	clearMask := statePongPaused
+	if pauses.pingBurst == 0 {
+		clearMask |= stateControlActive
+	}
+	c.state.And(^clearMask)
+	pong := pauses.pong
+	pauses.mu.Unlock()
+	if pong != nil {
+		_ = pong.Resume()
+	}
+}
+
 // releaseReadPauses lets the Close handshake consume again.
 func (c *Conn) releaseReadPauses() {
 	pauses := c.loadReadPauses()
@@ -217,7 +356,19 @@ func (c *Conn) releaseReadPauses() {
 		return
 	}
 	pauses.mu.Lock()
-	c.state.And(^stateReadPaused)
-	_ = pauses.external.Resume()
+	pauses.pongDrops = 0
+	clearMask := stateReadPaused | statePongPaused
+	if pauses.pingBurst == 0 {
+		clearMask |= stateControlActive
+	}
+	c.state.And(^clearMask)
+	ext := pauses.external
+	pong := pauses.pong
 	pauses.mu.Unlock()
+	if ext != nil {
+		_ = ext.Resume()
+	}
+	if pong != nil {
+		_ = pong.Resume()
+	}
 }

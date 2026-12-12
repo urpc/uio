@@ -65,7 +65,7 @@ func (c *Conn) timerTick(now time.Time, unparsed bool) {
 	if heartbeat == nil || st&(stateClosed|stateClosing) != 0 {
 		return
 	}
-	if unparsed && st&stateReadPaused == 0 {
+	if unparsed && st&stateAnyReadPaused == 0 {
 		waiting := 1
 		if c.raw != nil {
 			waiting = max(c.raw.InboundBuffered(), 1)
