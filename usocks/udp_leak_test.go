@@ -97,16 +97,33 @@ func TestUDPRelayClosesRejectedForeignPeersAndFailsListenFast(t *testing.T) {
 		_ = spoofer.Close()
 	}
 
-	// Wait briefly for UDP turns to process and settle peer closes.
-	settleDeadline := time.Now().Add(500 * time.Millisecond)
+	// Send one legitimate round-trip on cli after the 40 spoofer writes return:
+	// because all datagrams share the single relay socket receive FIFO, receiving
+	// this echo guarantees all 40 preceding spoofer packets have already been
+	// dequeued and rejected by OnRead before we check settled connection stats.
+	postFramed := appendUDPHeader(nil, target.Addr().String(), target.Port(), []byte("after-spoof"))
+	if _, err := cli.WriteToUDP(postFramed, net.UDPAddrFromAddrPort(bnd)); err != nil {
+		t.Fatal(err)
+	}
+	_ = cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := cli.ReadFromUDP(buf); err != nil {
+		t.Fatalf("post-spoof UDP echo failed: %v", err)
+	}
+
+	// Wait for settlePeers() to finish closing all rejected transient peers.
+	settleDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(settleDeadline) {
 		if srv.relay.ev.Stats().ActiveConnections <= 2 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if active := srv.relay.ev.Stats().ActiveConnections; active > 2 {
-		t.Fatalf("leaked %d active UDP child connections after %d rejected foreign packets (want <= 2)", active, attackers)
+	st := srv.relay.ev.Stats()
+	if st.TotalConnections <= 2 {
+		t.Fatalf("expected rejected foreign packets to open transient peers, got TotalConnections=%d", st.TotalConnections)
+	}
+	if st.ActiveConnections > 2 {
+		t.Fatalf("leaked %d active UDP child connections after %d rejected foreign packets (want <= 2)", st.ActiveConnections, attackers)
 	}
 
 	// M12: when r.ev is already closed (while r.closed is still false), r.listen()
@@ -176,7 +193,6 @@ func TestUDPRelayMalformedPacketBeforeFirstClientDatagramDoesNotHijackPort(t *te
 		_, _ = stray.WriteToUDP([]byte("stray-kcp-or-chaos-packet"), net.UDPAddrFromAddrPort(bnd))
 		_ = stray.Close()
 	}
-	time.Sleep(15 * time.Millisecond)
 
 	// Now the legitimate client sends its first valid SOCKS5 UDP datagram.
 	cli, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
@@ -199,15 +215,19 @@ func TestUDPRelayMalformedPacketBeforeFirstClientDatagramDoesNotHijackPort(t *te
 		t.Fatalf("got=%q ok=%v err=%v, want legitimate-echo", got, ok, perr)
 	}
 
-	settleDeadline := time.Now().Add(500 * time.Millisecond)
+	settleDeadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(settleDeadline) {
 		if srv.relay.ev.Stats().ActiveConnections <= 2 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if active := srv.relay.ev.Stats().ActiveConnections; active > 2 {
-		t.Fatalf("leaked %d active UDP child connections after pre-pin stray packets (want <= 2)", active)
+	st := srv.relay.ev.Stats()
+	if st.TotalConnections <= 2 {
+		t.Fatalf("expected pre-pin stray packets to reach relay, got TotalConnections=%d", st.TotalConnections)
+	}
+	if st.ActiveConnections > 2 {
+		t.Fatalf("leaked %d active UDP child connections after pre-pin stray packets (want <= 2)", st.ActiveConnections)
 	}
 }
 

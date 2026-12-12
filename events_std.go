@@ -218,6 +218,11 @@ func (ev *Events) collectStats() Stats {
 	var st Stats
 	workers := ev.workers
 	st.Pollers = len(workers)
+	if master := ev.master; master != nil {
+		st.ActiveConnections += master.stats.activeConns.Load()
+		st.TotalConnections += master.stats.totalConns.Load()
+		st.OutboundOverflows += master.stats.outboundOverflows.Load()
+	}
 	for _, loop := range workers {
 		if loop == nil {
 			continue

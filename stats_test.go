@@ -3,6 +3,7 @@ package uio
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"testing"
 	"time"
@@ -90,5 +91,32 @@ func TestEventsStatsLifecycleOverflowAndZeroAlloc(t *testing.T) {
 	}
 	if end := ev.Stats(); end.ActiveConnections != 0 || end.TotalConnections != 2 {
 		t.Fatalf("Stats after close = %+v", end)
+	}
+
+	// Verify UDP listener peer connections are counted identically across backends.
+	udpLn, err := ev.Listen("udp://127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpLn.Close()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if _, err := pc.WriteTo([]byte("ping"), udpLn.Addr()); err != nil {
+		t.Fatal(err)
+	}
+	udpPeer := <-openedCh
+	if udpSt := ev.Stats(); udpSt.ActiveConnections != 1 || udpSt.TotalConnections != 3 {
+		t.Fatalf("Stats with 1 open UDP peer = %+v, want Active=1 Total=3", udpSt)
+	}
+	_ = udpPeer.Close()
+	<-closedCh
+	for deadline := time.Now().Add(time.Second); ev.Stats().ActiveConnections != 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if endUDP := ev.Stats(); endUDP.ActiveConnections != 0 || endUDP.TotalConnections != 3 {
+		t.Fatalf("Stats after UDP peer close = %+v, want Active=0 Total=3", endUDP)
 	}
 }
