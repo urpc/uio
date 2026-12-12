@@ -72,9 +72,11 @@ type streamBody struct {
 	head    *bodyBlock
 	tail    *bodyBlock
 	unread   int
+	waiting  int // readers parked in cond.Wait under mu
 	phase    streamPhase
 	pausing  bool  // the turn found the window full and pauses reads; the reader takes it back
 	released bool  // the handler finished or hijacked; no turn pause may outlive it
+	closing  bool  // the connection is closing directly without lingering; keep reads paused
 	err      error // streamFailed's cause
 	pause *readcontrol.Pause
 	// conn asks for a turn when the connection has no pause owner. Defensive:
@@ -101,6 +103,26 @@ func newStreamBody(conn uio.Conn) *streamBody {
 // could not take all of it; the turn then holds (holdTurn). It runs on the
 // connection's turn.
 func (s *streamBody) produce(p []byte) (n int, full bool) {
+	return s.produceWithWake(p, true)
+}
+
+// produceNoWake is produce for a caller batching several slices in one turn
+// that will call notifyReaders once at the end of the turn.
+func (s *streamBody) produceNoWake(p []byte) (n int, full bool) {
+	return s.produceWithWake(p, false)
+}
+
+// notifyReaders wakes any handler waiting in Read or WriteTo after a turn
+// pushed one or more slices via produceNoWake.
+func (s *streamBody) notifyReaders() {
+	s.mu.Lock()
+	if s.waiting > 0 {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+func (s *streamBody) produceWithWake(p []byte, wake bool) (n int, full bool) {
 	s.mu.Lock()
 	room := streamWindow - s.unread
 	if room <= 0 {
@@ -115,6 +137,15 @@ func (s *streamBody) produce(p []byte) (n int, full bool) {
 		// Drained, so no reader holds a view of it: a small body reuses the
 		// block's first bytes instead of marching through it.
 		t.r, t.w = 0, 0
+	}
+	if len(p) <= 2048 && room >= len(p) && t != nil && len(t.buf)-t.w >= len(p) {
+		t.w += copy(t.buf[t.w:], p)
+		s.unread += len(p)
+		if wake && s.waiting > 0 {
+			s.cond.Broadcast()
+		}
+		s.mu.Unlock()
+		return len(p), false
 	}
 	s.mu.Unlock()
 	n = min(room, len(p))
@@ -155,7 +186,9 @@ func (s *streamBody) produce(p []byte) (n int, full bool) {
 	if full {
 		s.pausing = true
 	}
-	s.cond.Broadcast()
+	if wake && s.waiting > 0 {
+		s.cond.Broadcast()
+	}
 	s.mu.Unlock()
 	return n, full
 }
@@ -170,7 +203,7 @@ func (s *streamBody) holdTurn() {
 	}
 	_ = s.pause.Pause()
 	s.mu.Lock()
-	taken := !s.pausing || s.released
+	taken := (!s.pausing || s.released) && !s.closing
 	s.mu.Unlock()
 	if taken {
 		_ = s.pause.Resume()
@@ -200,7 +233,7 @@ func (s *streamBody) holdFailed() {
 	}
 	_ = s.pause.Pause()
 	s.mu.Lock()
-	released = s.released
+	released = s.released && !s.closing
 	s.mu.Unlock()
 	if released {
 		_ = s.pause.Resume()
@@ -213,7 +246,9 @@ func (s *streamBody) finish() {
 	if s.phase == streamOpen {
 		s.phase = streamDone
 	}
-	s.cond.Broadcast()
+	if s.waiting > 0 {
+		s.cond.Broadcast()
+	}
 	s.mu.Unlock()
 }
 
@@ -224,8 +259,25 @@ func (s *streamBody) fail(err error) {
 	if s.phase == streamOpen {
 		s.phase, s.err = streamFailed, err
 	}
-	s.cond.Broadcast()
+	if s.waiting > 0 {
+		s.cond.Broadcast()
+	}
 	s.mu.Unlock()
+}
+
+// failErr reports the error recorded by fail, or nil when the body did not
+// fault. Safe to call from the handler goroutine during finishRequest.
+func (s *streamBody) failErr() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	var err error
+	if s.phase == streamFailed {
+		err = s.err
+	}
+	s.mu.Unlock()
+	return err
 }
 
 // release ends the handler's use of the window and its pause, so the turn can
@@ -241,12 +293,28 @@ func (s *streamBody) release() {
 	}
 }
 
+// releaseForClose marks the window finished when the connection is closing
+// directly without lingering, keeping inbound reads paused so no extra read
+// turn runs before close completes.
+func (s *streamBody) releaseForClose() {
+	s.mu.Lock()
+	s.pausing = false
+	s.released = true
+	s.closing = true
+	s.mu.Unlock()
+	if s.pause != nil {
+		_ = s.pause.Pause()
+	}
+}
+
 // Read consumes body bytes, blocking while the window is empty and more may
 // come. It copies one block's bytes at most, outside the lock.
 func (s *streamBody) Read(p []byte) (int, error) {
 	s.mu.Lock()
 	for s.unread == 0 && s.phase == streamOpen {
+		s.waiting++
 		s.cond.Wait()
+		s.waiting--
 	}
 	if s.unread == 0 || len(p) == 0 {
 		phase, err := s.phase, s.err
@@ -309,7 +377,9 @@ func (s *streamBody) readDrain(p []byte, deadline time.Time, abort *atomic.Bool)
 		}
 		timer := time.AfterFunc(time.Until(deadline), func() {
 			s.mu.Lock()
-			s.cond.Broadcast()
+			if s.waiting > 0 {
+				s.cond.Broadcast()
+			}
 			s.mu.Unlock()
 		})
 		for s.unread == 0 && s.phase == streamOpen {
@@ -318,7 +388,9 @@ func (s *streamBody) readDrain(p []byte, deadline time.Time, abort *atomic.Bool)
 				s.mu.Unlock()
 				return 0, ErrBodyTimeout
 			}
+			s.waiting++
 			s.cond.Wait()
+			s.waiting--
 		}
 		timer.Stop()
 	}
@@ -506,7 +578,9 @@ func (b *asyncBody) WriteTo(w io.Writer) (int64, error) {
 	for {
 		s.mu.Lock()
 		for s.unread == 0 && s.phase == streamOpen {
+			s.waiting++
 			s.cond.Wait()
+			s.waiting--
 		}
 		if s.unread == 0 {
 			phase, err := s.phase, s.err

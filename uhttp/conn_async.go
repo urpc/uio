@@ -19,6 +19,7 @@ package uhttp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"runtime"
@@ -43,6 +44,7 @@ const (
 	outcomeClose
 	outcomeHijack
 	outcomeLingerUnread
+	outcomeLingerFailed
 )
 
 const (
@@ -153,9 +155,10 @@ type asyncState struct {
 	hasSmallBody bool
 	broken       bool // the response did not end cleanly (finish failed)
 	finished     bool // body fully produced (or no/inline body)
-	held         bool // the turn paused reads for a full window; the handler is behind, not the client
-	failed       bool // the body will not arrive whole (timeout, oversize, bad framing); reads held
-	deferred     bool // handler called Defer(w) on this request
+	held            bool // the turn paused reads for a full window; the handler is behind, not the client
+	failed          bool // the body will not arrive whole (timeout, oversize, bad framing); reads held
+	deferred        bool // handler called Defer(w) on this request
+	closeAfterBatch bool // mark final request in runBatch Close=true (unidled pipeline cap)
 	consumed     atomic.Bool
 	head         []byte // pooled head accumulation buffer
 	respBuf      []byte // pooled response serialization buffer
@@ -238,6 +241,7 @@ func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
 		a.batchCount = 0
 		a.batchServed = 0
 		a.deferred = false
+		a.closeAfterBatch = false
 		a.deferAB = nil
 		a.handler = nil
 		a.req.Body = nil
@@ -302,6 +306,7 @@ func (a *asyncState) recycleToPool() {
 	a.body = nil
 	a.ab = asyncBody{}
 	a.deferred = false
+	a.closeAfterBatch = false
 	a.deferAB = nil
 	if len(a.deferHooks) > 0 {
 		clear(a.deferHooks)
@@ -521,6 +526,8 @@ func (a *asyncState) abortRun(recovered any) {
 	hc.asyncPhase.Store(asyncDone)
 	if body != nil {
 		body.release()
+	} else if !hijacked {
+		_ = readcontrol.NewPause(conn).Pause()
 	}
 	hc.releaseReadAhead()
 	hc.workerActive.Add(-1)
@@ -625,7 +632,7 @@ func (a *asyncState) completeSlow(hc *httpConn, outcome uint32, finished *bool) 
 	// directly to skip an extra Wake turn before teardown.
 	conn := hc.conn
 	body := a.body
-	directClose := body == nil && outcome == outcomeClose
+	directClose := outcome == outcomeClose
 	if body == nil {
 		switch outcome {
 		case outcomeKeepAlive:
@@ -639,7 +646,13 @@ func (a *asyncState) completeSlow(hc *httpConn, outcome uint32, finished *bool) 
 	hc.asyncOutcome.Store(outcome)
 	hc.asyncPhase.Store(asyncDone)
 	if body != nil {
-		body.release()
+		if directClose {
+			body.releaseForClose()
+		} else {
+			body.release()
+		}
+	} else if directClose {
+		_ = readcontrol.NewPause(conn).Pause()
 	}
 	hc.releaseReadAhead()
 	*finished = true
@@ -692,6 +705,26 @@ func (a *asyncState) run() {
 	a.finishRequest(ab, &finished)
 }
 
+func (a *asyncState) streamBodyError() error {
+	if a.body == nil {
+		return nil
+	}
+	return a.body.failErr()
+}
+
+func statusForStreamBodyError(err error) int {
+	switch {
+	case errors.Is(err, ErrBodyTooLarge):
+		return StatusContentTooLarge
+	case errors.Is(err, ErrHeaderTooLarge), errors.Is(err, ErrTooManyHeaders):
+		return StatusHeaderTooLarge
+	case errors.Is(err, ErrBodyTimeout):
+		return StatusRequestTimeout
+	default:
+		return StatusBadRequest
+	}
+}
+
 func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 	hc := a.hc
 	req := &a.req
@@ -702,7 +735,56 @@ func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 	if ab != nil {
 		a.drainUnreadBody(req, ab)
 	}
-	a.broken = a.rw.finish() != nil
+	// If the streamed request body faulted (e.g. oversize, malformed chunked,
+	// or BodyTimeout), inspect whether the handler already wrote or committed a
+	// response before running finish():
+	//   - If nothing was written or committed yet, map the fault to its HTTP
+	//     error status with Connection: close so a handler returning on body
+	//     Read/SpliceTo error never silently answers 200 OK.
+	//   - If chunked response headers were already flushed to the wire, skip
+	//     appending a valid 0\r\n\r\n chunk tail and close without lingering so
+	//     the client observes an aborted stream (RFC 9112 §7.1) instead of a
+	//     falsely complete 200 response.
+	streamBodyErr := a.streamBodyError()
+	abortedMidChunk := false
+	if streamBodyErr != nil && !a.rw.hijacked {
+		if a.rw.uncommittedEmpty() {
+			a.rw.header.Set("Connection", "close")
+			a.rw.WriteHeader(statusForStreamBodyError(streamBodyErr))
+		} else if a.rw.autoCL {
+			// The handler already wrote part of a response (e.g. echoing the
+			// decoded prefix of a chunked body before the request stream
+			// faulted), still buffered in autoCL. Answering with a clean
+			// Content-Length 200 OK would report a truncated stream as
+			// complete: discard the uncommitted reply and answer with the
+			// protocol/limit error status instead.
+			a.rw.discardAutoCL()
+			a.rw.header.Set("Connection", "close")
+			a.rw.WriteHeader(statusForStreamBodyError(streamBodyErr))
+		} else if a.rw.chunked && a.rw.wroteHeader {
+			// Either headers were already flushed to the wire (!headPending),
+			// or head + initial chunk(s) sit coalesced in w.buf: never append a
+			// valid 0\r\n\r\n terminator for a faulted request stream.
+			if a.rw.headPending {
+				a.rw.discardPendingChunked()
+				a.rw.header.Set("Connection", "close")
+				a.rw.WriteHeader(statusForStreamBodyError(streamBodyErr))
+			} else {
+				abortedMidChunk = true
+			}
+		}
+	}
+	if abortedMidChunk {
+		if a.rw.batch != nil && a.rw.writeErr == nil {
+			_ = a.rw.flushBatch()
+		}
+		if a.rw.customReadDL || a.rw.customWriteDL {
+			a.rw.clearCustomDeadlines()
+		}
+		a.broken = true
+	} else {
+		a.broken = a.rw.finish() != nil
+	}
 	if a.rw.ownedBuf != nil {
 		a.rw.releaseOwned()
 	}
@@ -725,6 +807,10 @@ func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 	switch {
 	case a.rw.hijacked:
 		outcome = outcomeHijack
+	case abortedMidChunk:
+		outcome = outcomeClose
+	case streamBodyErr != nil && req.hasBody() && !a.consumed.Load():
+		outcome = outcomeLingerFailed
 	case req.hasBody() && !a.consumed.Load():
 		outcome = outcomeLingerUnread
 	case a.broken || req.Close || hc.srv.shuttingDown.Load() || hc.peerEOF.Load():
@@ -805,6 +891,9 @@ func (a *asyncState) runBatch(hc *httpConn, finished *bool) {
 			req.reset(hc.remote)
 			_, _, _ = tryParseHead(raw, req, hc.lim)
 			req.head = raw
+		}
+		if i == count-1 && a.closeAfterBatch {
+			req.Close = true
 		}
 		req.Body = noBody
 		a.rw.resetAsync(buf, a.window)
@@ -912,6 +1001,7 @@ func (hc *httpConn) dispatchAsync() error {
 	a.body = nil
 	a.ab = asyncBody{}
 	a.deferred = false
+	a.closeAfterBatch = false
 	a.deferAB = nil
 	if len(a.deferHooks) > 0 {
 		clear(a.deferHooks)
@@ -947,11 +1037,39 @@ func (hc *httpConn) dispatchAsync() error {
 		a.consumed.Store(false)
 		a.progressAt.Store(0)
 		a.remaining = -1 // length unknown; the decoder finds the end
-		a.dec = &chunkStream{max: hc.maxBody, maxTrail: hc.lim.maxHeaderBytes, trailer: &req.Trailer}
+		a.dec = &chunkStream{
+			max:           hc.maxBody,
+			maxTrail:      hc.lim.maxHeaderBytes,
+			maxTrailCount: hc.lim.maxHeaderCount,
+			trailer:       &req.Trailer,
+		}
 		a.body = newStreamBody(hc.conn)
 		hc.stream = a
 		if !req.ExpectContinue {
-			a.progressAt.Store(monoNowNano())
+			if hc.conn.InboundBuffered() > 0 {
+				// Pre-decode any bytes that arrived behind the head before
+				// queuing the handler on the pool, so already-buffered chunks
+				// or immediate framing/size errors do not park a worker waiting
+				// on an empty streamBody.
+				_, full := a.dec.feed(hc.conn, a.body)
+				switch {
+				case a.dec.err != nil:
+					a.failed = true
+					a.body.fail(a.dec.err)
+					if !hc.retained.Load() {
+						a.body.holdFailed()
+					}
+				case a.dec.done:
+					a.body.finish()
+					a.finished = true
+				case full:
+					a.held = true
+					a.body.holdTurn()
+				}
+			}
+			if !a.finished && !a.failed && !a.held {
+				a.progressAt.Store(monoNowNano())
+			}
 		}
 	case a.remaining == 0:
 		a.finished = true // no body, so no window
@@ -1013,7 +1131,40 @@ func (hc *httpConn) dispatchAsync() error {
 			a.progressAt.Store(monoNowNano())
 		}
 	}
-	if !a.finished || hc.conn.InboundBuffered() > 0 {
+	inb := hc.conn.InboundBuffered()
+	if a.finished {
+		if inb == 0 && !hc.aheadHeld {
+			if hc.unidledReqs != 0 {
+				hc.unidledReqs = 0
+			}
+		} else {
+			nReqs := uint16(1)
+			if a.batchCount > 1 {
+				nReqs = uint16(a.batchCount)
+			}
+			if uint32(hc.unidledReqs)+uint32(nReqs) > 0xffff {
+				hc.unidledReqs = 0xffff
+			} else {
+				hc.unidledReqs += nReqs
+			}
+			if (hc.unidledReqs >= maxUnidledPipelineReqs && inb > 0) || hc.unidledReqs > maxUnidledPipelineReqs {
+				if a.batchCount > 1 {
+					a.closeAfterBatch = true
+				} else {
+					req.Close = true
+				}
+				hc.pauseReadAhead()
+			}
+		}
+	} else {
+		if hc.unidledReqs != 0 {
+			hc.unidledReqs = 0
+		}
+		if hc.aheadHeld {
+			hc.aheadHeld = false
+		}
+	}
+	if !a.finished || inb > 0 {
 		hc.asyncPhase.Store(asyncNeedWake)
 	} else {
 		hc.asyncPhase.Store(asyncRunning)
@@ -1027,7 +1178,16 @@ func (hc *httpConn) dispatchAsync() error {
 	}
 	hc.workerActive.Add(1)
 	if hc.srv.pool != nil {
-		hc.srv.pool.Submit(a)
+		deepPipeline := (a.batchCount >= maxPipelineBatch && inb > 0) || hc.unidledReqs > maxPipelineBatch
+		if (!a.finished && !a.failed) || deepPipeline {
+			sp := hc.srv.ensureStreamPool()
+			if hc.poolKeyed.Load() && hc.streamKeyed.CompareAndSwap(false, true) {
+				sp.AddKey()
+			}
+			sp.Submit(a)
+		} else {
+			hc.srv.pool.Submit(a)
+		}
 		return nil
 	}
 	if !hc.srv.exec.Submit(a) {
@@ -1036,6 +1196,10 @@ func (hc *httpConn) dispatchAsync() error {
 		if a.batchCount > 1 {
 			hc.turnReqs++
 		}
+		if a.body != nil {
+			a.body.release()
+		}
+		hc.releaseReadAhead()
 		hc.workerActive.Add(-1)
 		hc.stream = nil
 		hc.asyncPhase.Store(asyncIdle)
@@ -1201,6 +1365,12 @@ func (hc *httpConn) finalizeAsync() error {
 		// restarting the idle clock so onTimer honors the true IdleTimeout.
 		hc.state = stateHead
 		hc.headSince, hc.bodySince = 0, 0
+		if hc.aheadHeld {
+			hc.aheadHeld = false
+		}
+		if hc.unidledReqs != 0 {
+			hc.unidledReqs = 0
+		}
 		if hc.conn.InboundBuffered() == 0 {
 			hc.scheduleWake()
 		}
@@ -1216,6 +1386,14 @@ func (hc *httpConn) finalizeAsync() error {
 		hc.closed = true
 		_ = hc.conn.Wake() // drain bytes buffered after the handoff
 		return nil
+	case outcomeLingerFailed:
+		// A faulted request body (oversize, malformed chunked, or timed out):
+		// half-close so the error response reaches the client, and cap the
+		// inbound drain to maxErrorLingerBytes like replyError so a flooding
+		// peer cannot keep the server draining for lingerTimeout.
+		hc.dropWriteDeadline()
+		hc.beginLinger(maxErrorLingerBytes)
+		return nil
 	case outcomeLingerUnread:
 		// An unread request body must not be left to be parsed as the next
 		// request (request smuggling). Half-close so the response is delivered,
@@ -1224,8 +1402,7 @@ func (hc *httpConn) finalizeAsync() error {
 		hc.beginLinger(0)
 		return nil
 	case outcomeClose:
-		hc.closed = true
-		_ = hc.conn.Close()
+		hc.finishClose()
 		return nil
 	}
 	hc.awaitNext()

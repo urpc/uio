@@ -393,3 +393,304 @@ func TestMiddlewareCompressStatusAndSendFileAndAdapterUnwrap(t *testing.T) {
 		t.Fatalf("ResponseController deadline through middleware failed: %v", err)
 	}
 }
+
+func TestTinyChunkBatchingAndFramingOverheadCap(t *testing.T) {
+	mux := uhttp.NewServeMux()
+	mux.HandleFunc("POST /echo", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = r.SpliceTo(w)
+	})
+	mux.HandleFunc("POST /sink", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return // leave response uncommitted so Server maps the stream fault
+		}
+		_, _ = w.WriteString("ok")
+	})
+	addr := startTestServer(t, mux, uhttp.Options{MaxBodyBytes: 256 << 10})
+
+	// 1. Valid multi-thousand 1-byte chunked echo (5,000 * 5B overhead = 25 KiB
+	// overhead <= max(256KiB/16, 32KiB) = 32 KiB, crossing multiple 8 KiB
+	// stage flushes).
+	t.Run("batched_1byte_chunks_valid", func(t *testing.T) {
+		const count = 5000
+		var req bytes.Buffer
+		req.Grow(64 + count*6)
+		req.WriteString("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+		for range count {
+			req.WriteString("1\r\nA\r\n")
+		}
+		req.WriteString("0\r\n\r\n")
+
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		go func() {
+			_, _ = c.Write(req.Bytes())
+		}()
+		hreq, _ := http.NewRequest("POST", "http://x/echo", nil)
+		resp, err := http.ReadResponse(bufio.NewReader(c), hreq)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("ReadAll echoed body: %v", err)
+		}
+		if resp.StatusCode != 200 || len(body) != count || !bytes.Equal(body, bytes.Repeat([]byte("A"), count)) {
+			t.Fatalf("status=%d len=%d, want 200 len=%d", resp.StatusCode, len(body), count)
+		}
+	})
+
+	// 2. Uncommitted handler returning on chunk-framing overhead overflow answers
+	// 413 Content Too Large with Connection: close (never a silent 200 OK).
+	t.Run("framing_overhead_uncommitted_413", func(t *testing.T) {
+		const count = 20000 // 20,000 * 5B = 100 KiB overhead > 32 KiB cap, 20 KiB payload < 256 KiB
+		var req bytes.Buffer
+		req.Grow(64 + count*6)
+		req.WriteString("POST /sink HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+		for range count {
+			req.WriteString("1\r\nA\r\n")
+		}
+		req.WriteString("0\r\n\r\n")
+
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		go func() {
+			_, _ = c.Write(req.Bytes())
+		}()
+		hreq, _ := http.NewRequest("POST", "http://x/sink", nil)
+		resp, err := http.ReadResponse(bufio.NewReader(c), hreq)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != uhttp.StatusContentTooLarge {
+			t.Fatalf("status = %d, want 413", resp.StatusCode)
+		}
+		if !resp.Close {
+			t.Fatalf("expected Connection: close on 413 rejection")
+		}
+	})
+
+	// 3. Mid-stream chunked echo where response headers were already flushed
+	// (because > autoCLMax of decoded payload streamed out before the request
+	// body faulted) must abort without appending 0\r\n\r\n, so an HTTP/1.1
+	// client sees io.ErrUnexpectedEOF rather than a complete 200.
+	t.Run("mid_stream_chunked_fault_no_valid_eof", func(t *testing.T) {
+		var req bytes.Buffer
+		req.WriteString("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+		// First send > 4 KiB autoCLMax (5 * 16 KiB = 80 KiB) so echo transitions
+		// from autoCL to streaming chunked and flushes 200 OK headers.
+		bigChunk := bytes.Repeat([]byte("B"), 16<<10)
+		for range 5 {
+			fmt.Fprintf(&req, "%x\r\n", len(bigChunk))
+			req.Write(bigChunk)
+			req.WriteString("\r\n")
+		}
+		initialEnd := req.Len()
+		// Then append 30,000 1-byte chunks (150 KiB framing overhead > 32 KiB cap).
+		for range 30000 {
+			req.WriteString("1\r\nA\r\n")
+		}
+		req.WriteString("0\r\n\r\n")
+
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		raw := req.Bytes()
+		if _, err := c.Write(raw[:initialEnd]); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(c)
+		hreq, _ := http.NewRequest("POST", "http://x/echo", nil)
+		resp, err := http.ReadResponse(br, hreq)
+		if err != nil {
+			t.Fatalf("ReadResponse: %v", err)
+		}
+		if resp.StatusCode != 200 {
+			t.Fatalf("initial streaming status = %d, want 200", resp.StatusCode)
+		}
+		go func() {
+			_, _ = c.Write(raw[initialEnd:])
+		}()
+		_, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err == nil {
+			t.Fatalf("expected truncated chunked stream error on mid-stream body fault, got clean 200 EOF")
+		}
+	})
+}
+
+func TestUnidledPipelineCapClosesUnpacedStreamButKeepsDrainedBurstsOpen(t *testing.T) {
+	mux := uhttp.NewServeMux()
+	mux.HandleFunc("GET /ok", func(w uhttp.ResponseWriter, _ *uhttp.Request) {
+		w.Header().Set("Content-Length", "2")
+		_, _ = w.WriteString("ok")
+	})
+	srv := uhttp.NewServer(uhttp.Options{Handler: mux})
+	started := make(chan struct{})
+	prev := srv.Events().Hooks
+	srv.Events().Hooks = uio.FuncHandler{
+		Start: func(ev *uio.Events) {
+			if prev != nil {
+				prev.OnStart(ev)
+			}
+			close(started)
+		},
+		Stop: func(ev *uio.Events) {
+			if prev != nil {
+				prev.OnStop(ev)
+			}
+		},
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve() }()
+	<-started
+	ln, err := srv.Listen("tcp4://127.0.0.1:0")
+	if err != nil {
+		_ = srv.Close()
+		<-errCh
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		<-errCh
+	})
+	addr := ln.Addr().String()
+	oneReq := []byte("GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+
+	t.Run("drained-bursts-stay-alive-past-cap", func(t *testing.T) {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		br := bufio.NewReader(c)
+		hreq, _ := http.NewRequest("GET", "http://x/ok", nil)
+
+		const burst = 64
+		const bursts = 40 // 2,560 total requests on one connection (> 1,024 cap)
+		batch := bytes.Repeat(oneReq, burst)
+		for b := range bursts {
+			if _, err := c.Write(batch); err != nil {
+				t.Fatalf("burst %d write: %v", b, err)
+			}
+			for i := range burst {
+				resp, err := http.ReadResponse(br, hreq)
+				if err != nil {
+					t.Fatalf("burst %d resp %d: %v", b, i, err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != 200 || string(body) != "ok" || resp.Close {
+					t.Fatalf("burst %d resp %d: status=%d body=%q close=%v", b, i, resp.StatusCode, body, resp.Close)
+				}
+			}
+		}
+	})
+
+	t.Run("sliding-window-16-stays-alive-past-cap", func(t *testing.T) {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		br := bufio.NewReader(c)
+		hreq, _ := http.NewRequest("GET", "http://x/ok", nil)
+
+		const total = 4000
+		const window = 16
+		const refill = 5
+		if _, err := c.Write(bytes.Repeat(oneReq, window)); err != nil {
+			t.Fatal(err)
+		}
+		sent := window
+		recvd := 0
+		pendingRefill := 0
+		for recvd < total {
+			resp, err := http.ReadResponse(br, hreq)
+			if err != nil {
+				t.Fatalf("resp %d: %v", recvd, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != 200 || string(body) != "ok" || resp.Close {
+				t.Fatalf("resp %d: status=%d body=%q close=%v", recvd, resp.StatusCode, body, resp.Close)
+			}
+			recvd++
+			pendingRefill++
+			if sent < total && (pendingRefill >= refill || sent-recvd == 0) {
+				n := min(pendingRefill, total-sent)
+				if _, err := c.Write(bytes.Repeat(oneReq, n)); err != nil {
+					t.Fatalf("refill at %d: %v", sent, err)
+				}
+				sent += n
+				pendingRefill = 0
+			}
+		}
+	})
+
+	t.Run("undrained-pipeline-closes-cleanly-at-cap", func(t *testing.T) {
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+
+		const floodReqs = 2500
+		go func() {
+			_, _ = c.Write(bytes.Repeat(oneReq, floodReqs))
+		}()
+
+		br := bufio.NewReader(c)
+		hreq, _ := http.NewRequest("GET", "http://x/ok", nil)
+		served := 0
+		sawClose := false
+		for {
+			resp, err := http.ReadResponse(br, hreq)
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("after %d responses: %v", served, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != 200 || string(body) != "ok" {
+				t.Fatalf("resp %d: status=%d body=%q", served, resp.StatusCode, body)
+			}
+			served++
+			if resp.Close {
+				sawClose = true
+				break
+			}
+		}
+		if !sawClose || served < 256 || served >= floodReqs {
+			t.Fatalf("served=%d sawClose=%v, want graceful Connection: close around cap (< %d)", served, sawClose, floodReqs)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for srv.Stats().ActiveConns > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := srv.Stats().ActiveConns; got != 0 {
+			t.Fatalf("ActiveConns = %d after unidled pipeline cap close, want 0", got)
+		}
+	})
+}

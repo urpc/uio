@@ -102,7 +102,7 @@ func runChunkStream(buf []byte, step, maxTrail int) (done bool, err error, decod
 	dec := &chunkStream{max: 1 << 30, maxTrail: maxTrail, trailer: &trailer}
 	for off := 0; off < len(buf); off += step {
 		fc.tail = buf[off:min(off+step, len(buf))]
-		dec.feed(fc, body)
+		_, _ = dec.feed(fc, body)
 		fc.flush()
 		if dec.done || dec.err != nil {
 			break

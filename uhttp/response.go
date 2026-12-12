@@ -369,6 +369,46 @@ func (w *responseWriter) resetAsync(buf []byte, window int) {
 func (w *responseWriter) Header() *Header { return &w.header }
 func (w *responseWriter) Status() int     { return w.status }
 
+// uncommittedEmpty reports whether the handler neither called WriteHeader nor
+// buffered any response body bytes yet.
+func (w *responseWriter) uncommittedEmpty() bool {
+	if w.wroteHeader || w.status != 0 || w.headPending || w.wrote > 0 {
+		return false
+	}
+	if w.autoCL && len(w.buf) > w.autoHeadEnd+autoCLGap {
+		return false
+	}
+	return true
+}
+
+// discardAutoCL drops an uncommitted autoCL buffer that has not been flushed to
+// the wire so finishRequest can emit a protocol/limit error response when the
+// streamed request body faulted before completion.
+func (w *responseWriter) discardAutoCL() {
+	w.releaseOwned()
+	w.autoCL = false
+	w.autoHeadEnd = 0
+	w.wroteHeader = false
+	w.headPending = false
+	w.status = 0
+	w.wrote = 0
+	w.buf = w.baseBuf[:0]
+}
+
+// discardPendingChunked drops a pending chunked head + coalesced chunks that
+// have not been flushed to the wire yet, also clearing any Transfer-Encoding
+// header ensureHeader added automatically.
+func (w *responseWriter) discardPendingChunked() {
+	w.releaseOwned()
+	w.header.Del("Transfer-Encoding")
+	w.chunked = false
+	w.wroteHeader = false
+	w.headPending = false
+	w.status = 0
+	w.wrote = 0
+	w.buf = w.baseBuf[:0]
+}
+
 func (w *responseWriter) WriteHeader(status int) {
 	if w.wroteHeader || w.status != 0 || w.hijacked {
 		return // the final status is already committed or connection was hijacked

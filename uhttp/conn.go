@@ -69,7 +69,7 @@ type httpConn struct {
 	workerActive atomic.Int32               // 1 while an async worker runs, 0 otherwise
 	asyncPhase   atomic.Uint32              // asyncIdle / asyncRunning / asyncNeedWake / asyncDone
 
-	// Cache line 1 (64..127): hot turn parse/dispatch + worker fields (58B).
+	// Cache line 1 (64..127): hot turn parse/dispatch + worker fields (62B).
 	pending     *asyncState // turn-owned pooled request state while accumulating head/body; nil when idle or dispatched
 	stream      *asyncState // non-nil only while a streaming-body async request (body != nil) is in flight
 	wdAt        atomic.Int64
@@ -83,6 +83,8 @@ type httpConn struct {
 	idle        atomic.Bool // keep-alive waiting (no request in flight)
 	closedFlag  atomic.Bool // set in onClose before waking/ending writeGate
 	retained    atomic.Bool // hijacked/tunneled: leave to GC rather than connPool
+	unidledReqs uint16      // consecutive requests dispatched without inbound ever draining to idle
+	aheadHeld   bool        // true after holdReadAhead paused socket reads until inbound fully drains
 
 	// Cache line 2 (128..191): read-only parse metadata set once on open (64B).
 	lim     limits
@@ -98,12 +100,16 @@ type httpConn struct {
 	asyncOutcome  atomic.Uint32             // outcomeKeepAlive / outcomeClose / outcomeHijack / outcomeLingerUnread
 	gate          atomic.Pointer[writeGate] // lazily allocated only when outbound hits backpressure
 	ahead         atomic.Pointer[readcontrol.Pause]
+	outPause      atomic.Pointer[readcontrol.Pause]
 	bodySince     int64 // unix nano of the turn that left a body incomplete (0: none)
+	outPaused     atomic.Bool // true while stateHead holds reads for outbound pipeline backpressure
+	outWatched    atomic.Bool // true once writecontrol.Watch is bound for layered outPause wakeups
 	wdMu          sync.Mutex
 	layered       bool        // true when conn wraps a layer stack (16 KiB TLS record coalescing)
 	useOwned      bool        // true only on plain stdio connections where WriteOwned avoids a copy
 	customWD      atomic.Bool // true while an active handler holds a custom SetWriteDeadline
 	poolKeyed     atomic.Bool // true while counted in srv.pool via AddKey
+	streamKeyed   atomic.Bool // true while counted in srv.streamPool via AddKey
 	gateWatched   atomic.Bool // true once writecontrol.Watch is bound for layered writeGate wakeups
 	peerEOF       atomic.Bool // latched on turn when StateReadEnded is observed (safe off-turn read)
 	registered    bool
@@ -139,6 +145,13 @@ func init() {
 // keeps: one that grew past it for a large head goes, so the pool does not
 // hold onto its peak.
 const maxPooledBuffer = 64 << 10
+
+// maxUnidledPipelineReqs caps consecutive pipelined requests served on one
+// keep-alive connection without its inbound stream ever draining to idle.
+// Bounded pipelining bursts drain inbound between bursts and reset unidledReqs;
+// an unpaced stream that never drains closes cleanly with Connection: close
+// (RFC 9112 §9.6) instead of filling megabytes of kernel TCP socket buffers.
+const maxUnidledPipelineReqs = 256
 
 func connKey(hc *httpConn) uint32 {
 	// Mix the heap address with a 64-bit golden-ratio multiplier so allocator
@@ -372,7 +385,12 @@ func (hc *httpConn) onRead() error {
 		total := hc.srv.stats.local().totalRequests.Add(n)
 		hc.turnReqs = 0
 		if (total-n)>>8 != total>>8 && hc.srv.pool != nil {
-			if hc.srv.pool.Rescue(int64(time.Since(rescueEpoch))) {
+			now := int64(time.Since(rescueEpoch))
+			rescued := hc.srv.pool.Rescue(now)
+			if sp := hc.srv.streamPool.Load(); sp != nil && sp.Rescue(now) {
+				rescued = true
+			}
+			if rescued {
 				runtime.Gosched()
 			}
 		}
@@ -392,9 +410,18 @@ func (hc *httpConn) onReadLoop() error {
 	for !hc.closed && !hc.lingering {
 		switch hc.state {
 		case stateHead:
+			if hc.holdOutboundBackpressure() {
+				return nil
+			}
 			if hc.pending == nil || len(hc.pending.head) == 0 {
 				chunk := hc.conn.PeekChunk()
 				if len(chunk) == 0 {
+					if hc.aheadHeld {
+						hc.aheadHeld = false
+					}
+					if hc.unidledReqs != 0 {
+						hc.unidledReqs = 0
+					}
 					if hc.peerReadEnded() {
 						hc.idle.Store(false)
 						hc.closed = true
@@ -821,12 +848,19 @@ func (hc *httpConn) armWriteDeadline() {
 }
 
 // holdReadAhead pauses input while a response is pending and the client has
-// pipelined more than a head's worth (maxHeaderBytes). Those bytes wait for the response; reading them all would let a
-// client hold MaxInboundBuffered per connection. done reports the response's
-// completion, checked again after the pause: a completion that came first has
-// already released it, and a paused turn runs no OnRead to finalize.
+// pipelined more than a head's worth (maxHeaderBytes), or more than 4 KiB once
+// the connection is already in sustained deep pipelining (>= maxPipelineBatch
+// un-drained requests). Those bytes wait for the response; pausing bounds
+// per-connection inbound buffer growth under high-concurrency pipeline bursts
+// without disturbing single-request large-header workloads. done reports the
+// response's completion, checked again after the pause: a completion that came
+// first has already released it, and a paused turn runs no OnRead to finalize.
 func (hc *httpConn) holdReadAhead(done func() bool) {
-	if hc.retained.Load() || hc.conn.InboundBuffered() <= hc.lim.maxHeaderBytes {
+	bound := hc.lim.maxHeaderBytes
+	if hc.unidledReqs >= maxPipelineBatch {
+		bound = min(4096, bound)
+	}
+	if hc.retained.Load() || hc.conn.InboundBuffered() <= bound {
 		return
 	}
 	p := hc.ahead.Load()
@@ -840,7 +874,23 @@ func (hc *httpConn) holdReadAhead(done func() bool) {
 	_ = p.Pause()
 	if done() || hc.retained.Load() {
 		_ = p.Resume()
+		return
 	}
+	hc.aheadHeld = true
+}
+
+// pauseReadAhead pauses inbound socket reads on the turn once a connection has
+// already committed to closing after the current finished request/batch.
+func (hc *httpConn) pauseReadAhead() {
+	if hc.retained.Load() {
+		return
+	}
+	p := hc.ahead.Load()
+	if p == nil {
+		p = readcontrol.NewPause(hc.conn)
+		hc.ahead.Store(p)
+	}
+	_ = p.Pause()
 }
 
 // releaseReadAhead lets input flow again once the response completes. It runs
@@ -848,6 +898,70 @@ func (hc *httpConn) holdReadAhead(done func() bool) {
 // finalizes is not held.
 func (hc *httpConn) releaseReadAhead() {
 	if p := hc.ahead.Load(); p != nil {
+		_ = p.Resume()
+	}
+}
+
+// holdOutboundBackpressure pauses inbound reads before parsing or dispatching a
+// new request on a keep-alive connection whose queued outbound responses
+// already reached gateWindow/2, so a pipelining peer that stops reading applies
+// TCP flow control on the event loop instead of parking executor workers in
+// writeGate.wait. The inline guard skips interface calls on ordinary idle or
+// drained keep-alive turns where neither pipelining nor a write deadline stands.
+func (hc *httpConn) holdOutboundBackpressure() bool {
+	if hc.unidledReqs == 0 && hc.wdAt.Load() == 0 {
+		return false
+	}
+	return hc.pauseOutboundBackpressure()
+}
+
+//go:noinline
+func (hc *httpConn) pauseOutboundBackpressure() bool {
+	if hc.retained.Load() {
+		return false
+	}
+	w := gateWindow(hc.srv.ev.MaxOutboundBuffered)
+	if w <= 0 || hc.conn.OutboundBuffered() <= w/2 {
+		return false
+	}
+	p := hc.outPause.Load()
+	if p == nil {
+		p = readcontrol.NewPause(hc.conn)
+		if !hc.outPause.CompareAndSwap(nil, p) {
+			p = hc.outPause.Load()
+		}
+	}
+	if hc.outPaused.CompareAndSwap(false, true) {
+		hc.srv.activeWriteWaiters.Add(1)
+	}
+	if hc.layered && hc.outWatched.CompareAndSwap(false, true) {
+		writecontrol.Watch(hc.conn, func(int) { hc.maybeReleaseOutboundBackpressure() })
+	}
+	_ = p.Pause()
+	hc.armWriteDeadline()
+	if hc.retained.Load() || hc.conn.OutboundBuffered() <= w/4 {
+		hc.releaseOutboundBackpressure()
+		return false
+	}
+	return true
+}
+
+func (hc *httpConn) maybeReleaseOutboundBackpressure() {
+	if !hc.outPaused.Load() {
+		return
+	}
+	w := gateWindow(hc.srv.ev.MaxOutboundBuffered)
+	if w > 0 && hc.conn.OutboundBuffered() > w/4 && !hc.retained.Load() {
+		return
+	}
+	hc.releaseOutboundBackpressure()
+}
+
+func (hc *httpConn) releaseOutboundBackpressure() {
+	if hc.outPaused.CompareAndSwap(true, false) {
+		hc.srv.activeWriteWaiters.Add(-1)
+	}
+	if p := hc.outPause.Load(); p != nil {
 		_ = p.Resume()
 	}
 }
@@ -1056,6 +1170,12 @@ func (hc *httpConn) awaitNext() {
 		// idle clock/wake update until the pipeline drains.
 		return
 	}
+	if hc.aheadHeld {
+		hc.aheadHeld = false
+	}
+	if hc.unidledReqs != 0 {
+		hc.unidledReqs = 0
+	}
 	if d := hc.srv.opts.idleTimeout(); d > 0 {
 		hc.lastActive.Store(nowNanoFor(d))
 	}
@@ -1106,7 +1226,7 @@ func (hc *httpConn) replyErrorBody(status int, body string) {
 
 const (
 	lingerTimeout       = 2 * time.Second
-	maxErrorLingerBytes = 256 << 10 // cap lingering drain after protocol/limit errors
+	maxErrorLingerBytes = 64 << 10 // cap lingering drain after protocol/limit errors
 )
 
 func (hc *httpConn) beginLinger(maxBytes int) {
@@ -1143,9 +1263,9 @@ func (hc *httpConn) drainInbound() {
 func (hc *httpConn) finishClose() {
 	hc.closed = true
 	hc.lingering = false
-	// Pause inbound reads while the graceful close drains any queued error
-	// reply, so a flooding peer cannot keep pumping bytes through native
-	// readRound or stdio readLoop before the socket closes.
+	// Pause inbound reads while the graceful close drains any queued reply,
+	// so an active peer cannot keep pumping bytes through native readRound or
+	// stdio readLoop while closeDraining waits for outbound bytes to retire.
 	_ = readcontrol.NewPause(hc.conn).Pause()
 	_ = hc.conn.Close()
 }
@@ -1241,17 +1361,17 @@ func (hc *httpConn) releasePoolKey() {
 	if hc.srv != nil && hc.srv.pool != nil && hc.poolKeyed.CompareAndSwap(true, false) {
 		hc.srv.pool.RemoveKey()
 	}
+	if hc.srv != nil && hc.streamKeyed.CompareAndSwap(true, false) {
+		if sp := hc.srv.streamPool.Load(); sp != nil {
+			sp.RemoveKey()
+		}
+	}
 }
 
-// detachForHandoff detaches hc from HTTP ownership before handing the raw
-// uio.Conn to another protocol driver (Hijack, SwitchProtocols, or CONNECT):
-// mark retained so recycle leaves hc to GC, flag hasDrivers for traffic-observer dispatch,
-// remove from Shutdown's HTTP registry, release the executor pool key, and
-// clear any sticky HTTP write deadline. Safe to call off-turn from a handler
-// goroutine (does not touch turn-only fields such as hc.closed).
 func (hc *httpConn) detachForHandoff() {
 	hc.retained.Store(true)
 	hc.releaseReadAhead()
+	hc.releaseOutboundBackpressure()
 	hc.srv.hasDrivers.Store(true)
 	hc.srv.registry.remove(hc)
 	hc.releasePoolKey()
@@ -1270,6 +1390,9 @@ func (hc *httpConn) handOver() {
 func (hc *httpConn) onClose() bool {
 	hc.closed = true
 	hc.closedFlag.Store(true)
+	if hc.outPaused.CompareAndSwap(true, false) {
+		hc.srv.activeWriteWaiters.Add(-1)
+	}
 	hc.releasePoolKey()
 	hc.releasePending()
 	if hc.turnReqs != 0 {

@@ -34,7 +34,15 @@ import (
 // avoids IOTask interface boxing and enables AddKey/RemoveKey shard scaling
 // under high concurrency (32k+ connections).
 var defaultPool = sync.OnceValue(func() *shardpool.Pool[*asyncState] {
-	return shardpool.New[*asyncState](runtime.GOMAXPROCS(0), 1024, (*asyncState).ShardKey, (*asyncState).run)
+	return shardpool.New[*asyncState](runtime.GOMAXPROCS(0), shardpool.DefaultCapacity, (*asyncState).ShardKey, (*asyncState).run)
+})
+
+// defaultStreamPool isolates handlers dispatched while a request body or
+// chunked trailer section is still arriving over the network, so thousands of
+// slow or stalled uploaders parked in streamBody.Read never starve ready
+// bodyless or inline-body requests on defaultPool.
+var defaultStreamPool = sync.OnceValue(func() *shardpool.Pool[*asyncState] {
+	return shardpool.New[*asyncState](runtime.GOMAXPROCS(0), shardpool.DefaultCapacity, (*asyncState).ShardKey, (*asyncState).run)
 })
 
 // Server is an HTTP/1.1 server built as a uio.Handler. Connection I/O and
@@ -43,9 +51,10 @@ var defaultPool = sync.OnceValue(func() *shardpool.Pool[*asyncState] {
 // Options is usable (no Handler answers 404).
 type Server struct {
 	opts                 Options
-	h                    Handler                         // resolved once: native handler, net/http adapter, or nil
-	exec                 uio.Executor                    // custom Options.Executor, or nil to use pool
-	pool                 *shardpool.Pool[*asyncState]    // defaultPool when opts.Executor == nil
+	h                    Handler                      // resolved once: native handler, net/http adapter, or nil
+	exec                 uio.Executor                                 // custom Options.Executor, or nil to use pool
+	pool                 *shardpool.Pool[*asyncState]                 // defaultPool when opts.Executor == nil
+	streamPool           atomic.Pointer[shardpool.Pool[*asyncState]]  // lazy defaultStreamPool when streaming/deep-pipeline runs
 	ev                   *uio.Events
 	hasDrivers           atomic.Bool  // true once any connection is hijacked/tunneled to a uio.Handler
 	activeWriteDeadlines atomic.Int64 // live httpConn write deadlines currently armed
@@ -246,6 +255,15 @@ func (s *Server) Stats() Stats { return s.stats.snapshot() }
 // NewServer. A net/http.Handler is converted with AdaptHandler.
 func (s *Server) handler() Handler { return s.h }
 
+func (s *Server) ensureStreamPool() *shardpool.Pool[*asyncState] {
+	if sp := s.streamPool.Load(); sp != nil {
+		return sp
+	}
+	sp := defaultStreamPool()
+	s.streamPool.Store(sp)
+	return sp
+}
+
 func resolveHandler(opts Options) Handler { return opts.Handler }
 
 func (s *Server) onOpen(c uio.Conn) {
@@ -357,6 +375,9 @@ func (s *Server) onBytesWritten(c uio.Conn, n int) {
 	case *httpConn:
 		if g := v.gate.Load(); g != nil {
 			g.signal()
+		}
+		if v.outPaused.Load() {
+			v.maybeReleaseOutboundBackpressure()
 		}
 		if c.OutboundBuffered() > 0 {
 			v.noteWriteProgress()
