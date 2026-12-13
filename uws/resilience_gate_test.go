@@ -379,41 +379,76 @@ func TestResilienceControlPingFloodAndPongBackpressure(t *testing.T) {
 			t.Fatalf("write pings: %v", err)
 		}
 
-		// 2. Drain queued Pongs until the outbound queue settles and
-		// maybeResumePongBackpressure releases the internal Pong read pause.
-		for {
-			_ = c.SetReadDeadline(time.Now().Add(40 * time.Millisecond))
-			op, _, _, err := readServerFrame(br)
-			if err != nil {
-				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					break
-				}
-				t.Fatalf("drain pongs: %v", err)
-			}
-			if op == 0x08 {
-				t.Fatal("unexpected Close frame while draining Pongs under backpressure")
-			}
+		// 2. Wait for at least one Pong so Wave 1 has started draining, then
+		// drain remaining Pongs and probe with "recovered" until any resumed
+		// Wave 2 Pong batch has cleared the 512 B outbound window and the server
+		// echoes "recovered". If statePongPaused were ever left stuck, inbound
+		// reads would remain paused and the 3s deadline would fail deterministically.
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		firstOp, _, _, err := readServerFrame(br)
+		if err != nil {
+			t.Fatalf("read first pong: %v", err)
+		}
+		if firstOp == 0x08 {
+			t.Fatal("unexpected Close frame while draining Pongs under backpressure")
 		}
 
-		// 3. Now send an application message and verify reads resumed cleanly.
-		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
-		if _, err := c.Write(buildMaskedFrame(0x81, []byte("recovered"))); err != nil {
-			t.Fatalf("write recovered text: %v", err)
-		}
-		for {
-			op, _, payload, err := readServerFrame(br)
-			if err != nil {
-				t.Fatalf("read after draining pongs: %v", err)
-			}
-			if op == 0x01 {
-				if string(payload) != "recovered" {
-					t.Fatalf("echo = %q, want recovered", payload)
+		recoverFrame := buildMaskedFrame(0x81, []byte("recovered"))
+		overallDeadline := time.Now().Add(3 * time.Second)
+		recovered := false
+		for !recovered && time.Now().Before(overallDeadline) {
+			// Drain any immediately queued Pongs before sending/re-sending the probe.
+			for {
+				_ = c.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+				op, _, payload, rerr := readServerFrame(br)
+				if rerr != nil {
+					if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+						break
+					}
+					t.Fatalf("drain pongs: %v", rerr)
 				}
+				if op == 0x08 {
+					t.Fatal("unexpected Close frame while draining Pongs under backpressure")
+				}
+				if op == 0x01 && string(payload) == "recovered" {
+					recovered = true
+					break
+				}
+			}
+			if recovered {
 				break
 			}
-			if op == 0x08 {
-				t.Fatal("unexpected Close frame while recovering from Pong backpressure")
+			_ = c.SetWriteDeadline(overallDeadline)
+			if _, werr := c.Write(recoverFrame); werr != nil {
+				t.Fatalf("write recovered text: %v", werr)
 			}
+			waitUntil := time.Now().Add(100 * time.Millisecond)
+			if waitUntil.After(overallDeadline) {
+				waitUntil = overallDeadline
+			}
+			for {
+				_ = c.SetReadDeadline(waitUntil)
+				op, _, payload, rerr := readServerFrame(br)
+				if rerr != nil {
+					if ne, ok := rerr.(net.Error); ok && ne.Timeout() && time.Now().Before(overallDeadline) {
+						break // Wave 2 Pongs may have filled 510/512 B during OnMessage; retry probe
+					}
+					t.Fatalf("read after draining pongs: %v", rerr)
+				}
+				if op == 0x01 {
+					if string(payload) != "recovered" {
+						t.Fatalf("echo = %q, want recovered", payload)
+					}
+					recovered = true
+					break
+				}
+				if op == 0x08 {
+					t.Fatal("unexpected Close frame while recovering from Pong backpressure")
+				}
+			}
+		}
+		if !recovered {
+			t.Fatal("timed out waiting for connection to recover from Pong backpressure")
 		}
 	})
 }
