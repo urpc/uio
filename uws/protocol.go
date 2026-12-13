@@ -631,7 +631,7 @@ func (c *Conn) consumeShortFrames(data []byte) (int, bool, error) {
 			return pos, true, frame.ErrInvalidUTF8
 		}
 		if st&stateClosing == 0 && handler != nil {
-			if c.metadata.Load() != nil {
+			if st&stateControlActive != 0 {
 				c.clearControlBurst()
 			}
 			// frame.Text == 1 == TextMessage and frame.Binary == 2 == BinaryMessage.
