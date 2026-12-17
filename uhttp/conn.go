@@ -351,7 +351,11 @@ func (hc *httpConn) scheduleWake() {
 // armLingerWake bounds the drain after an error reply; the lingering state is
 // ended only by the timer or the peer's close.
 func (hc *httpConn) armLingerWake() {
-	due := monoNowNano() + int64(lingerTimeout)
+	hc.armLingerWakeFor(lingerTimeout)
+}
+
+func (hc *httpConn) armLingerWakeFor(d time.Duration) {
+	due := monoNowNano() + int64(d)
 	hc.wakeArmedDue.Store(due)
 	_ = hc.conn.SetWakeDeadline(monoDeadlineTime(due))
 }
@@ -1225,11 +1229,17 @@ func (hc *httpConn) replyErrorBody(status int, body string) {
 }
 
 const (
-	lingerTimeout       = 2 * time.Second
-	maxErrorLingerBytes = 64 << 10 // cap lingering drain after protocol/limit errors
+	lingerTimeout          = 2 * time.Second
+	pipelineLingerTimeout  = 250 * time.Millisecond
+	maxErrorLingerBytes    = 64 << 10  // cap lingering drain after protocol/limit errors
+	maxPipelineLingerBytes = 256 << 10 // drain unpaced pipeline tail so peer reads Connection: close cleanly
 )
 
 func (hc *httpConn) beginLinger(maxBytes int) {
+	hc.beginLingerFor(maxBytes, lingerTimeout)
+}
+
+func (hc *httpConn) beginLingerFor(maxBytes int, timeout time.Duration) {
 	_ = hc.conn.CloseWrite()
 	hc.lingering = true
 	hc.lingerDrained = 0
@@ -1238,7 +1248,7 @@ func (hc *httpConn) beginLinger(maxBytes int) {
 	if hc.conn.State()&uio.StateReadEnded != 0 || (hc.lingerLimit > 0 && hc.lingerDrained >= hc.lingerLimit) {
 		hc.finishClose()
 	} else {
-		hc.armLingerWake()
+		hc.armLingerWakeFor(timeout)
 	}
 }
 

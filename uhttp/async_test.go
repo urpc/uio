@@ -1206,7 +1206,15 @@ func TestAsyncChunkedTooLarge(t *testing.T) {
 	addr := startServer(t, h, Options{Executor: testExec, MaxBodyBytes: 100 << 10})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
-	writeChunkedBody(c, 1<<20)
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		writeChunkedBody(c, 1<<20)
+	}()
+	defer func() {
+		_ = c.Close()
+		<-writeDone
+	}()
 	resp := readResp(t, br, "POST")
 	io.ReadAll(resp.Body)
 	if resp.StatusCode != StatusContentTooLarge {
@@ -1311,7 +1319,15 @@ func TestAsyncChunkedUnreadBodyCloses(t *testing.T) {
 	addr := startServer(t, h, Options{Executor: testExec})
 	c, br := dial(t, addr)
 	fmt.Fprintf(c, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
-	writeChunkedBody(c, 1<<20)
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		writeChunkedBody(c, 1<<20)
+	}()
+	defer func() {
+		_ = c.Close()
+		<-writeDone
+	}()
 	resp := readResp(t, br, "POST")
 	io.ReadAll(resp.Body)
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))

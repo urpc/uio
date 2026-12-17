@@ -45,6 +45,7 @@ const (
 	outcomeHijack
 	outcomeLingerUnread
 	outcomeLingerFailed
+	outcomeLingerPipeline
 )
 
 const (
@@ -157,8 +158,8 @@ type asyncState struct {
 	finished     bool // body fully produced (or no/inline body)
 	held            bool // the turn paused reads for a full window; the handler is behind, not the client
 	failed          bool // the body will not arrive whole (timeout, oversize, bad framing); reads held
-	deferred        bool // handler called Defer(w) on this request
-	closeAfterBatch bool // mark final request in runBatch Close=true (unidled pipeline cap)
+	deferred       bool // handler called Defer(w) on this request
+	pipelineCapped bool // unidled pipeline cap reached: close final request via Connection: close + linger
 	consumed     atomic.Bool
 	head         []byte // pooled head accumulation buffer
 	respBuf      []byte // pooled response serialization buffer
@@ -241,7 +242,7 @@ func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
 		a.batchCount = 0
 		a.batchServed = 0
 		a.deferred = false
-		a.closeAfterBatch = false
+		a.pipelineCapped = false
 		a.deferAB = nil
 		a.handler = nil
 		a.req.Body = nil
@@ -306,7 +307,7 @@ func (a *asyncState) recycleToPool() {
 	a.body = nil
 	a.ab = asyncBody{}
 	a.deferred = false
-	a.closeAfterBatch = false
+	a.pipelineCapped = false
 	a.deferAB = nil
 	if len(a.deferHooks) > 0 {
 		clear(a.deferHooks)
@@ -813,6 +814,12 @@ func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 		outcome = outcomeLingerFailed
 	case req.hasBody() && !a.consumed.Load():
 		outcome = outcomeLingerUnread
+	case !a.broken && a.pipelineCapped && !hc.srv.shuttingDown.Load() && !hc.closedFlag.Load():
+		// Unpaced pipeline stream still has unread pipelined bytes buffered in
+		// the peer/kernel socket. Half-close and linger-drain so the final
+		// Connection: close response is not wiped by a TCP RST on close (notably
+		// on Windows when closing a socket with unread inbound data).
+		outcome = outcomeLingerPipeline
 	case a.broken || req.Close || hc.srv.shuttingDown.Load() || hc.peerEOF.Load():
 		outcome = outcomeClose
 	}
@@ -892,7 +899,7 @@ func (a *asyncState) runBatch(hc *httpConn, finished *bool) {
 			_, _, _ = tryParseHead(raw, req, hc.lim)
 			req.head = raw
 		}
-		if i == count-1 && a.closeAfterBatch {
+		if i == count-1 && a.pipelineCapped {
 			req.Close = true
 		}
 		req.Body = noBody
@@ -922,7 +929,11 @@ func (a *asyncState) runBatch(hc *httpConn, finished *bool) {
 			break
 		}
 		if a.broken || req.Close || hc.srv.shuttingDown.Load() || hc.closedFlag.Load() {
-			outcome = outcomeClose
+			if !a.broken && a.pipelineCapped && !hc.srv.shuttingDown.Load() && !hc.closedFlag.Load() {
+				outcome = outcomeLingerPipeline
+			} else {
+				outcome = outcomeClose
+			}
 			break
 		}
 	}
@@ -1001,7 +1012,7 @@ func (hc *httpConn) dispatchAsync() error {
 	a.body = nil
 	a.ab = asyncBody{}
 	a.deferred = false
-	a.closeAfterBatch = false
+	a.pipelineCapped = false
 	a.deferAB = nil
 	if len(a.deferHooks) > 0 {
 		clear(a.deferHooks)
@@ -1148,9 +1159,8 @@ func (hc *httpConn) dispatchAsync() error {
 				hc.unidledReqs += nReqs
 			}
 			if (hc.unidledReqs >= maxUnidledPipelineReqs && inb > 0) || hc.unidledReqs > maxUnidledPipelineReqs {
-				if a.batchCount > 1 {
-					a.closeAfterBatch = true
-				} else {
+				a.pipelineCapped = true
+				if a.batchCount <= 1 {
 					req.Close = true
 				}
 				hc.pauseReadAhead()
@@ -1400,6 +1410,14 @@ func (hc *httpConn) finalizeAsync() error {
 		// then linger-drain inbound until the peer closes, like replyError.
 		hc.dropWriteDeadline()
 		hc.beginLinger(0)
+		return nil
+	case outcomeLingerPipeline:
+		// Unpaced pipeline stream capped via Connection: close: half-close so
+		// all queued responses + FIN reach the peer, drain bounded unread
+		// pipelined bytes so closing the socket does not emit a TCP RST, and
+		// reap quickly if the peer leaves the connection open.
+		hc.dropWriteDeadline()
+		hc.beginLingerFor(maxPipelineLingerBytes, pipelineLingerTimeout)
 		return nil
 	case outcomeClose:
 		hc.finishClose()
