@@ -44,8 +44,7 @@ const (
 	outcomeClose
 	outcomeHijack
 	outcomeLingerUnread
-	outcomeLingerFailed
-	outcomeLingerPipeline
+	outcomeLingerHalfClose
 )
 
 const (
@@ -633,6 +632,11 @@ func (a *asyncState) completeSlow(hc *httpConn, outcome uint32, finished *bool) 
 	// directly to skip an extra Wake turn before teardown.
 	conn := hc.conn
 	body := a.body
+	halfClose := outcome == outcomeLingerHalfClose
+	if halfClose && (hc.peerEOF.Load() || conn.State()&uio.StateReadEnded != 0) {
+		halfClose = false
+		outcome = outcomeClose
+	}
 	directClose := outcome == outcomeClose
 	if body == nil {
 		switch outcome {
@@ -644,8 +648,40 @@ func (a *asyncState) completeSlow(hc *httpConn, outcome uint32, finished *bool) 
 			a.recycleToPool()
 		}
 	}
+	if halfClose {
+		// Paused-read half-close: keep inbound reads paused, queue TCP FIN
+		// right after the final reply, and let onTimer close the socket after
+		// halfCloseLingerTimeout. That lets well-behaved peers read the final
+		// reply + EOF without triggering TCP RST on unread inbound bytes,
+		// while spending zero read syscalls or extra Wake turns on flooders.
+		if body != nil {
+			body.releaseForClose()
+		} else if p := hc.ahead.Load(); p != nil {
+			_ = p.Pause()
+		} else {
+			_ = readcontrol.NewPause(conn).Pause()
+		}
+		if err := conn.CloseWrite(); err != nil {
+			halfClose = false
+			directClose = true
+			outcome = outcomeClose
+		} else {
+			due := monoNowNano() + int64(halfCloseLingerTimeout)
+			hc.wakeArmedDue.Store(due)
+			if err := conn.SetWakeDeadline(monoDeadlineTime(due)); err != nil {
+				halfClose = false
+				directClose = true
+				outcome = outcomeClose
+			}
+		}
+	}
 	hc.asyncOutcome.Store(outcome)
 	hc.asyncPhase.Store(asyncDone)
+	if halfClose {
+		*finished = true
+		hc.workerActive.Add(-1)
+		return
+	}
 	if body != nil {
 		if directClose {
 			body.releaseForClose()
@@ -811,15 +847,15 @@ func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 	case abortedMidChunk:
 		outcome = outcomeClose
 	case streamBodyErr != nil && req.hasBody() && !a.consumed.Load():
-		outcome = outcomeLingerFailed
+		outcome = outcomeLingerHalfClose
 	case req.hasBody() && !a.consumed.Load():
 		outcome = outcomeLingerUnread
 	case !a.broken && a.pipelineCapped && !hc.srv.shuttingDown.Load() && !hc.closedFlag.Load():
 		// Unpaced pipeline stream still has unread pipelined bytes buffered in
-		// the peer/kernel socket. Half-close and linger-drain so the final
-		// Connection: close response is not wiped by a TCP RST on close (notably
-		// on Windows when closing a socket with unread inbound data).
-		outcome = outcomeLingerPipeline
+		// the peer/kernel socket. Half-close with reads paused so the final
+		// Connection: close response + FIN reach the peer without a TCP RST
+		// and without draining flood traffic.
+		outcome = outcomeLingerHalfClose
 	case a.broken || req.Close || hc.srv.shuttingDown.Load() || hc.peerEOF.Load():
 		outcome = outcomeClose
 	}
@@ -930,7 +966,7 @@ func (a *asyncState) runBatch(hc *httpConn, finished *bool) {
 		}
 		if a.broken || req.Close || hc.srv.shuttingDown.Load() || hc.closedFlag.Load() {
 			if !a.broken && a.pipelineCapped && !hc.srv.shuttingDown.Load() && !hc.closedFlag.Load() {
-				outcome = outcomeLingerPipeline
+				outcome = outcomeLingerHalfClose
 			} else {
 				outcome = outcomeClose
 			}
@@ -1068,6 +1104,9 @@ func (hc *httpConn) dispatchAsync() error {
 					a.failed = true
 					a.body.fail(a.dec.err)
 					if !hc.retained.Load() {
+						if n := hc.conn.InboundBuffered(); n > 0 {
+							_, _ = hc.conn.Discard(n)
+						}
 						a.body.holdFailed()
 					}
 				case a.dec.done:
@@ -1164,6 +1203,15 @@ func (hc *httpConn) dispatchAsync() error {
 					req.Close = true
 				}
 				hc.pauseReadAhead()
+				if inb > 0 && req.Method != MethodConnect && !req.Upgrade {
+					_, _ = hc.conn.Discard(inb)
+				}
+			} else if inb > hc.readAheadBound() {
+				// Keep reads paused before this turn returns (notably on an
+				// ioEventResume turn) so already-buffered pipelined requests
+				// drain without triggering an extra socket readRound per batch.
+				hc.pauseReadAhead()
+				hc.aheadHeld = true
 			}
 		}
 	} else {
@@ -1346,8 +1394,13 @@ func (hc *httpConn) failBody(err error) {
 	}
 	a.failed = true
 	a.body.fail(err)
-	if !hc.retained.Load() && !hc.asyncFinished() {
-		a.body.holdFailed()
+	if !hc.retained.Load() {
+		if n := hc.conn.InboundBuffered(); n > 0 {
+			_, _ = hc.conn.Discard(n)
+		}
+		if !hc.asyncFinished() {
+			a.body.holdFailed()
+		}
 	}
 }
 
@@ -1396,14 +1449,6 @@ func (hc *httpConn) finalizeAsync() error {
 		hc.closed = true
 		_ = hc.conn.Wake() // drain bytes buffered after the handoff
 		return nil
-	case outcomeLingerFailed:
-		// A faulted request body (oversize, malformed chunked, or timed out):
-		// half-close so the error response reaches the client, and cap the
-		// inbound drain to maxErrorLingerBytes like replyError so a flooding
-		// peer cannot keep the server draining for lingerTimeout.
-		hc.dropWriteDeadline()
-		hc.beginLinger(maxErrorLingerBytes)
-		return nil
 	case outcomeLingerUnread:
 		// An unread request body must not be left to be parsed as the next
 		// request (request smuggling). Half-close so the response is delivered,
@@ -1411,13 +1456,11 @@ func (hc *httpConn) finalizeAsync() error {
 		hc.dropWriteDeadline()
 		hc.beginLinger(0)
 		return nil
-	case outcomeLingerPipeline:
-		// Unpaced pipeline stream capped via Connection: close: half-close so
-		// all queued responses + FIN reach the peer, drain bounded unread
-		// pipelined bytes so closing the socket does not emit a TCP RST, and
-		// reap quickly if the peer leaves the connection open.
+	case outcomeLingerHalfClose:
+		// Paused-read half-close window expired on onTimer: close the socket
+		// now that the final reply + FIN have had time to reach the peer.
 		hc.dropWriteDeadline()
-		hc.beginLingerFor(maxPipelineLingerBytes, pipelineLingerTimeout)
+		hc.finishClose()
 		return nil
 	case outcomeClose:
 		hc.finishClose()

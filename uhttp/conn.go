@@ -351,11 +351,7 @@ func (hc *httpConn) scheduleWake() {
 // armLingerWake bounds the drain after an error reply; the lingering state is
 // ended only by the timer or the peer's close.
 func (hc *httpConn) armLingerWake() {
-	hc.armLingerWakeFor(lingerTimeout)
-}
-
-func (hc *httpConn) armLingerWakeFor(d time.Duration) {
-	due := monoNowNano() + int64(d)
+	due := monoNowNano() + int64(lingerTimeout)
 	hc.wakeArmedDue.Store(due)
 	_ = hc.conn.SetWakeDeadline(monoDeadlineTime(due))
 }
@@ -851,20 +847,27 @@ func (hc *httpConn) armWriteDeadline() {
 	hc.wdMu.Unlock()
 }
 
-// holdReadAhead pauses input while a response is pending and the client has
-// pipelined more than a head's worth (maxHeaderBytes), or more than 4 KiB once
-// the connection is already in sustained deep pipelining (>= maxPipelineBatch
-// un-drained requests). Those bytes wait for the response; pausing bounds
-// per-connection inbound buffer growth under high-concurrency pipeline bursts
-// without disturbing single-request large-header workloads. done reports the
-// response's completion, checked again after the pause: a completion that came
-// first has already released it, and a paused turn runs no OnRead to finalize.
-func (hc *httpConn) holdReadAhead(done func() bool) {
+// readAheadBound returns the inbound buffer threshold past which reads pause
+// while an async response is in flight: MaxHeaderBytes for ordinary requests,
+// tightened to 4 KiB once sustained pipelining (>= maxPipelineBatch un-drained
+// requests) is active.
+func (hc *httpConn) readAheadBound() int {
 	bound := hc.lim.maxHeaderBytes
 	if hc.unidledReqs >= maxPipelineBatch {
 		bound = min(4096, bound)
 	}
-	if hc.retained.Load() || hc.conn.InboundBuffered() <= bound {
+	return bound
+}
+
+// holdReadAhead pauses input while a response is pending and the client has
+// pipelined more than readAheadBound bytes. Those bytes wait for the response;
+// pausing bounds per-connection inbound buffer growth under high-concurrency
+// pipeline bursts without disturbing single-request large-header workloads.
+// done reports the response's completion, checked again after the pause: a
+// completion that came first has already released it, and a paused turn runs
+// no OnRead to finalize.
+func (hc *httpConn) holdReadAhead(done func() bool) {
+	if hc.retained.Load() || hc.conn.InboundBuffered() <= hc.readAheadBound() {
 		return
 	}
 	p := hc.ahead.Load()
@@ -1230,16 +1233,11 @@ func (hc *httpConn) replyErrorBody(status int, body string) {
 
 const (
 	lingerTimeout          = 2 * time.Second
-	pipelineLingerTimeout  = 250 * time.Millisecond
-	maxErrorLingerBytes    = 64 << 10  // cap lingering drain after protocol/limit errors
-	maxPipelineLingerBytes = 256 << 10 // drain unpaced pipeline tail so peer reads Connection: close cleanly
+	halfCloseLingerTimeout = 50 * time.Millisecond // pause-read half-close window so peer reads final reply + FIN without RST
+	maxErrorLingerBytes    = 64 << 10              // cap lingering drain after protocol/limit errors
 )
 
 func (hc *httpConn) beginLinger(maxBytes int) {
-	hc.beginLingerFor(maxBytes, lingerTimeout)
-}
-
-func (hc *httpConn) beginLingerFor(maxBytes int, timeout time.Duration) {
 	_ = hc.conn.CloseWrite()
 	hc.lingering = true
 	hc.lingerDrained = 0
@@ -1248,7 +1246,7 @@ func (hc *httpConn) beginLingerFor(maxBytes int, timeout time.Duration) {
 	if hc.conn.State()&uio.StateReadEnded != 0 || (hc.lingerLimit > 0 && hc.lingerDrained >= hc.lingerLimit) {
 		hc.finishClose()
 	} else {
-		hc.armLingerWakeFor(timeout)
+		hc.armLingerWake()
 	}
 }
 
@@ -1286,7 +1284,7 @@ func (hc *httpConn) finishClose() {
 // placeholder fired while the connection stayed busy, and the timer re-arms
 // for the true deadline.
 func (hc *httpConn) onTimer() error {
-	hc.wakeArmedDue.Store(0)
+	prevDue := hc.wakeArmedDue.Swap(0)
 	if hc.closed || hc.retained.Load() {
 		return nil
 	}
@@ -1295,6 +1293,14 @@ func (hc *httpConn) onTimer() error {
 		return nil
 	}
 	if hc.state == stateAsync && hc.asyncFinished() {
+		if hc.asyncPhase.Load() == asyncDone && hc.asyncOutcome.Load() == outcomeLingerHalfClose && prevDue != 0 && monoNowNano() < prevDue {
+			// An earlier idle/header/body timer fired right as the worker
+			// entered paused half-close: re-arm for the true half-close
+			// deadline instead of closing early and risking TCP RST.
+			hc.wakeArmedDue.Store(prevDue)
+			_ = hc.conn.SetWakeDeadline(monoDeadlineTime(prevDue))
+			return nil
+		}
 		// An idle async request skipped Wake() on completion; finalize it here
 		// before evaluating IdleTimeout against hc.lastActive.
 		if err := hc.finalizeAsync(); err != nil || hc.closed || hc.lingering {
