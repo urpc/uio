@@ -531,7 +531,15 @@ func (c *Conn) countFrame() error {
 // across every handler.OnMessage call.
 func (c *Conn) consumeFrames(data []byte) (int, error) {
 	if c.parser == nil && c.assembler == nil && c.heartbeat == nil && c.config != nil && c.config.shortFramesMax >= 0 {
+		prevFrames := c.readFrames
 		consumed, done, err := c.consumeShortFrames(data)
+		// consumeShortFrames only delivers short data frames and never handles
+		// Ping/Pong, so clearing any active control-burst state once per batch
+		// is equivalent to checking on every frame while keeping the tight loop
+		// branch-free.
+		if c.readFrames > prevFrames && c.state.Load()&(stateControlActive|stateClosing) == stateControlActive {
+			c.clearControlBurst()
+		}
 		if done || err != nil {
 			return consumed, err
 		}
@@ -631,9 +639,6 @@ func (c *Conn) consumeShortFrames(data []byte) (int, bool, error) {
 			return pos, true, frame.ErrInvalidUTF8
 		}
 		if st&stateClosing == 0 && handler != nil {
-			if st&stateControlActive != 0 {
-				c.clearControlBurst()
-			}
 			// frame.Text == 1 == TextMessage and frame.Binary == 2 == BinaryMessage.
 			handler.OnMessage(c, Message{typ: MessageType(op), payload: payload})
 		}
