@@ -32,10 +32,12 @@ const (
 	sharedViewPool
 )
 
-// Ordinary copied payloads stay bounded at 64 KiB. Explicit owned buffers and
-// large gathered blocks up to 16 MiB use 1/8-octave sub-classes above 64 KiB so
-// power-of-two payloads plus small protocol headers (e.g. 1 MiB + 14 B or
-// 4 MiB + 11 B) round up by at most 12.5% instead of doubling to 2 MiB / 8 MiB.
+// Payloads up to 64 KiB use the power-of-two bufferPool (with per-P caches up
+// to 16 KiB). Explicit owned buffers, large copied blocks, and cloned outbound
+// payloads in (64 KiB, 16 MiB] share 1/8-octave page-aligned sub-classes so
+// power-of-two payloads plus small protocol headers (e.g. 128 KiB + 4 B or
+// 1 MiB + 14 B) round up by at most 12.5% instead of doubling and are reused
+// across off-loop Write/Writev as well as on-loop paths.
 const (
 	maxCopiedBlock = 64 << 10 // 2^16
 	maxOwnedBlock  = 16 << 20 // 2^24
@@ -136,14 +138,14 @@ func putBuffer(buffer *Buffer) {
 // owns the returned buffer until it is appended to a CompositeBuffer or
 // released with ReleaseBuffer.
 func CloneBuffer(p []byte) *Buffer {
-	buffer := getBuffer(len(p))
+	buffer := getBlock(len(p))
 	_, _ = buffer.Write(p)
 	return buffer
 }
 
 // CloneBuffers returns one owned buffer containing one copy of every segment.
 func CloneBuffers(vec [][]byte, size int) *Buffer {
-	buffer := getBuffer(size)
+	buffer := getBlock(size)
 	for _, segment := range vec {
 		_, _ = buffer.Write(segment)
 	}
@@ -153,7 +155,7 @@ func CloneBuffers(vec [][]byte, size int) *Buffer {
 // CloneBuffersFrom copies size bytes from vec after skipping the first skip
 // bytes into one owned buffer.
 func CloneBuffersFrom(vec [][]byte, skip, size int) *Buffer {
-	buffer := getBuffer(size)
+	buffer := getBlock(size)
 	for _, segment := range vec {
 		if skip >= len(segment) {
 			skip -= len(segment)

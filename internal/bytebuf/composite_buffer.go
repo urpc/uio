@@ -106,7 +106,7 @@ func (b *CompositeBuffer) Write(p []byte) (n int, err error) {
 	}
 
 	if sz := len(p); sz > 0 {
-		buffer := getBuffer(sz)
+		buffer := getBlock(sz)
 		wn, _ := buffer.Write(p)
 		n += wn
 		b.bufList = append(b.bufList, buffer)
@@ -333,7 +333,7 @@ func (b *CompositeBuffer) WriteString(s string) (n int, err error) {
 	}
 
 	if sz := len(s); sz > 0 {
-		buffer := getBuffer(sz)
+		buffer := getBlock(sz)
 		wn, _ := buffer.WriteString(s)
 		n += wn
 		b.bufList = append(b.bufList, buffer)

@@ -50,3 +50,38 @@ func TestStdDrainOutboundAllocatesNothing(t *testing.T) {
 		t.Fatalf("drain allocations = %v, want 0", allocations)
 	}
 }
+
+func TestStdLargeWritevReusesAllocation(t *testing.T) {
+	conn := &fdConn{commonConn: commonConn{entry: (&Events{MaxOutboundBuffered: -1}).plainEntry()}, writeSig: make(chan struct{}, 1)}
+	hdr := []byte{0x81, 0x7E, 0x00, 0x00}
+	payload := make([]byte, 128<<10)
+	vec := [][]byte{hdr, payload}
+	writev := func() {
+		if _, err := conn.Writev(vec); err != nil {
+			panic(err)
+		}
+		conn.outbound.Reset()
+		select {
+		case <-conn.writeSig:
+		default:
+		}
+	}
+	writev()
+	if allocations := testing.AllocsPerRun(200, writev); allocations != 0 {
+		t.Fatalf("std large Writev allocations = %v, want 0", allocations)
+	}
+	write := func() {
+		if _, err := conn.Write(payload); err != nil {
+			panic(err)
+		}
+		conn.outbound.Reset()
+		select {
+		case <-conn.writeSig:
+		default:
+		}
+	}
+	write()
+	if allocations := testing.AllocsPerRun(200, write); allocations != 0 {
+		t.Fatalf("std large Write allocations = %v, want 0", allocations)
+	}
+}
