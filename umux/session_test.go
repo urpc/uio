@@ -330,7 +330,18 @@ func TestBridgePairRejectsClosedStream(t *testing.T) {
 	t.Cleanup(func() {
 		_ = cli.Close(nil)
 	})
+	ready := make(chan struct{})
+	var readyOnce sync.Once
+	release := func() { readyOnce.Do(func() { close(ready) }) }
+	defer release()
 	br := &ubridge.Bridge{Dial: func(ctx context.Context, _ uio.Conn, _ ubridge.DialFunc) (uio.Conn, error) {
+		// Wait until net.Dial returns on the client leg so ubridge's immediate
+		// SO_LINGER=0 reset cannot race with macOS loopback connect().
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		st, err := sess.Open(ctx)
 		if err != nil {
 			return nil, err
@@ -341,6 +352,7 @@ func TestBridgePairRejectsClosedStream(t *testing.T) {
 	ev := br.Events()
 	serveWait(ev)
 	t.Cleanup(func() {
+		release()
 		_ = ev.Close(nil)
 	})
 	userLn, err := ev.Listen("tcp://127.0.0.1:0")
@@ -352,6 +364,7 @@ func TestBridgePairRejectsClosedStream(t *testing.T) {
 		t.Fatalf("dial user: %v", err)
 	}
 	defer conn.Close()
+	release()
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	start := time.Now()
 	_, err = conn.Read(make([]byte, 1))
