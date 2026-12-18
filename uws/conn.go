@@ -121,7 +121,8 @@ func (c *Conn) ensureCloseWatch() {
 func (c *Conn) initFastSend() {
 	cfg := c.config
 	if cfg == nil || cfg.client || c.heartbeat != nil || c.compression != nil ||
-		cfg.shortSendLimit < 125 || cfg.writeBufferedThreshold <= 127 || cfg.maxOutbound > 0 {
+		cfg.shortSendLimit < 125 || cfg.writeBufferedThreshold <= 127 ||
+		c.state.Load()&stateEnforceOutbound != 0 {
 		return
 	}
 	if _, asLayer := c.handler.(layerSink); asLayer {

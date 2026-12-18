@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -526,4 +527,186 @@ func TestResilienceGiantFrameAndDeflateBombClose1009(t *testing.T) {
 			t.Fatalf("OnMessage invoked %d times on deflate bomb", delivered.Load())
 		}
 	})
+}
+
+// TestResilienceFastSendMaxOutboundBackpressureAndRecovery verifies that a
+// standalone server with MaxOutboundBuffered set (taking the fast-send
+// turn-borrowed batch path) still enforces the outbound cap strictly under
+// pipelined slow-reader load: Send returns ErrBackpressure without exceeding
+// MaxOutboundBuffered or aborting the connection, and normal echoing resumes
+// once the peer drains the socket.
+func TestResilienceFastSendMaxOutboundBackpressureAndRecovery(t *testing.T) {
+	const maxOutbound = 16 << 10
+	var (
+		backpressured atomic.Int64
+		unexpectedErr atomic.Value
+		maxObserved   atomic.Int64
+		closed        atomic.Bool
+	)
+	_, addr := startResilienceWSServer(t, uws.Options{
+		ReadBufferSize:      4 << 10,
+		MaxFramePayload:     64 << 10,
+		MaxMessageSize:      64 << 10,
+		MaxOutboundBuffered: maxOutbound,
+		Handler: resilienceWSHandler{
+			onMessage: func(c *uws.Conn, m uws.Message) {
+				err := c.Send(m.Type(), m.Bytes())
+				if buf := int64(c.OutboundBuffered()); buf > maxObserved.Load() {
+					maxObserved.Store(buf)
+				}
+				if err != nil {
+					if errors.Is(err, uws.ErrBackpressure) {
+						backpressured.Add(1)
+					} else {
+						unexpectedErr.CompareAndSwap(nil, err)
+					}
+				}
+			},
+			onClose: func(*uws.Conn, uws.CloseEvent) {
+				closed.Store(true)
+			},
+		},
+	})
+
+	c, br := dialRawUpgradedWS(t, addr, false)
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+
+	// Phase 1: 32 pipelined short frames fit cleanly and echo in order.
+	var batch bytes.Buffer
+	for i := range 32 {
+		batch.Write(buildMaskedFrame(0x81, []byte(fmt.Sprintf("pipe-%02d", i))))
+	}
+	if _, err := c.Write(batch.Bytes()); err != nil {
+		t.Fatalf("write pipelined batch: %v", err)
+	}
+	for i := range 32 {
+		op, fin, payload, err := readServerFrame(br)
+		if err != nil {
+			t.Fatalf("read pipelined echo %d: %v", i, err)
+		}
+		want := fmt.Sprintf("pipe-%02d", i)
+		if !fin || op != 0x01 || string(payload) != want {
+			t.Fatalf("pipelined echo %d: fin=%v op=0x%x payload=%q, want %q", i, fin, op, payload, want)
+		}
+	}
+
+	// Phase 2: flood pipelined 120-byte short messages (<= 125B fast-send path)
+	// while withholding reads until the server hits ErrBackpressure, then drain
+	// cleanly and verify the connection recovers on a sentinel probe.
+	shortPayload := bytes.Repeat([]byte("x"), 120)
+	flood := bytes.Repeat(buildMaskedFrame(0x81, shortPayload), 64)
+	var stopFlood atomic.Bool
+	floodDone := make(chan error, 1)
+	go func() {
+		// Write enough bursts to saturate both Linux loopback kernel buffers
+		// and uio's 16 KiB MaxOutboundBuffered queue.
+		for range 1024 {
+			if stopFlood.Load() || backpressured.Load() >= 16 {
+				break
+			}
+			if _, werr := c.Write(flood); werr != nil {
+				floodDone <- werr
+				return
+			}
+		}
+		floodDone <- nil
+	}()
+
+	// Wait until the server observes ErrBackpressure while the peer withholds
+	// reads (bounded so a saturated loopback write never deadlocks the test).
+	waitBP := time.Now().Add(2 * time.Second)
+	for backpressured.Load() == 0 && time.Now().Before(waitBP) {
+		select {
+		case werr := <-floodDone:
+			if werr != nil {
+				t.Fatalf("flood write error: %v", werr)
+			}
+			floodDone = nil
+		default:
+			time.Sleep(2 * time.Millisecond)
+		}
+		if floodDone == nil {
+			break
+		}
+	}
+	stopFlood.Store(true)
+
+	// Drain full frames until the flood writer finishes (avoiding any short read
+	// timeout that could split a frame mid-header/payload and desync the stream).
+	for floodDone != nil {
+		select {
+		case werr := <-floodDone:
+			if werr != nil {
+				t.Fatalf("flood write error: %v", werr)
+			}
+			floodDone = nil
+		default:
+			_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			op, fin, _, rerr := readServerFrame(br)
+			if rerr != nil {
+				t.Fatalf("read while draining flood: %v", rerr)
+			}
+			if !fin || op != 0x01 {
+				t.Fatalf("unexpected frame during flood drain: fin=%v op=0x%x", fin, op)
+			}
+		}
+	}
+
+	if err := unexpectedErr.Load(); err != nil {
+		t.Fatalf("unexpected Send error under MaxOutboundBuffered: %v", err)
+	}
+	if got := maxObserved.Load(); got > maxOutbound {
+		t.Fatalf("OutboundBuffered reached %d, exceeds MaxOutboundBuffered %d", got, maxOutbound)
+	}
+	if closed.Load() {
+		t.Fatal("server closed connection on ErrBackpressure")
+	}
+
+	// Phase 3: read full frames while sending recovery sentinel probes until
+	// one echoes back (if an early sentinel arrives while the server's outbound
+	// queue is still full with prior flood replies, its Send may legitimately
+	// return ErrBackpressure, so retrying once drained proves recovery).
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	const sentinel = "recovered-after-bp"
+	sentinelFrame := buildMaskedFrame(0x81, []byte(sentinel))
+	recovered := make(chan error, 1)
+	go func() {
+		for {
+			op, fin, payload, err := readServerFrame(br)
+			if err != nil {
+				recovered <- err
+				return
+			}
+			if !fin || op != 0x01 {
+				recovered <- fmt.Errorf("unexpected frame waiting for recovery probe: fin=%v op=0x%x", fin, op)
+				return
+			}
+			if string(payload) == sentinel {
+				recovered <- nil
+				return
+			}
+		}
+	}()
+	if _, err := c.Write(sentinelFrame); err != nil {
+		t.Fatalf("write recovery probe: %v", err)
+	}
+	retry := time.NewTicker(50 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		select {
+		case err := <-recovered:
+			if err != nil {
+				t.Fatalf("read recovery probe: %v", err)
+			}
+			goto done
+		case <-retry.C:
+			if _, err := c.Write(sentinelFrame); err != nil {
+				t.Fatalf("retry recovery probe: %v", err)
+			}
+		}
+	}
+done:
+	if backpressured.Load() == 0 {
+		t.Fatalf("expected ErrBackpressure under slow-reader flood (maxObserved=%d)", maxObserved.Load())
+	}
 }

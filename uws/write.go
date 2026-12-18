@@ -510,7 +510,11 @@ func (c *Conn) send(typ MessageType, payload []byte) error {
 					batch = borrowed
 				}
 			}
-			if batch != nil {
+			// When MaxOutboundBuffered is set, only a turn-borrowed scratch
+			// buffer (turnBasePlusOne > 0) has already verified that its entire
+			// remaining capacity fits within payloadLimit; owned fallback
+			// batches must fall through to batchMessageLocked for outboundHasRoom.
+			if batch != nil && (c.turnBasePlusOne > 0 || c.config.maxOutbound <= 0) {
 				if dst, ok := batch.TryReserve(size + 2); ok {
 					dst[0], dst[1] = 0x80|byte(opcode), byte(size)
 					copyShort(dst[2:], payload)

@@ -131,7 +131,6 @@ func (config *connConfig) settleShortLimits() {
 	config.fastSendBase = config.heartbeatInterval <= 0 &&
 		config.shortSendLimit >= 125 &&
 		config.writeBufferedThreshold > 127 &&
-		config.maxOutbound <= 0 &&
 		!asLayer
 }
 
