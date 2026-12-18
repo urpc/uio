@@ -1674,7 +1674,12 @@ func TestDefaultPoolBackpressureAndWriteTimeout(t *testing.T) {
 // queue must still arm WriteTimeout on fast keep-alive completion (HIGH-1).
 func TestWriteTimeoutFiresWhenStalledWithinGateWindow(t *testing.T) {
 	payload := bytes.Repeat([]byte("W"), 256<<10)
+	started := make(chan struct{}, 1)
 	h := HandlerFunc(func(w ResponseWriter, r *Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
 		_, _ = w.Write(payload)
 	})
@@ -1690,6 +1695,13 @@ func TestWriteTimeoutFiresWhenStalledWithinGateWindow(t *testing.T) {
 		if _, err := fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
 			break
 		}
+	}
+	// Wait until the server has accepted and begun serving the connection so
+	// the ActiveConns poll below cannot exit prematurely before OnOpen runs.
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("handler did not start serving stalled client")
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for srv.Stats().ActiveConns > 0 && time.Now().Before(deadline) {
