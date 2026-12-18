@@ -543,6 +543,7 @@ func TestResilienceFastSendMaxOutboundBackpressureAndRecovery(t *testing.T) {
 		maxObserved   atomic.Int64
 		closed        atomic.Bool
 	)
+	floodReply := bytes.Repeat([]byte("x"), 120)
 	_, addr := startResilienceWSServer(t, uws.Options{
 		ReadBufferSize:      4 << 10,
 		MaxFramePayload:     64 << 10,
@@ -550,6 +551,25 @@ func TestResilienceFastSendMaxOutboundBackpressureAndRecovery(t *testing.T) {
 		MaxOutboundBuffered: maxOutbound,
 		Handler: resilienceWSHandler{
 			onMessage: func(c *uws.Conn, m uws.Message) {
+				if string(m.Bytes()) == "flood" {
+					// Emit 8 short (<=125B) fast-send frames per trigger so
+					// server->client saturates even large Linux loopback TCP
+					// buffers without stalling the client->server write direction.
+					for range 8 {
+						err := c.Send(uws.TextMessage, floodReply)
+						if buf := int64(c.OutboundBuffered()); buf > maxObserved.Load() {
+							maxObserved.Store(buf)
+						}
+						if err != nil {
+							if errors.Is(err, uws.ErrBackpressure) {
+								backpressured.Add(1)
+							} else {
+								unexpectedErr.CompareAndSwap(nil, err)
+							}
+						}
+					}
+					return
+				}
 				err := c.Send(m.Type(), m.Bytes())
 				if buf := int64(c.OutboundBuffered()); buf > maxObserved.Load() {
 					maxObserved.Store(buf)
@@ -590,16 +610,13 @@ func TestResilienceFastSendMaxOutboundBackpressureAndRecovery(t *testing.T) {
 		}
 	}
 
-	// Phase 2: flood pipelined 120-byte short messages (<= 125B fast-send path)
-	// while withholding reads until the server hits ErrBackpressure, then drain
-	// cleanly and verify the connection recovers on a sentinel probe.
-	shortPayload := bytes.Repeat([]byte("x"), 120)
-	flood := bytes.Repeat(buildMaskedFrame(0x81, shortPayload), 64)
+	// Phase 2: send pipelined "flood" triggers while withholding reads so the
+	// server's 8x 120-byte short-frame replies saturate loopback + MaxOutboundBuffered
+	// and return ErrBackpressure, then drain cleanly and verify recovery.
+	flood := bytes.Repeat(buildMaskedFrame(0x81, []byte("flood")), 64)
 	var stopFlood atomic.Bool
 	floodDone := make(chan error, 1)
 	go func() {
-		// Write enough bursts to saturate both Linux loopback kernel buffers
-		// and uio's 16 KiB MaxOutboundBuffered queue.
 		for range 1024 {
 			if stopFlood.Load() || backpressured.Load() >= 16 {
 				break
@@ -613,21 +630,22 @@ func TestResilienceFastSendMaxOutboundBackpressureAndRecovery(t *testing.T) {
 	}()
 
 	// Wait until the server observes ErrBackpressure while the peer withholds
-	// reads (bounded so a saturated loopback write never deadlocks the test).
-	waitBP := time.Now().Add(2 * time.Second)
+	// reads. Do not break early just because the client finished writing into
+	// the kernel C->S buffer: the server is still reading those triggers and
+	// filling S->C.
+	waitBP := time.Now().Add(3 * time.Second)
 	for backpressured.Load() == 0 && time.Now().Before(waitBP) {
-		select {
-		case werr := <-floodDone:
-			if werr != nil {
-				t.Fatalf("flood write error: %v", werr)
+		if floodDone != nil {
+			select {
+			case werr := <-floodDone:
+				if werr != nil {
+					t.Fatalf("flood write error: %v", werr)
+				}
+				floodDone = nil
+			default:
 			}
-			floodDone = nil
-		default:
-			time.Sleep(2 * time.Millisecond)
 		}
-		if floodDone == nil {
-			break
-		}
+		time.Sleep(2 * time.Millisecond)
 	}
 	stopFlood.Store(true)
 
