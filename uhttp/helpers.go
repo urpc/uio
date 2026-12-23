@@ -47,6 +47,16 @@ func StripPrefix(prefix string, h Handler) Handler {
 		orig := r.URI.Path
 		r.URI.Path = orig[len(prefixBytes):]
 		defer func() {
+			if IsDeferred(w) && OnDefer(w, func(completed bool) {
+				// Restore orig on normal completion before outer middleware
+				// (such as Logger) runs; on panic teardown (completed == false),
+				// avoid mutating r while a spawned goroutine may still read it.
+				if completed {
+					r.URI.Path = orig
+				}
+			}) {
+				return
+			}
 			r.URI.Path = orig
 		}()
 		h.ServeHTTP(w, r)

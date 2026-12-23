@@ -29,7 +29,6 @@ import (
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/plocal"
 	"github.com/urpc/uio/internal/readcontrol"
-	"github.com/urpc/uio/uhttp/internal/deferhook"
 )
 
 const (
@@ -48,15 +47,25 @@ const (
 )
 
 const (
-	deferArmed   uint64 = iota // Defer(w) called; ServeHTTP has not returned yet
-	deferWaiting               // ServeHTTP returned; worker freed, waiting for Deferred.Complete
-	deferCalled                // Deferred.Complete called before ServeHTTP returned
-	deferDone                  // completion claimed/sealed (prevents duplicate or late completion)
+	deferPhaseBits = 3
+	deferPhaseMask = (1 << deferPhaseBits) - 1
+	deferGenMask   = (1 << (64 - deferPhaseBits)) - 1
+)
+
+const (
+	deferIdle       uint64 = iota // 0: not deferred, or finalized (must be zero value)
+	deferArmed                    // 1: Defer(w) called; ServeHTTP has not returned yet
+	deferWaiting                  // 2: ServeHTTP returned; worker freed, waiting for Deferred.Complete
+	deferCalled                   // 3: Deferred.Complete called before ServeHTTP returned
+	deferFinalizing               // 4: completion/abort claimed; running OnDefer hooks (rejects Defer/OnDefer)
 )
 
 // Deferred is a zero-allocation completion handle returned by [Defer].
-// Call Complete exactly once after finishing all writes to the deferred
-// ResponseWriter; extra or stale calls are safe no-ops.
+// Once [Defer] succeeds, the caller MUST call Complete on every exit path —
+// including after errors, client disconnect (r.Context().Done()), Hijack, or
+// SwitchProtocols — otherwise the request's deferred state, middleware
+// wrappers, and keep-alive/Shutdown progression remain held indefinitely.
+// Duplicate or stale Complete calls are safe no-ops.
 type Deferred struct {
 	a   *asyncState
 	gen uint64
@@ -64,42 +73,92 @@ type Deferred struct {
 
 // Defer detaches the current request's completion from ServeHTTP so the handler
 // can return immediately — releasing its executor worker — and write/finish the
-// response later from a timer or callback. Ownership of w and r remains with
-// the caller until Complete is invoked, and only one goroutine may touch w at a
-// time. Returns ErrUnsupported inside a pipelined batch, after Hijack, or if
-// Defer was already called on w.
+// response later from a timer or callback.
+//
+// Ownership contract:
+//   - Once Defer returns a nil error, the caller MUST invoke d.Complete() on
+//     all paths (including error paths, client disconnect, Hijack, and
+//     SwitchProtocols); uhttp will never auto-complete a deferred request.
+//   - Until Complete is called, w, r, their pooled buffers, and middleware
+//     cleanups registered via [OnDefer] stay owned by the caller and will not
+//     be finalized or returned to pools.
+//   - Any custom ResponseWriter wrapper must implement Unwrap() ResponseWriter;
+//     only one goroutine may touch w at a time.
+//
+// Returns ErrUnsupported inside a pipelined batch, after Hijack or
+// SwitchProtocols (including failed handoff), during OnDefer finalization, or
+// if Defer was already called on w.
 func Defer(w ResponseWriter) (Deferred, error) {
 	rw := responseWriterOf(w)
-	if rw == nil || rw.req == nil || rw.req.async == nil || rw.hijacked || rw.batch != nil {
+	if rw == nil || rw.req == nil || rw.req.async == nil || rw.hijacked || rw.batch != nil ||
+		(rw.hc != nil && rw.hc.retained.Load()) {
 		return Deferred{}, ErrUnsupported
 	}
 	a := rw.req.async
-	if a.deferred {
+	s := a.deferState.Load()
+	if s&deferPhaseMask != deferIdle {
 		return Deferred{}, ErrUnsupported
 	}
-	gen := ((a.deferState.Load() >> 2) + 1) & ((1 << 62) - 1)
+	gen := ((s >> deferPhaseBits) + 1) & deferGenMask
 	if gen == 0 {
 		gen = 1
 	}
 	a.deferHooks = a.deferHooks[:0]
-	for cur := w; cur != nil; {
-		if _, ok := cur.(*responseWriter); ok {
-			break
-		}
-		if ic, ok := cur.(deferhook.Interceptor); ok {
-			if fn := ic.OnDefer(); fn != nil {
-				a.deferHooks = append(a.deferHooks, fn)
-			}
-		}
-		u, ok := cur.(interface{ Unwrap() ResponseWriter })
-		if !ok {
-			break
-		}
-		cur = u.Unwrap()
-	}
-	a.deferState.Store((gen << 2) | deferArmed)
-	a.deferred = true
+	a.deferState.Store((gen << deferPhaseBits) | deferArmed)
 	return Deferred{a: a, gen: gen}, nil
+}
+
+// IsDeferred reports whether [Defer] has been called on w for the current
+// request and completion has not yet been claimed. Middleware (both
+// ResponseWriter wrappers and non-wrapping middlewares mutating Request state)
+// can call IsDeferred in a defer block without allocating on non-deferred
+// requests. It is safe to call from any goroutine holding w before completion.
+func IsDeferred(w ResponseWriter) bool {
+	rw := responseWriterOf(w)
+	if rw == nil || rw.req == nil || rw.req.async == nil {
+		return false
+	}
+	phase := rw.req.async.deferState.Load() & deferPhaseMask
+	return phase >= deferArmed && phase <= deferCalled
+}
+
+// OnDefer registers fn to run when a deferred request's [Deferred.Complete]
+// finishes (completed=true) or if ServeHTTP panics before returning
+// (completed=false).
+//
+// Both ResponseWriter-wrapping and non-wrapping middleware should call OnDefer
+// from their defer block after next.ServeHTTP returns:
+//
+//	defer func() {
+//		if uhttp.IsDeferred(w) && uhttp.OnDefer(w, cleanup) {
+//			return
+//		}
+//		cleanup(completed)
+//	}()
+//
+// When completed is false (panic after Defer), a goroutine spawned prior to
+// the panic may still reference pooled wrappers; hooks should retire pooled
+// wrappers to GC rather than mutating or returning them to a pool. Hooks run
+// in registration order (innermost middleware to outermost) right before
+// response finalization. OnDefer must only be called synchronously on the
+// ServeHTTP goroutine before ServeHTTP returns (and hooks must not call Defer);
+// it returns false if the request was not deferred, fn is nil, or ServeHTTP has
+// already returned.
+func OnDefer(w ResponseWriter, fn func(completed bool)) bool {
+	if fn == nil {
+		return false
+	}
+	rw := responseWriterOf(w)
+	if rw == nil || rw.req == nil || rw.req.async == nil {
+		return false
+	}
+	a := rw.req.async
+	phase := a.deferState.Load() & deferPhaseMask
+	if phase != deferArmed && phase != deferCalled {
+		return false
+	}
+	a.deferHooks = append(a.deferHooks, fn)
+	return true
 }
 
 // Complete finishes a deferred response, flushing any buffered headers/body and
@@ -112,16 +171,16 @@ func (d Deferred) Complete() {
 	}
 	for {
 		s := a.deferState.Load()
-		if s>>2 != d.gen {
+		if s>>deferPhaseBits != d.gen {
 			return
 		}
-		switch s & 3 {
+		switch s & deferPhaseMask {
 		case deferArmed:
-			if a.deferState.CompareAndSwap(s, (d.gen<<2)|deferCalled) {
+			if a.deferState.CompareAndSwap(s, (d.gen<<deferPhaseBits)|deferCalled) {
 				return
 			}
 		case deferWaiting:
-			if a.deferState.CompareAndSwap(s, (d.gen<<2)|deferDone) {
+			if a.deferState.CompareAndSwap(s, (d.gen<<deferPhaseBits)|deferFinalizing) {
 				var finished bool
 				defer a.recoverRun(&finished)
 				a.finishRequest(a.deferAB, &finished)
@@ -157,11 +216,12 @@ type asyncState struct {
 	finished     bool // body fully produced (or no/inline body)
 	held            bool // the turn paused reads for a full window; the handler is behind, not the client
 	failed          bool // the body will not arrive whole (timeout, oversize, bad framing); reads held
-	deferred       bool // handler called Defer(w) on this request
-	pipelineCapped bool // unidled pipeline cap reached: close final request via Connection: close + linger
-	consumed     atomic.Bool
-	head         []byte // pooled head accumulation buffer
-	respBuf      []byte // pooled response serialization buffer
+	abortedDeferred bool          // ServeHTTP panicked after Defer(w); retire asyncState to GC instead of pooling
+	pipelineCapped  bool          // unidled pipeline cap reached: close final request via Connection: close + linger
+	consumed        atomic.Bool
+	deferState      atomic.Uint64 // (gen<<3)|phase; gen is monotonic across recycles; hot-checked on every request
+	head            []byte        // pooled head accumulation buffer
+	respBuf         []byte        // pooled response serialization buffer
 
 	// Embedded hot request+response state directly after header fields so
 	// non-pipelined requests never span cold pipeline/streaming fields.
@@ -178,7 +238,6 @@ type asyncState struct {
 	ab          asyncBody                // embedded streaming body reader (avoids per-request heap alloc)
 	deferAB     *asyncBody               // active ab saved across deferred ServeHTTP return
 	deferHooks  []func(completed bool)   // wrapper finalize/recycle hooks run on Deferred.Complete
-	deferState  atomic.Uint64            // (gen<<2)|phase; gen is monotonic across recycles
 	batchOut    []byte                   // coalesced response buffer (allocated only when batchCount > 1)
 	probeKV     []headerKV               // lazy header scratch for pipeline batch probing (zero-alloc)
 	batchEnds   [maxPipelineBatch]uint32 // cumulative byte end offsets in head for batched requests
@@ -240,7 +299,7 @@ func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
 		}
 		a.batchCount = 0
 		a.batchServed = 0
-		a.deferred = false
+		a.abortedDeferred = false
 		a.pipelineCapped = false
 		a.deferAB = nil
 		a.handler = nil
@@ -305,7 +364,7 @@ func (a *asyncState) recycleToPool() {
 	a.bodyView = nil
 	a.body = nil
 	a.ab = asyncBody{}
-	a.deferred = false
+	a.abortedDeferred = false
 	a.pipelineCapped = false
 	a.deferAB = nil
 	if len(a.deferHooks) > 0 {
@@ -366,23 +425,60 @@ func (a *asyncState) retireForHijack() {
 	a.dec = nil
 	a.body = nil
 	a.deferAB = nil
-	a.deferred = false
 	clear(a.deferHooks)
 	a.deferHooks = nil
 }
 
 func (a *asyncState) runDeferHooks(completed bool) {
-	if len(a.deferHooks) == 0 {
+	s := a.deferState.Load()
+	if s&deferPhaseMask != deferFinalizing {
 		return
 	}
-	hooks := a.deferHooks
-	a.deferHooks = hooks[:0]
-	for i, fn := range hooks {
-		hooks[i] = nil
-		if fn != nil {
-			fn(completed)
+	var firstPanic any
+	if len(a.deferHooks) > 0 {
+		hooks := a.deferHooks
+		a.deferHooks = hooks[:0]
+		for i, fn := range hooks {
+			hooks[i] = nil
+			if fn == nil {
+				continue
+			}
+			if p := callDeferHook(fn, completed && firstPanic == nil); p != nil {
+				if firstPanic == nil {
+					firstPanic = p
+					if !completed && p != ErrAbortHandler {
+						logDeferHookPanic(a.hc, p)
+					}
+				} else if p != ErrAbortHandler {
+					logDeferHookPanic(a.hc, p)
+				}
+			}
 		}
 	}
+	a.deferState.Store((s &^ deferPhaseMask) | deferIdle)
+	if completed && firstPanic != nil {
+		panic(firstPanic)
+	}
+}
+
+func callDeferHook(fn func(bool), completed bool) (recovered any) {
+	defer func() {
+		recovered = recover()
+	}()
+	fn(completed)
+	return nil
+}
+
+//go:noinline
+func logDeferHookPanic(hc *httpConn, recovered any) {
+	const size = 64 << 10
+	buf := make([]byte, size)
+	buf = buf[:runtime.Stack(buf, false)]
+	var remote any
+	if hc != nil {
+		remote = hc.remote
+	}
+	log.Printf("uhttp: panic in OnDefer hook serving %v: %v\n%s", remote, recovered, buf)
 }
 
 func (a *asyncState) requestContext() context.Context {
@@ -467,18 +563,27 @@ func (a *asyncState) abortRun(recovered any) {
 	// (unless already hijacked) so one panicking handler never crashes the
 	// process or stalls Shutdown.
 	hc := a.hc
-	if a.deferred {
-		for {
-			s := a.deferState.Load()
-			if s&3 == deferDone {
-				break
-			}
-			if a.deferState.CompareAndSwap(s, (s&^3)|deferDone) {
-				break
-			}
+	wasDeferred := false
+	for {
+		s := a.deferState.Load()
+		phase := s & deferPhaseMask
+		if phase == deferIdle || phase == deferFinalizing {
+			break
 		}
-		a.deferred = false
-		a.deferAB = nil
+		if a.deferState.CompareAndSwap(s, (s&^deferPhaseMask)|deferFinalizing) {
+			wasDeferred = true
+			break
+		}
+	}
+	hijacked := false
+	if wasDeferred {
+		// Race atomically with Hijack/SwitchProtocols on hc.retained: if
+		// claimHandoff() already won the CAS, keep the upgraded connection open
+		// and wake it; otherwise we claim retained for GC so neither hc nor a
+		// returns to a pool while any goroutine spawned before the panic may
+		// still touch w/r.
+		hijacked = !hc.retained.CompareAndSwap(false, true)
+		a.abortedDeferred = true
 	}
 	a.runDeferHooks(false)
 	if recovered != nil && recovered != ErrAbortHandler {
@@ -488,35 +593,37 @@ func (a *asyncState) abortRun(recovered any) {
 		log.Printf("uhttp: panic serving %v: %v\n%s", hc.remote, recovered, buf)
 	}
 	hc.cancelReqCtx()
-	if !a.rw.hijacked && a.rw.writeErr == nil && len(a.batchOut) > 0 {
-		// Flush responses already completed earlier in a pipeline batch before
-		// tearing down the connection for the panicking request, honoring
-		// outbound backpressure and sticky write errors.
-		_ = a.rw.flushBatch()
-		a.batchOut = a.batchOut[:0]
-	}
-	if a.batchCount > 1 {
-		st := hc.srv.stats.local()
-		st.totalRequests.Add(uint64(a.batchServed + 1))
-		if a.batchServed > 0 {
-			st.totalResponses.Add(uint64(a.batchServed))
+	if !wasDeferred {
+		if !a.rw.hijacked && a.rw.writeErr == nil && len(a.batchOut) > 0 {
+			// Flush responses already completed earlier in a pipeline batch before
+			// tearing down the connection for the panicking request, honoring
+			// outbound backpressure and sticky write errors.
+			_ = a.rw.flushBatch()
+			a.batchOut = a.batchOut[:0]
 		}
-	}
-	a.rw.batch = nil
-	a.rw.batchTrailing = nil
-	a.rw.releaseOwned()
-	if b := a.bodyBuf; b != nil {
-		a.bodyBuf = nil
-		a.bodyView = nil
-		a.smallReader.Reset(nil)
-		uio.ReleaseBuffer(b)
+		if a.batchCount > 1 {
+			st := hc.srv.stats.local()
+			st.totalRequests.Add(uint64(a.batchServed + 1))
+			if a.batchServed > 0 {
+				st.totalResponses.Add(uint64(a.batchServed))
+			}
+		}
+		a.rw.batch = nil
+		a.rw.batchTrailing = nil
+		a.rw.releaseOwned()
+		if b := a.bodyBuf; b != nil {
+			a.bodyBuf = nil
+			a.bodyView = nil
+			a.smallReader.Reset(nil)
+			uio.ReleaseBuffer(b)
+		}
+		hijacked = a.rw.hijacked
 	}
 	conn := hc.conn
-	hijacked := a.rw.hijacked
 	body := a.body
 	a.broken = true
 	if hijacked {
-		if body == nil {
+		if body == nil && !wasDeferred {
 			a.retireForHijack()
 		}
 		hc.asyncOutcome.Store(outcomeHijack)
@@ -719,7 +826,6 @@ func (a *asyncState) run() {
 	} else {
 		req.Body = noBody
 	}
-	a.deferred = false
 	a.deferAB = ab
 	a.rw.resetAsync(a.respBuf, a.window)
 	if a.handler == nil {
@@ -728,13 +834,13 @@ func (a *asyncState) run() {
 	} else {
 		a.handler.ServeHTTP(&a.rw, req)
 	}
-	if a.deferred {
-		gen := a.deferState.Load() >> 2
-		if a.deferState.CompareAndSwap((gen<<2)|deferArmed, (gen<<2)|deferWaiting) {
+	if s := a.deferState.Load(); s&deferPhaseMask != deferIdle {
+		gen := s >> deferPhaseBits
+		if a.deferState.CompareAndSwap((gen<<deferPhaseBits)|deferArmed, (gen<<deferPhaseBits)|deferWaiting) {
 			finished = true
 			return
 		}
-		if !a.deferState.CompareAndSwap((gen<<2)|deferCalled, (gen<<2)|deferDone) {
+		if !a.deferState.CompareAndSwap((gen<<deferPhaseBits)|deferCalled, (gen<<deferPhaseBits)|deferFinalizing) {
 			finished = true
 			return
 		}
@@ -765,7 +871,6 @@ func statusForStreamBodyError(err error) int {
 func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 	hc := a.hc
 	req := &a.req
-	a.deferred = false
 	a.deferAB = nil
 	a.runDeferHooks(true)
 	hc.cancelReqCtx()
@@ -1047,7 +1152,7 @@ func (hc *httpConn) dispatchAsync() error {
 	a.handler = hc.srv.handler()
 	a.body = nil
 	a.ab = asyncBody{}
-	a.deferred = false
+	a.abortedDeferred = false
 	a.pipelineCapped = false
 	a.deferAB = nil
 	if len(a.deferHooks) > 0 {
@@ -1410,9 +1515,13 @@ func (hc *httpConn) finalizeAsync() error {
 	outcome := hc.asyncOutcome.Load()
 	if a := hc.stream; a != nil {
 		hc.stream = nil
-		if outcome == outcomeHijack {
+		switch {
+		case a.abortedDeferred:
+			// Panic after Defer(w): leave asyncState and its buffers to GC so
+			// any goroutine spawned prior to the panic never observes recycling.
+		case outcome == outcomeHijack:
 			a.retireForHijack()
-		} else {
+		default:
 			a.recycleToPool()
 		}
 	}

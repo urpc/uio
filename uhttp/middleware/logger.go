@@ -88,10 +88,17 @@ func LoggerWith(cfg LoggerConfig) Middleware {
 			lw.start = time.Now()
 			lw.written = 0
 			lw.hijacked = false
-			lw.deferred = false
 			completed := false
 			defer func() {
-				if lw.deferred {
+				if uhttp.IsDeferred(lw) && uhttp.OnDefer(lw, func(done bool) {
+					if !done {
+						// Panic after Defer: leave lw to GC rather than
+						// mutating or recycling it while an async goroutine
+						// may still write to lw.
+						return
+					}
+					lw.finishAndRecycle(true)
+				}) {
 					return
 				}
 				lw.finishAndRecycle(completed)
@@ -129,15 +136,9 @@ type logResponseWriter struct {
 	start    time.Time
 	written  int64
 	hijacked bool
-	deferred bool
 }
 
 var _ uhttp.ResponseWriter = (*logResponseWriter)(nil)
-
-func (w *logResponseWriter) OnDefer() func(completed bool) {
-	w.deferred = true
-	return w.finishAndRecycle
-}
 
 func (w *logResponseWriter) finishAndRecycle(completed bool) {
 	var entry LogEntry
@@ -162,7 +163,6 @@ func (w *logResponseWriter) finishAndRecycle(completed bool) {
 	w.rw = nil
 	w.req = nil
 	w.out = nil
-	w.deferred = false
 	logWriterPool.Put(w)
 	if completed && out != nil {
 		out(entry)

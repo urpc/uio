@@ -844,6 +844,9 @@ func (w *responseWriter) Hijack() (uio.Conn, error) {
 	if err := w.flushBatch(); err != nil {
 		return nil, err
 	}
+	if w.hc != nil && !w.hc.claimHandoff() {
+		return nil, net.ErrClosed
+	}
 	conn := w.finishHijack()
 	if len(w.batchTrailing) > 0 {
 		prefix := append([]byte(nil), w.batchTrailing...)
@@ -871,39 +874,42 @@ func (w *responseWriter) SwitchProtocols(protocol string) (uio.Conn, error) {
 	if err := w.flushBatch(); err != nil {
 		return nil, err
 	}
+	if w.hc != nil && !w.hc.claimHandoff() {
+		return nil, net.ErrClosed
+	}
 	buf := w.buf[:0]
 	buf = append(buf, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: "...)
 	buf = append(buf, protocol...)
 	buf = append(buf, "\r\nConnection: upgrade\r\n\r\n"...)
 	if _, err := w.conn.Write(buf); err != nil {
+		err = w.recordWriteErr(err)
+		if w.hc != nil {
+			// claimHandoff() already detached hc from the HTTP registry and
+			// timers; close the connection here so a concurrent post-Defer
+			// panic cannot leave an unowned socket hanging Shutdown.
+			_ = w.conn.Close()
+		}
 		return nil, err
 	}
 	return w.finishHijack(), nil
 }
 
-// finishHijack marks the response hijacked and detaches the connection from
-// HTTP ownership before returning the raw uio.Conn to the new driver.
+// finishHijack marks the response hijacked after claimHandoff() has detached
+// the connection from HTTP ownership before returning the raw uio.Conn to the
+// new driver. When the request was deferred via Defer(w), deferState is
+// intentionally left untouched: ownership of w, r, and any middleware wrappers
+// stays with the caller until Deferred.Complete() runs, preventing an async
+// Hijack/SwitchProtocols racing ahead of ServeHTTP's return from finalizing or
+// recycling wrappers early.
 func (w *responseWriter) finishHijack() uio.Conn {
 	w.hijacked = true
 	w.writeErr = ErrUnsupported
 	if w.req != nil && w.req.async != nil {
-		a := w.req.async
-		if a.body != nil {
+		if a := w.req.async; a.body != nil {
 			a.body.release()
 		}
-		if a.deferred {
-			// If Hijack/SwitchProtocols runs synchronously inside ServeHTTP after
-			// Defer(w), auto-transition deferArmed -> deferCalled so returning from
-			// ServeHTTP without calling d.Complete() still retires workerActive.
-			s := a.deferState.Load()
-			if s&3 == deferArmed {
-				a.deferState.CompareAndSwap(s, (s&^3)|deferCalled)
-			}
-		}
 	}
-	if w.hc != nil {
-		w.hc.detachForHandoff()
-	} else {
+	if w.hc == nil {
 		_ = w.conn.SetWriteDeadline(time.Time{})
 	}
 	return w.conn

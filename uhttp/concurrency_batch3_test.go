@@ -99,37 +99,64 @@ func TestPostHandlerSlowTrickleUnreadBodyDoesNotPinWorker(t *testing.T) {
 	}
 }
 
-// TestHijackAfterDeferRefusedAndReadAheadUnpaused reproduces H9:
-// 1. Hijack/SwitchProtocols after Defer(w) must return ErrUnsupported.
+// TestHijackAfterDeferAndReadAheadUnpaused verifies:
+// 1. After Defer(w), Hijack/SwitchProtocols does not auto-complete the deferred
+//    request: ownership stays with the caller until d.Complete() runs, and
+//    calling d.Complete() cleanly retires workerActive and allows Shutdown.
 // 2. When trailing upgrade frames exceed MaxHeaderBytes (arming holdReadAhead),
 //    SwitchProtocols/Hijack must immediately release hc.ahead so subsequent
 //    upgraded frames flow even before ServeHTTP returns.
-func TestHijackAfterDeferRefusedAndReadAheadUnpaused(t *testing.T) {
-	t.Run("hijack_after_defer_inside_servehttp_without_complete_does_not_leak_worker", func(t *testing.T) {
+func TestHijackAfterDeferAndReadAheadUnpaused(t *testing.T) {
+	t.Run("hijack_after_defer_requires_complete_and_retires_cleanly", func(t *testing.T) {
+		serveReturned := make(chan struct{})
+		hijacked := make(chan struct{})
+		completeNow := make(chan struct{})
+		completed := make(chan struct{})
 		h := HandlerFunc(func(w ResponseWriter, _ *Request) {
-			if _, err := Defer(w); err != nil {
+			d, err := Defer(w)
+			if err != nil {
 				t.Errorf("Defer: %v", err)
 				return
 			}
-			conn, err := w.Hijack()
-			if err != nil {
-				t.Errorf("Hijack: %v", err)
-				return
-			}
-			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
-			_ = conn.Close()
-			// Intentionally omit d.Complete() after synchronous Hijack inside ServeHTTP.
+			go func() {
+				conn, err := w.Hijack()
+				if err != nil {
+					t.Errorf("Hijack: %v", err)
+					d.Complete()
+					close(completed)
+					return
+				}
+				close(hijacked)
+				// Wait until ServeHTTP has returned and the test releases us to
+				// verify Hijack did not auto-complete before d.Complete().
+				<-completeNow
+				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+				_ = conn.Close()
+				d.Complete()
+				close(completed)
+			}()
+			<-hijacked
+			close(serveReturned)
 		})
 		srv, addr := startServerOf(t, h, Options{})
-		resp, err := http.Get("http://" + addr + "/")
-		if err != nil {
+		respCh := make(chan error, 1)
+		go func() {
+			resp, err := http.Get("http://" + addr + "/")
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			respCh <- err
+		}()
+		<-serveReturned
+		close(completeNow)
+		if err := <-respCh; err != nil {
 			t.Fatal(err)
 		}
-		_ = resp.Body.Close()
+		<-completed
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
-			t.Fatalf("Shutdown hung after synchronous Defer+Hijack without Complete: %v", err)
+			t.Fatalf("Shutdown hung after Defer+Hijack+Complete: %v", err)
 		}
 	})
 

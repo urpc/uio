@@ -368,7 +368,9 @@ func (hc *httpConn) onRead() error {
 		if hc.stream != nil && hc.asyncFinished() {
 			a := hc.stream
 			hc.stream = nil
-			a.retireForHijack()
+			if !a.abortedDeferred {
+				a.retireForHijack()
+			}
 			hc.asyncPhase.Store(asyncIdle)
 			hc.closed = true
 		}
@@ -1384,21 +1386,27 @@ func (hc *httpConn) releasePoolKey() {
 	}
 }
 
-func (hc *httpConn) detachForHandoff() {
-	hc.retained.Store(true)
+// claimHandoff atomically claims hc.retained for protocol handoff (Hijack,
+// SwitchProtocols, or CONNECT tunneling) so a concurrent panic-after-Defer
+// teardown cannot close the connection after handoff succeeds.
+func (hc *httpConn) claimHandoff() bool {
+	if !hc.retained.CompareAndSwap(false, true) {
+		return false
+	}
 	hc.releaseReadAhead()
 	hc.releaseOutboundBackpressure()
 	hc.srv.hasDrivers.Store(true)
 	hc.srv.registry.remove(hc)
 	hc.releasePoolKey()
 	hc.releaseDeadlines()
+	return true
 }
 
 // handOver ends HTTP on a connection from its own turn (CONNECT tunneling):
 // marks the HTTP state closed and detaches ownership for the tunnel driver.
 func (hc *httpConn) handOver() {
 	hc.closed = true
-	hc.detachForHandoff()
+	_ = hc.claimHandoff()
 }
 
 // onClose runs on the connection's final turn and reports whether hc is free to
@@ -1440,9 +1448,13 @@ func (hc *httpConn) onClose() bool {
 	} else {
 		if a := hc.stream; a != nil {
 			hc.stream = nil
-			if hc.retained.Load() {
+			switch {
+			case a.abortedDeferred:
+				// Panic after Defer(w): leave asyncState to GC rather than
+				// mutating or recycling it while a goroutine may still hold w/r.
+			case hc.retained.Load():
 				a.retireForHijack()
-			} else {
+			default:
 				a.recycleToPool()
 			}
 		}
