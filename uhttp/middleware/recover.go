@@ -29,6 +29,11 @@ type RecoverConfig struct {
 	// OnPanic is invoked when a downstream handler panics. When nil, Recover
 	// responds with 500 Internal Server Error if no response status has been
 	// committed yet. stack is nil unless CaptureStack is true.
+	//
+	// If uhttp.IsDeferred(w) is true, a goroutine spawned prior to the panic
+	// may already own w and r: OnPanic must not read or write w/r (use it for
+	// logging/metrics only), and RecoverWith will re-panic uhttp.ErrAbortHandler
+	// after OnPanic returns to abort and retire the connection safely.
 	OnPanic func(w uhttp.ResponseWriter, r *uhttp.Request, v any, stack []byte)
 	// CaptureStack captures up to StackSize bytes of the panicking goroutine's
 	// stack trace (via runtime.Stack) and passes it to OnPanic.
@@ -77,7 +82,19 @@ func RecoverWith(cfg RecoverConfig) Middleware {
 				}
 				if onPanic != nil {
 					onPanic(w, r, v, stack)
+					if uhttp.IsDeferred(w) {
+						// A handler panicked after calling Defer(w): do not
+						// swallow the panic silently and leave the connection
+						// parked in deferWaiting without a Complete() caller.
+						panic(uhttp.ErrAbortHandler)
+					}
 					return
+				}
+				if uhttp.IsDeferred(w) {
+					// Avoid touching w (which a goroutine spawned prior to the
+					// panic may already own) and let uhttp.Server abort and
+					// retire the deferred state cleanly.
+					panic(uhttp.ErrAbortHandler)
 				}
 				// Only write 500 if no status has been committed yet. Calling
 				// WriteHeader without Write also stays a safe no-op if the

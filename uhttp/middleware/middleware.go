@@ -25,6 +25,10 @@
 // Middlewares that do not inspect or transform response bodies (Recover, CORS,
 // RequestID, Timeout) never wrap [uhttp.ResponseWriter], preserving zero-copy
 // SendFile/WriteShared paths and zero per-request wrapper overhead.
+//
+// All built-in middlewares integrate with [uhttp.Defer] via [uhttp.IsDeferred]
+// and [uhttp.OnDefer], keeping pooled wrappers and request contexts alive until
+// [uhttp.Deferred.Complete] finishes.
 package middleware
 
 import (

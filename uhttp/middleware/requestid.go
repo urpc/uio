@@ -83,7 +83,18 @@ func RequestIDWith(cfg RequestIDConfig) Middleware {
 			w.Header().Set(header, id)
 			prev := r.Context()
 			r.SetContext(context.WithValue(prev, requestIDKey{}, id))
-			defer r.SetContext(prev)
+			defer func() {
+				if uhttp.IsDeferred(w) && uhttp.OnDefer(w, func(completed bool) {
+					if completed {
+						r.SetContext(prev)
+					}
+				}) {
+					// Preserve RequestID on r.Context() until Deferred.Complete()
+					// finishes; skip mutating r on panic teardown.
+					return
+				}
+				r.SetContext(prev)
+			}()
 			next.ServeHTTP(w, r)
 		})
 	}
