@@ -90,13 +90,19 @@ type Deferred struct {
 // if Defer was already called on w.
 func Defer(w ResponseWriter) (Deferred, error) {
 	rw := responseWriterOf(w)
-	if rw == nil || rw.req == nil || rw.req.async == nil || rw.hijacked || rw.batch != nil ||
-		(rw.hc != nil && rw.hc.retained.Load()) {
+	if rw == nil || rw.req == nil || rw.req.async == nil {
 		return Deferred{}, ErrUnsupported
 	}
 	a := rw.req.async
+	// Check atomic deferState and hc.retained before reading non-atomic
+	// rw.hijacked/rw.batch: during post-Defer panic teardown (abortRun), an
+	// OnDefer(false) hook calling Defer(w) may run concurrently with a spawned
+	// goroutine executing Hijack/SwitchProtocols (which sets rw.hijacked).
 	s := a.deferState.Load()
 	if s&deferPhaseMask != deferIdle {
+		return Deferred{}, ErrUnsupported
+	}
+	if (rw.hc != nil && rw.hc.retained.Load()) || rw.hijacked || rw.batch != nil {
 		return Deferred{}, ErrUnsupported
 	}
 	gen := ((s >> deferPhaseBits) + 1) & deferGenMask
@@ -159,6 +165,30 @@ func OnDefer(w ResponseWriter, fn func(completed bool)) bool {
 	}
 	a.deferHooks = append(a.deferHooks, fn)
 	return true
+}
+
+// After schedules fn to run when the current request finishes: if [Defer] was
+// called on w, fn is registered via [OnDefer] and runs right before response
+// finalization (completed=true) or panic teardown (completed=false); otherwise
+// fn runs synchronously right now with completed=true.
+//
+// Call After immediately after next.ServeHTTP(w, r) for normal-completion work
+// (such as access logging, which naturally skips on panic), or directly via
+// defer uhttp.After(w, fn) for cleanup that must run even on panic (such as
+// ending a tracing span). When completed is false, a goroutine spawned prior to
+// a post-Defer panic may still own w and r, so fn must not read or write them
+// or return pooled wrappers.
+//
+// Passing a closure to After allocates on non-deferred requests; zero-allocation
+// hot-path middleware should guard [OnDefer] with [IsDeferred] instead.
+func After(w ResponseWriter, fn func(completed bool)) {
+	if fn == nil {
+		return
+	}
+	if OnDefer(w, fn) {
+		return
+	}
+	fn(true)
 }
 
 // Complete finishes a deferred response, flushing any buffered headers/body and

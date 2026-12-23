@@ -296,7 +296,7 @@ mux.HandleFunc("POST /upload", func(w uhttp.ResponseWriter, r *uhttp.Request) {
 })
 ```
 
-### Deferred completion (`Defer` / `IsDeferred` / `OnDefer`)
+### Deferred completion (`Defer` / `After` / `IsDeferred` / `OnDefer`)
 
 When a handler dispatches asynchronous work (such as a non-blocking RPC call or
 a timer) and does not want to hold an executor worker goroutine while waiting,
@@ -327,18 +327,55 @@ mux.HandleFunc("GET /proxy", func(w uhttp.ResponseWriter, r *uhttp.Request) {
   `Complete()` leaves the connection's in-flight request state held until forced
   close. Duplicate or stale calls are safe no-ops.
 - **No premature pool recycling.** Until `d.Complete()` runs, `w`, `r`, their
-  pooled buffers, and any middleware resources registered via `OnDefer` stay
-  owned by the caller and are not returned to pools. Only one goroutine may
+  pooled buffers, and any middleware resources registered via `After` / `OnDefer`
+  stay owned by the caller and are not returned to pools. Only one goroutine may
   write to `w` at a time.
 - **Writing `Defer`-aware middleware.** Built-in `uhttp.StripPrefix` and all
   built-in `uhttp/middleware` layers (`Logger`, `Compress`, `RequestID`,
   `Timeout`, `Recover`) automatically preserve state until `d.Complete()`.
-  Custom middleware — whether it wraps `ResponseWriter` (with
-  `Unwrap() uhttp.ResponseWriter`) or mutates `r` in place — can integrate
-  without allocating on non-deferred requests:
+  For custom middleware, use `uhttp.After(w, fn)` — it runs `fn(true)`
+  immediately on non-deferred requests and defers `fn` until `d.Complete()`
+  (or panic teardown with `completed=false`) when `Defer(w)` was called:
 
 ```go
-func MyMiddleware(next uhttp.Handler) uhttp.Handler {
+// Normal-completion work (e.g. access logging): call After right after next.ServeHTTP.
+func AccessLog(next uhttp.Handler) uhttp.Handler {
+	return uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		uhttp.After(w, func(completed bool) {
+			if completed {
+				slog.Info("access", "path", string(r.URI.Path), "status", w.Status(), "cost", time.Since(start))
+			}
+		})
+	})
+}
+
+// Cleanup that must run even on panic (e.g. tracing span): use defer uhttp.After.
+func Tracing(next uhttp.Handler) uhttp.Handler {
+	return uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
+		prev := r.Context()
+		ctx, span := tracer.Start(prev, r.Method)
+		r.SetContext(ctx)
+		defer uhttp.After(w, func(completed bool) {
+			if completed {
+				span.SetAttributes(attribute.Int("http.status", w.Status()))
+				r.SetContext(prev)
+			}
+			span.End()
+		})
+		next.ServeHTTP(w, r)
+	})
+}
+```
+
+For zero-allocation hot-path or pooled `ResponseWriter` wrappers (which must
+implement `Unwrap() uhttp.ResponseWriter`), guard `uhttp.OnDefer` with
+`uhttp.IsDeferred` so non-deferred requests allocate nothing, and retire pooled
+wrappers to GC instead of returning them to `sync.Pool` when `done` is `false`:
+
+```go
+func ZeroAllocMiddleware(next uhttp.Handler) uhttp.Handler {
 	return uhttp.HandlerFunc(func(w uhttp.ResponseWriter, r *uhttp.Request) {
 		ww := acquireWrapper(w) // implements Unwrap() uhttp.ResponseWriter
 		completed := false
@@ -362,10 +399,11 @@ func MyMiddleware(next uhttp.Handler) uhttp.Handler {
 }
 ```
 
-Hooks registered via `OnDefer` run in registration order (innermost middleware
-to outermost) immediately before response finalization. `Defer(w)` returns
-`ErrUnsupported` inside a pipelined batch, after `Hijack`, if `Defer` was
-already called, or when `w` does not unwrap to a server `ResponseWriter`.
+Hooks registered via `After` / `OnDefer` run in registration order (innermost
+middleware to outermost) immediately before response finalization. `Defer(w)`
+returns `ErrUnsupported` inside a pipelined batch, after `Hijack` or
+`SwitchProtocols`, during `OnDefer` finalization, if `Defer` was already called,
+or when `w` does not unwrap to a server `ResponseWriter`.
 
 ## Zero-copy responses
 

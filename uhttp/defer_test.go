@@ -839,7 +839,18 @@ func TestDeferDisconnectShutdownPanicAndUnsupported(t *testing.T) {
 			}()
 			panic(ErrAbortHandler)
 		})
-		srv, addr := startServerOf(t, h, Options{})
+		srv, addr := startServerOf(t, HandlerFunc(func(w ResponseWriter, r *Request) {
+			defer func() {
+				if IsDeferred(w) && OnDefer(w, func(bool) {
+					if _, derr := Defer(w); !errors.Is(derr, ErrUnsupported) {
+						t.Errorf("reentrant Defer in abort OnDefer hook = %v, want ErrUnsupported", derr)
+					}
+				}) {
+					return
+				}
+			}()
+			h.ServeHTTP(w, r)
+		}), Options{})
 
 		for i := range 24 {
 			c, err := net.Dial("tcp", addr)
@@ -1062,6 +1073,158 @@ func TestDeferDisconnectShutdownPanicAndUnsupported(t *testing.T) {
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
 			t.Fatalf("Shutdown hung after failed SwitchProtocols + Defer: %v", err)
+		}
+	})
+
+	t.Run("After-helper-sync-async-fastpath-and-panic", func(t *testing.T) {
+		// Nil fn and nil writer must be safe no-ops / immediate sync fallback.
+		After(nil, nil)
+		nilWriterRan := false
+		After(nil, func(completed bool) { nilWriterRan = completed })
+		if !nilWriterRan {
+			t.Fatal("After(nil, fn) did not run fn(true) synchronously")
+		}
+
+		var mu sync.Mutex
+		var events []string
+		record := func(s string) {
+			mu.Lock()
+			events = append(events, s)
+			mu.Unlock()
+		}
+
+		// Outer middleware simulates defer uhttp.After (e.g. tracing span cleanup).
+		tracingMW := func(next Handler) Handler {
+			return HandlerFunc(func(w ResponseWriter, r *Request) {
+				defer After(w, func(completed bool) {
+					if completed {
+						record(fmt.Sprintf("trace:ok:%d", w.Status()))
+					} else {
+						record("trace:abort")
+					}
+				})
+				next.ServeHTTP(w, r)
+			})
+		}
+		// Inner middleware simulates post-ServeHTTP uhttp.After (e.g. access log).
+		accessLogMW := func(next Handler) Handler {
+			return HandlerFunc(func(w ResponseWriter, r *Request) {
+				next.ServeHTTP(w, r)
+				After(w, func(completed bool) {
+					if completed {
+						record(fmt.Sprintf("log:ok:%d", w.Status()))
+					} else {
+						record("log:abort")
+					}
+				})
+			})
+		}
+
+		releaseAsync := make(chan struct{})
+		base := HandlerFunc(func(w ResponseWriter, r *Request) {
+			switch string(r.URI.Path) {
+			case "/sync":
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.WriteString("sync")
+			case "/async":
+				d, err := Defer(w)
+				if err != nil {
+					t.Errorf("Defer: %v", err)
+					return
+				}
+				go func() {
+					<-releaseAsync
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.WriteString("async")
+					d.Complete()
+				}()
+			case "/fast":
+				d, err := Defer(w)
+				if err != nil {
+					t.Errorf("Defer: %v", err)
+					return
+				}
+				w.WriteHeader(StatusNoContent)
+				d.Complete()
+			case "/defer-panic":
+				_, err := Defer(w)
+				if err != nil {
+					t.Errorf("Defer: %v", err)
+					return
+				}
+				panic(ErrAbortHandler)
+			}
+		})
+
+		srv, addr := startServerOf(t, tracingMW(accessLogMW(base)), Options{})
+		c, br := dial(t, addr)
+
+		// 1. Plain sync request: inner accessLog runs first, then outer defer trace.
+		_, _ = io.WriteString(c, "GET /sync HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp := readResp(t, br, "GET")
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		mu.Lock()
+		gotSync := strings.Join(events, ",")
+		events = nil
+		mu.Unlock()
+		if gotSync != "log:ok:202,trace:ok:202" {
+			t.Fatalf("/sync events = %q, want log:ok:202,trace:ok:202", gotSync)
+		}
+
+		// 2. Async deferred request: neither hook runs before Complete().
+		_, _ = io.WriteString(c, "GET /async HTTP/1.1\r\nHost: x\r\n\r\n")
+		time.Sleep(15 * time.Millisecond)
+		mu.Lock()
+		earlyLen := len(events)
+		mu.Unlock()
+		if earlyLen != 0 {
+			t.Fatalf("/async hooks fired before Complete: %v", events)
+		}
+		close(releaseAsync)
+		resp = readResp(t, br, "GET")
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		mu.Lock()
+		gotAsync := strings.Join(events, ",")
+		events = nil
+		mu.Unlock()
+		if gotAsync != "log:ok:201,trace:ok:201" {
+			t.Fatalf("/async events = %q, want log:ok:201,trace:ok:201", gotAsync)
+		}
+
+		// 3. Sync fast-path Complete() before ServeHTTP returns.
+		_, _ = io.WriteString(c, "GET /fast HTTP/1.1\r\nHost: x\r\n\r\n")
+		resp = readResp(t, br, "GET")
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		mu.Lock()
+		gotFast := strings.Join(events, ",")
+		events = nil
+		mu.Unlock()
+		if gotFast != "log:ok:204,trace:ok:204" {
+			t.Fatalf("/fast events = %q, want log:ok:204,trace:ok:204", gotFast)
+		}
+		_ = c.Close()
+
+		// 4. Panic after Defer: post-ServeHTTP accessLog skips, defer tracing
+		//    still runs with completed=false.
+		c2, _ := dial(t, addr)
+		_, _ = io.WriteString(c2, "GET /defer-panic HTTP/1.1\r\nHost: x\r\n\r\n")
+		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.ReadAll(c2)
+		_ = c2.Close()
+		mu.Lock()
+		gotPanic := strings.Join(events, ",")
+		mu.Unlock()
+		if gotPanic != "trace:abort" {
+			t.Fatalf("/defer-panic events = %q, want trace:abort", gotPanic)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			t.Fatalf("Shutdown hung: %v", err)
 		}
 	})
 }
