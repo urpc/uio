@@ -29,6 +29,7 @@ import (
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/plocal"
 	"github.com/urpc/uio/internal/readcontrol"
+	"github.com/urpc/uio/internal/timewheel"
 )
 
 const (
@@ -49,7 +50,9 @@ const (
 const (
 	deferPhaseBits = 3
 	deferPhaseMask = (1 << deferPhaseBits) - 1
-	deferGenMask   = (1 << (64 - deferPhaseBits)) - 1
+	// Match timerState's 59-bit generation width (64 - timerGenShift) so
+	// deferState and timerState always wrap at the exact same generation.
+	deferGenMask = (1 << (64 - timerGenShift)) - 1
 )
 
 const (
@@ -110,6 +113,14 @@ func Defer(w ResponseWriter) (Deferred, error) {
 		gen = 1
 	}
 	a.deferHooks = a.deferHooks[:0]
+	a.timerFn = nil
+	a.timerShard = nil
+	if rw.hc != nil {
+		a.timerSrv = rw.hc.srv
+	} else {
+		a.timerSrv = nil
+	}
+	a.timerState.Store((gen << timerGenShift) | timerInServeBit | timerIdle)
 	a.deferState.Store((gen << deferPhaseBits) | deferArmed)
 	return Deferred{a: a, gen: gen}, nil
 }
@@ -233,23 +244,24 @@ const maxPipelineBatch = 32
 type asyncState struct {
 	// Hot per-request fields packed into the first two cache lines so
 	// asyncState.run() touches minimal lines at 32k+ concurrent connections.
-	hc           *httpConn   // owning connection for this request
-	handler      Handler
-	body         *streamBody // nil unless streaming a body through the window
-	bodyBuf      *uio.Buffer // optional detached pooled inbound buffer backing bodyView
-	key          uint32      // executor shard key
-	window       int         // outbound backpressure window for responseWriter
-	batchCount   int         // batched pipelined requests in this task (<=1: single request)
-	batchServed  int         // batched requests completed so far in runBatch (for accurate stats on panic)
-	hasSmallBody bool
-	broken       bool // the response did not end cleanly (finish failed)
-	finished     bool // body fully produced (or no/inline body)
+	hc              *httpConn // owning connection for this request
+	handler         Handler
+	body            *streamBody // nil unless streaming a body through the window
+	bodyBuf         *uio.Buffer // optional detached pooled inbound buffer backing bodyView
+	key             uint32      // executor shard key
+	window          int         // outbound backpressure window for responseWriter
+	batchCount      int         // batched pipelined requests in this task (<=1: single request)
+	batchServed     int         // batched requests completed so far in runBatch (for accurate stats on panic)
+	hasSmallBody    bool
+	broken          bool // the response did not end cleanly (finish failed)
+	finished        bool // body fully produced (or no/inline body)
 	held            bool // the turn paused reads for a full window; the handler is behind, not the client
 	failed          bool // the body will not arrive whole (timeout, oversize, bad framing); reads held
-	abortedDeferred bool          // ServeHTTP panicked after Defer(w); retire asyncState to GC instead of pooling
-	pipelineCapped  bool          // unidled pipeline cap reached: close final request via Connection: close + linger
+	abortedDeferred bool // ServeHTTP panicked after Defer(w); retire asyncState to GC instead of pooling
+	pipelineCapped  bool // unidled pipeline cap reached: close final request via Connection: close + linger
 	consumed        atomic.Bool
 	deferState      atomic.Uint64 // (gen<<3)|phase; gen is monotonic across recycles; hot-checked on every request
+	timerState      atomic.Uint64 // (gen<<5)|inServeBit|timerPhase for Deferred.AfterFunc
 	head            []byte        // pooled head accumulation buffer
 	respBuf         []byte        // pooled response serialization buffer
 
@@ -259,11 +271,11 @@ type asyncState struct {
 	rw  responseWriter
 
 	// Cold / streaming-body / pipeline-batch fields (untouched on single GET).
-	dec         *chunkStream             // nil unless the body is chunked; decodes framing on the turn
-	remaining   int64                    // content-length bytes left to produce
-	progressAt  atomic.Int64             // unix nano body last made progress (or 0 while 100-continue owed)
-	smallBody   []byte                   // reusable buffer for complete fixed-length bodies <= streamWindow
-	bodyView    []byte                   // active slice handed to smallReader (smallBody or bodyBuf view)
+	dec         *chunkStream // nil unless the body is chunked; decodes framing on the turn
+	remaining   int64        // content-length bytes left to produce
+	progressAt  atomic.Int64 // unix nano body last made progress (or 0 while 100-continue owed)
+	smallBody   []byte       // reusable buffer for complete fixed-length bodies <= streamWindow
+	bodyView    []byte       // active slice handed to smallReader (smallBody or bodyBuf view)
 	smallReader bytes.Reader
 	ab          asyncBody                // embedded streaming body reader (avoids per-request heap alloc)
 	deferAB     *asyncBody               // active ab saved across deferred ServeHTTP return
@@ -271,6 +283,10 @@ type asyncState struct {
 	batchOut    []byte                   // coalesced response buffer (allocated only when batchCount > 1)
 	probeKV     []headerKV               // lazy header scratch for pipeline batch probing (zero-alloc)
 	batchEnds   [maxPipelineBatch]uint32 // cumulative byte end offsets in head for batched requests
+	timerFn     func()                   // active Deferred.AfterFunc callback
+	timerShard  *deferTimerShard         // owning wheel shard while armed
+	timerSrv    *Server                  // owning Server snapshotted at Defer(w)
+	timerEntry  timewheel.Entry[*asyncState]
 }
 
 var asyncPool plocal.Cache[*asyncState]
@@ -285,6 +301,7 @@ func init() {
 		}
 		a.req.async = a
 		a.rw.req = &a.req
+		a.timerEntry.Val = a
 		return a
 	})
 }
@@ -310,6 +327,10 @@ func acquireAsyncState(hc *httpConn) *asyncState {
 const hotKeepAliveWindow = int64(250 * time.Millisecond)
 
 func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
+	if a.abortedDeferred {
+		a.retireForHijack()
+		return
+	}
 	if now == 0 {
 		now = coarseNowNano()
 	}
@@ -348,6 +369,10 @@ func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
 }
 
 func (a *asyncState) recycleToPool() {
+	if a.abortedDeferred {
+		a.retireForHijack()
+		return
+	}
 	if a.rw.ownedBuf != nil {
 		a.rw.releaseOwned()
 	}
@@ -404,6 +429,7 @@ func (a *asyncState) recycleToPool() {
 	a.dec = nil
 	a.handler = nil
 	a.hc = nil
+	a.timerSrv = nil
 	a.rw.hc = nil
 	a.rw.conn = nil
 	a.rw.direct = nil
@@ -586,14 +612,54 @@ func (a *asyncState) recoverRun(finished *bool) {
 }
 
 //go:noinline
+func (a *asyncState) abortClaimedDeferred(gen uint64, recovered any, logPanic bool) {
+	hc := a.hc
+	a.cancelDeferredTimer(gen)
+	// Race atomically with Hijack/SwitchProtocols on hc.retained: if
+	// claimHandoff() already won the CAS, keep the upgraded connection open
+	// and wake it; otherwise we claim retained for GC so neither hc nor a
+	// returns to a pool while any goroutine spawned before the abort may
+	// still touch w/r.
+	hijacked := !hc.retained.CompareAndSwap(false, true)
+	a.abortedDeferred = true
+	a.runDeferHooks(false)
+	if logPanic && recovered != nil && recovered != ErrAbortHandler {
+		const size = 64 << 10
+		buf := make([]byte, size)
+		buf = buf[:runtime.Stack(buf, false)]
+		log.Printf("uhttp: panic serving %v: %v\n%s", hc.remote, recovered, buf)
+	}
+	hc.cancelReqCtx()
+	conn := hc.conn
+	body := a.body
+	a.broken = true
+	if hijacked {
+		hc.asyncOutcome.Store(outcomeHijack)
+	} else {
+		hc.asyncOutcome.Store(outcomeClose)
+	}
+	hc.asyncPhase.Store(asyncDone)
+	if body != nil {
+		body.release()
+	} else if !hijacked {
+		_ = readcontrol.NewPause(conn).Pause()
+	}
+	hc.releaseReadAhead()
+	hc.workerActive.Add(-1)
+	if hijacked {
+		_ = conn.Wake()
+		return
+	}
+	_ = conn.Close()
+}
+
+//go:noinline
 func (a *asyncState) abortRun(recovered any) {
 	// Per-request panic isolation (matching net/http): log stack trace unless
 	// ErrAbortHandler was used, cancel the request context, release pooled
 	// buffers and read holds, publish completion, and close the connection
 	// (unless already hijacked) so one panicking handler never crashes the
 	// process or stalls Shutdown.
-	hc := a.hc
-	wasDeferred := false
 	for {
 		s := a.deferState.Load()
 		phase := s & deferPhaseMask
@@ -601,20 +667,11 @@ func (a *asyncState) abortRun(recovered any) {
 			break
 		}
 		if a.deferState.CompareAndSwap(s, (s&^deferPhaseMask)|deferFinalizing) {
-			wasDeferred = true
-			break
+			a.abortClaimedDeferred(s>>deferPhaseBits, recovered, true)
+			return
 		}
 	}
-	hijacked := false
-	if wasDeferred {
-		// Race atomically with Hijack/SwitchProtocols on hc.retained: if
-		// claimHandoff() already won the CAS, keep the upgraded connection open
-		// and wake it; otherwise we claim retained for GC so neither hc nor a
-		// returns to a pool while any goroutine spawned before the panic may
-		// still touch w/r.
-		hijacked = !hc.retained.CompareAndSwap(false, true)
-		a.abortedDeferred = true
-	}
+	hc := a.hc
 	a.runDeferHooks(false)
 	if recovered != nil && recovered != ErrAbortHandler {
 		const size = 64 << 10
@@ -623,37 +680,35 @@ func (a *asyncState) abortRun(recovered any) {
 		log.Printf("uhttp: panic serving %v: %v\n%s", hc.remote, recovered, buf)
 	}
 	hc.cancelReqCtx()
-	if !wasDeferred {
-		if !a.rw.hijacked && a.rw.writeErr == nil && len(a.batchOut) > 0 {
-			// Flush responses already completed earlier in a pipeline batch before
-			// tearing down the connection for the panicking request, honoring
-			// outbound backpressure and sticky write errors.
-			_ = a.rw.flushBatch()
-			a.batchOut = a.batchOut[:0]
-		}
-		if a.batchCount > 1 {
-			st := hc.srv.stats.local()
-			st.totalRequests.Add(uint64(a.batchServed + 1))
-			if a.batchServed > 0 {
-				st.totalResponses.Add(uint64(a.batchServed))
-			}
-		}
-		a.rw.batch = nil
-		a.rw.batchTrailing = nil
-		a.rw.releaseOwned()
-		if b := a.bodyBuf; b != nil {
-			a.bodyBuf = nil
-			a.bodyView = nil
-			a.smallReader.Reset(nil)
-			uio.ReleaseBuffer(b)
-		}
-		hijacked = a.rw.hijacked
+	if !a.rw.hijacked && a.rw.writeErr == nil && len(a.batchOut) > 0 {
+		// Flush responses already completed earlier in a pipeline batch before
+		// tearing down the connection for the panicking request, honoring
+		// outbound backpressure and sticky write errors.
+		_ = a.rw.flushBatch()
+		a.batchOut = a.batchOut[:0]
 	}
+	if a.batchCount > 1 {
+		st := hc.srv.stats.local()
+		st.totalRequests.Add(uint64(a.batchServed + 1))
+		if a.batchServed > 0 {
+			st.totalResponses.Add(uint64(a.batchServed))
+		}
+	}
+	a.rw.batch = nil
+	a.rw.batchTrailing = nil
+	a.rw.releaseOwned()
+	if b := a.bodyBuf; b != nil {
+		a.bodyBuf = nil
+		a.bodyView = nil
+		a.smallReader.Reset(nil)
+		uio.ReleaseBuffer(b)
+	}
+	hijacked := a.rw.hijacked
 	conn := hc.conn
 	body := a.body
 	a.broken = true
 	if hijacked {
-		if body == nil && !wasDeferred {
+		if body == nil {
 			a.retireForHijack()
 		}
 		hc.asyncOutcome.Store(outcomeHijack)
@@ -839,6 +894,10 @@ func (a *asyncState) completeSlow(hc *httpConn, outcome uint32, finished *bool) 
 }
 
 func (a *asyncState) run() {
+	if ts := a.timerState.Load(); ts&timerPhaseMask >= timerQueued {
+		a.runDeferredTimer(ts)
+		return
+	}
 	hc := a.hc
 	var finished bool
 	defer a.recoverRun(&finished)
@@ -868,6 +927,7 @@ func (a *asyncState) run() {
 		gen := s >> deferPhaseBits
 		if a.deferState.CompareAndSwap((gen<<deferPhaseBits)|deferArmed, (gen<<deferPhaseBits)|deferWaiting) {
 			finished = true
+			a.leaveServeForTimer(gen)
 			return
 		}
 		if !a.deferState.CompareAndSwap((gen<<deferPhaseBits)|deferCalled, (gen<<deferPhaseBits)|deferFinalizing) {
@@ -902,6 +962,9 @@ func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 	hc := a.hc
 	req := &a.req
 	a.deferAB = nil
+	if ds := a.deferState.Load(); ds&deferPhaseMask == deferFinalizing {
+		a.cancelDeferredTimer(ds >> deferPhaseBits)
+	}
 	a.runDeferHooks(true)
 	hc.cancelReqCtx()
 	if ab != nil {

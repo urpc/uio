@@ -141,6 +141,17 @@ func New[T any](tick time.Duration, buckets int, now time.Time, arm func(when ti
 // zero time cancels. A positive period makes the entry re-arm itself each
 // time it is due.
 func (w *Wheel[T]) Arm(e *Entry[T], when time.Time, period time.Duration) {
+	w.armAt(time.Time{}, e, when, period)
+}
+
+// ArmFrom behaves like [Wheel.Arm] and, when the wheel is completely empty,
+// fast-forwards its idle cursor to now so short deadlines armed after a long
+// idle period land directly in the ring instead of the overflow heap.
+func (w *Wheel[T]) ArmFrom(now time.Time, e *Entry[T], when time.Time, period time.Duration) {
+	w.armAt(now, e, when, period)
+}
+
+func (w *Wheel[T]) armAt(now time.Time, e *Entry[T], when time.Time, period time.Duration) {
 	if when.IsZero() {
 		// The zero time is the wheel's "nothing armed": an entry carrying it
 		// would read as the disarmed earliest and be stranded.
@@ -151,6 +162,11 @@ func (w *Wheel[T]) Arm(e *Entry[T], when time.Time, period time.Duration) {
 	wasEarliest := e.bucket != notInWheel && !w.earliest.IsZero() && e.When.Equal(w.earliest)
 	if w.detachLocked(e) && wasEarliest {
 		w.earliestCount--
+	}
+	if w.count == 0 && !now.IsZero() {
+		if cur := w.tickOf(now); cur > w.cursor {
+			w.cursor = cur
+		}
 	}
 	e.When, e.Period = when, period
 	w.attachLocked(e)
@@ -169,17 +185,20 @@ func (w *Wheel[T]) Arm(e *Entry[T], when time.Time, period time.Duration) {
 	w.mu.Unlock()
 }
 
-// Cancel removes e, disarming the wheel when it held the last entry.
-func (w *Wheel[T]) Cancel(e *Entry[T]) {
+// Cancel removes e, disarming the wheel when it held the last entry. It
+// reports whether e was still armed in the wheel and removed by this call.
+func (w *Wheel[T]) Cancel(e *Entry[T]) bool {
 	w.mu.Lock()
 	wasEarliest := e.bucket != notInWheel && !w.earliest.IsZero() && e.When.Equal(w.earliest)
-	if w.detachLocked(e) && wasEarliest {
+	removed := w.detachLocked(e)
+	if removed && wasEarliest {
 		w.earliestCount--
 		if w.earliestCount == 0 {
 			w.rearmEarliestLocked(false)
 		}
 	}
 	w.mu.Unlock()
+	return removed
 }
 
 // reportSlotLocked pops one slot and moves its due entries — those whose
@@ -441,11 +460,7 @@ func (w *Wheel[T]) rearmEarliestLocked(force bool) {
 				earliest = w.overflow[0].When
 				earliestCount = 0
 			}
-			for _, e := range w.overflow {
-				if e.When.Equal(earliest) {
-					earliestCount++
-				}
-			}
+			earliestCount += w.countOverflowEqualLocked(0, earliest)
 		}
 		w.earliest = earliest
 		w.earliestCount = earliestCount
@@ -453,6 +468,13 @@ func (w *Wheel[T]) rearmEarliestLocked(force bool) {
 	if w.arm != nil && (force || !w.earliest.Equal(prev) || w.earliest.IsZero() != prev.IsZero()) {
 		w.arm(w.earliest)
 	}
+}
+
+func (w *Wheel[T]) countOverflowEqualLocked(i int, target time.Time) int {
+	if i >= len(w.overflow) || !w.overflow[i].When.Equal(target) {
+		return 0
+	}
+	return 1 + w.countOverflowEqualLocked(2*i+1, target) + w.countOverflowEqualLocked(2*i+2, target)
 }
 
 // firstOccupiedLocked is the first occupied slot at or after the cursor's

@@ -296,7 +296,7 @@ mux.HandleFunc("POST /upload", func(w uhttp.ResponseWriter, r *uhttp.Request) {
 })
 ```
 
-### Deferred completion (`Defer` / `After` / `IsDeferred` / `OnDefer`)
+### Deferred completion (`Defer` / `Deferred.AfterFunc` / `After` / `IsDeferred` / `OnDefer`)
 
 When a handler dispatches asynchronous work (such as a non-blocking RPC call or
 a timer) and does not want to hold an executor worker goroutine while waiting,
@@ -314,6 +314,28 @@ mux.HandleFunc("GET /proxy", func(w uhttp.ResponseWriter, r *uhttp.Request) {
 		defer d.Complete()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(res)
+	})
+})
+```
+
+For timer-driven delays, timeouts, or rate-shaping holds, call
+`d.AfterFunc(delay, fn)` instead of `time.AfterFunc`: it schedules `fn` onto the
+server's sharded executor via an inline timing-wheel entry without spawning a
+goroutine or allocating a timer node, guarantees `fn` never runs before
+`ServeHTTP` unwinds its middleware stack, and cancels automatically if
+`d.Complete()` runs early or `ServeHTTP` panics:
+
+```go
+mux.HandleFunc("GET /delay", func(w uhttp.ResponseWriter, r *uhttp.Request) {
+	d, err := uhttp.Defer(w)
+	if err != nil {
+		time.Sleep(10 * time.Millisecond)
+		_, _ = w.WriteString("ok")
+		return
+	}
+	d.AfterFunc(10*time.Millisecond, func() {
+		defer d.Complete()
+		_, _ = w.WriteString("ok")
 	})
 })
 ```
