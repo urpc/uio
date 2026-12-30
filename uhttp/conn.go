@@ -788,14 +788,6 @@ func (hc *httpConn) finishStartRequest(checkConnPipeline bool) error {
 		if int64(hc.conn.InboundBuffered()) >= req.ContentLength {
 			return hc.dispatch()
 		}
-		// Never wait in stateBody for InboundBuffered >= ContentLength when a
-		// lower layer (e.g. utls default 64 KiB StagingBound < 256 KiB
-		// streamWindow) or a tight MaxInboundBuffered may pause/yield before
-		// ContentLength bytes can sit unread in hc.conn — that would deadlock.
-		// Dispatch into streaming mode so onAsyncRead drains hc.conn each turn.
-		if hc.layered || (hc.srv.ev.MaxInboundBuffered > 0 && req.ContentLength > int64(hc.srv.ev.MaxInboundBuffered)) {
-			return hc.dispatch()
-		}
 		hc.state = stateBody
 		return nil
 	}
