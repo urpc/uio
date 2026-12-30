@@ -44,6 +44,14 @@ func writeAcceptKey24(out []byte, key string) {
 	_ = out[27]
 	_ = key[23]
 
+	var h [5]uint32
+	sha1Accept24(&h, key)
+	encodeAcceptBase64(out, h[0], h[1], h[2], h[3], h[4])
+}
+
+func sha1Accept24Generic(h *[5]uint32, key string) {
+	_ = key[23]
+
 	var w [80]uint32
 	w[0] = uint32(key[0])<<24 | uint32(key[1])<<16 | uint32(key[2])<<8 | uint32(key[3])
 	w[1] = uint32(key[4])<<24 | uint32(key[5])<<16 | uint32(key[6])<<8 | uint32(key[7])
@@ -69,8 +77,11 @@ func writeAcceptKey24(out []byte, key string) {
 
 	h0, h1, h2, h3, h4 := uint32(0x67452301), uint32(0xEFCDAB89), uint32(0x98BADCFE), uint32(0x10325476), uint32(0xC3D2E1F0)
 	h0, h1, h2, h3, h4 = sha1Compress(h0, h1, h2, h3, h4, &w)
-	h0, h1, h2, h3, h4 = sha1Compress(h0, h1, h2, h3, h4, &sha1AcceptBlock1W)
+	h[0], h[1], h[2], h[3], h[4] = sha1Compress(h0, h1, h2, h3, h4, &sha1AcceptBlock1W)
+}
 
+func encodeAcceptBase64(out []byte, h0, h1, h2, h3, h4 uint32) {
+	_ = out[27]
 	// Encode the 160-bit big-endian digest directly to 28 Base64 bytes.
 	out[0] = base64Alphabet[h0>>26]
 	out[1] = base64Alphabet[(h0>>20)&0x3f]
