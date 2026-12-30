@@ -322,10 +322,11 @@ func parseRequestLine(line []byte, req *Request, lim limits) error {
 	if target[0] == '/' && method != MethodConnect {
 		// Origin-form (the common case): validate target and split on '?' in
 		// one pass.
-		q, ok := scanOriginTarget(target)
+		q, hasPct, ok := scanOriginTarget(target)
 		if !ok {
 			return ErrBadRequest
 		}
+		req.pathHasPct = hasPct
 		if q >= 0 {
 			req.URI = URI{Raw: target, Path: target[:q], RawQuery: target[q+1:]}
 		} else {
@@ -333,14 +334,75 @@ func parseRequestLine(line []byte, req *Request, lim limits) error {
 		}
 		return nil
 	}
-	if !validTarget(target) {
-		return ErrBadRequest
+	return parseNonOriginTarget(target, method, req)
+}
+
+// parseNonOriginTarget validates and splits authority-form (CONNECT),
+// asterisk-form (OPTIONS *), and absolute-form (http/https) request-targets,
+// rejecting relative paths, fragments, malformed percent-escapes, and empty or
+// invalid authorities (RFC 9112 §3.2, RFC 9110 §4.2.1).
+//
+//go:noinline
+func parseNonOriginTarget(target []byte, method string, req *Request) error {
+	req.pathHasPct = false
+	if method == MethodConnect {
+		// RFC 9112 §3.2.3: CONNECT uses authority-form (no path/query/fragment
+		// or asterisk). Detailed host:port check runs in handleConnect so an
+		// unconfigured server still answers 501 for authority targets.
+		if (len(target) == 1 && target[0] == '*') || !validTarget(target) || bytes.IndexAny(target, "/?#") >= 0 {
+			return ErrBadRequest
+		}
+		req.URI = URI{Raw: target, Host: target}
+		return nil
 	}
 	// RFC 9112 §3.2.4: asterisk-form ("*") is only valid for OPTIONS.
-	if len(target) == 1 && target[0] == '*' && method != MethodOptions {
+	if len(target) == 1 && target[0] == '*' {
+		if method != MethodOptions {
+			return ErrBadRequest
+		}
+		req.URI = URI{Raw: target, Path: target}
+		return nil
+	}
+	// RFC 9112 §3.2.2 & RFC 9110 §4.2.1: absolute-form ("http://" or "https://")
+	// must carry a non-empty valid authority; relative paths without a leading
+	// '/' are invalid HTTP request-targets.
+	scheme, rest, ok := splitAbsoluteHTTP(target)
+	if !ok {
 		return ErrBadRequest
 	}
-	req.URI = parseURI(target, method)
+	u := URI{Raw: target, Scheme: scheme}
+	q := bytes.IndexByte(rest, '?')
+	j := bytes.IndexByte(rest, '/')
+	var host []byte
+	if j >= 0 && (q < 0 || j < q) {
+		host = rest[:j]
+		pq := rest[j:]
+		qOff, hasPct, valid := scanOriginTarget(pq)
+		if !valid {
+			return ErrBadRequest
+		}
+		req.pathHasPct = hasPct
+		if qOff >= 0 {
+			u.Path, u.RawQuery = pq[:qOff], pq[qOff+1:]
+		} else {
+			u.Path = pq
+		}
+	} else if q >= 0 {
+		host = rest[:q]
+		if !validQuery(rest[q+1:]) {
+			return ErrBadRequest
+		}
+		u.Path = slashPath
+		u.RawQuery = rest[q+1:]
+	} else {
+		host = rest
+		u.Path = slashPath
+	}
+	if len(host) == 0 || !validHostHeader(host) || !validPctTriplets(host) {
+		return ErrBadRequest
+	}
+	u.Host = host
+	req.URI = u
 	return nil
 }
 
@@ -710,40 +772,134 @@ func validTokenStr(s string) bool {
 	return true
 }
 
-// scanOriginTarget validates an origin-form request-target (same rule as
-// validTarget) and returns the index of the first '?' (or -1) in one pass.
-func scanOriginTarget(b []byte) (int, bool) {
+// unhexTable maps ASCII hex digits to 0..15 and all other bytes to -1.
+var unhexTable = func() (t [256]int8) {
+	for i := range t {
+		t[i] = -1
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = int8(c - '0')
+	}
+	for c := byte('a'); c <= 'f'; c++ {
+		t[c] = int8(c - 'a' + 10)
+	}
+	for c := byte('A'); c <= 'F'; c++ {
+		t[c] = int8(c - 'A' + 10)
+	}
+	return t
+}()
+
+// validPctTriplets reports whether every '%' in b is followed by two hex digits.
+func validPctTriplets(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] == '%' {
+			if i+2 >= len(b) || unhexTable[b[i+1]] < 0 || unhexTable[b[i+2]] < 0 {
+				return false
+			}
+			i += 2
+		}
+	}
+	return true
+}
+
+// decodePercent decodes valid %XX triplets from src into dst (len(dst) >= len(src)),
+// leaving any malformed '%' sequence literal as a defensive fallback for
+// synthetic Requests. Returns the number of bytes written to dst.
+func decodePercent(dst, src []byte) int {
+	w := 0
+	for i := 0; i < len(src); i++ {
+		if src[i] == '%' && i+2 < len(src) {
+			hi := unhexTable[src[i+1]]
+			lo := unhexTable[src[i+2]]
+			if hi >= 0 && lo >= 0 {
+				dst[w] = byte(hi<<4 | lo)
+				w++
+				i += 2
+				continue
+			}
+		}
+		dst[w] = src[i]
+		w++
+	}
+	return w
+}
+
+// scanOriginTarget validates an origin-form request-target (RFC 9112 §3.2.1 /
+// RFC 3986: visible ASCII [0x21, 0x7e], no '#' fragment, valid %XX hex escapes
+// in path) and returns the index of the first '?' (or -1) plus whether path
+// contains any '%'-escapes, in one pass.
+func scanOriginTarget(b []byte) (int, bool, bool) {
 	i := 0
 	for ; i+8 <= len(b); i += 8 {
 		w := uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 |
 			uint64(b[i+4])<<32 | uint64(b[i+5])<<40 | uint64(b[i+6])<<48 | uint64(b[i+7])<<56
 		xq := w ^ 0x3f3f3f3f3f3f3f3f
 		hasQ := (xq - 0x0101010101010101) &^ xq
-		if ((w | (w - 0x2121212121212121) | (w + 0x0101010101010101) | hasQ) & 0x8080808080808080) != 0 {
+		// Bytes in [0x26, 0x7e] excluding '?' (0x3f) pass in one word test;
+		// bytes <= 0x25 (controls, space, '#', '%', '!', '"', '$') or >= 0x7f
+		// drop to the scalar loop.
+		if ((w | (w - 0x2626262626262626) | (w + 0x0101010101010101) | hasQ) & 0x8080808080808080) != 0 {
 			goto slow
 		}
 	}
 	for ; i < len(b); i++ {
 		c := b[i]
-		if byte(c-0x21) >= 0x5e || c == '?' {
+		if byte(c-0x26) >= 0x59 || c == '?' {
 			goto slow
 		}
 	}
-	return -1, true
+	return -1, false, true
+slow:
+	hasPct := false
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c <= 0x20 || c >= 0x7f || c == '#' {
+			return -1, false, false
+		}
+		if c == '%' {
+			if i+2 >= len(b) || unhexTable[b[i+1]] < 0 || unhexTable[b[i+2]] < 0 {
+				return -1, false, false
+			}
+			hasPct = true
+			i += 2
+			continue
+		}
+		if c == '?' {
+			if !validQuery(b[i+1:]) {
+				return -1, false, false
+			}
+			return i, hasPct, true
+		}
+	}
+	return -1, hasPct, true
+}
+
+// validQuery validates the query component of a request-target: visible ASCII
+// [0x21, 0x7e] excluding '#' (RFC 9112 §3.2 / RFC 3986 §3.4). Malformed '%'
+// sequences in query are left to Query / QueryValue (matching net/http).
+func validQuery(b []byte) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		w := uint64(b[i]) | uint64(b[i+1])<<8 | uint64(b[i+2])<<16 | uint64(b[i+3])<<24 |
+			uint64(b[i+4])<<32 | uint64(b[i+5])<<40 | uint64(b[i+6])<<48 | uint64(b[i+7])<<56
+		if ((w | (w - 0x2424242424242424) | (w + 0x0101010101010101)) & 0x8080808080808080) != 0 {
+			goto slow
+		}
+	}
+	for ; i < len(b); i++ {
+		if byte(b[i]-0x24) >= 0x5b {
+			goto slow
+		}
+	}
+	return true
 slow:
 	for ; i < len(b); i++ {
 		c := b[i]
-		if c <= 0x20 || c >= 0x7f {
-			return -1, false
-		}
-		if c == '?' {
-			if !validTarget(b[i+1:]) {
-				return -1, false
-			}
-			return i, true
+		if c <= 0x20 || c >= 0x7f || c == '#' {
+			return false
 		}
 	}
-	return -1, true
+	return true
 }
 
 // validTarget rejects control characters, spaces, and non-ASCII bytes in the

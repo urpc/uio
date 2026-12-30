@@ -171,5 +171,5 @@ func statusText(code int) string {
 	case 505:
 		return "HTTP Version Not Supported"
 	}
-	return ""
+	return http.StatusText(code)
 }

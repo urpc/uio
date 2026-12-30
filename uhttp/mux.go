@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
+	"unsafe"
 )
 
 // ServeMux is a lock-free, zero-allocation HTTP request multiplexer following
@@ -40,10 +42,15 @@ import (
 //   - Exact-end anchor: "/{$}" or "/files/{$}" (matches only that exact trailing-slash
 //     path and does not trigger a "/files" -> "/files/" redirect).
 //
-// Non-canonical request paths (empty, missing leading "/", containing "//",
-// "/.", or "/..") are redirected automatically with 301 Moved Permanently for
-// GET/HEAD and 307 Temporary Redirect for other methods, preserving any query
-// string. CONNECT requests and "OPTIONS *" are not path-canonicalized.
+// Both registered pattern segments and incoming request paths are percent-unescaped
+// segment by segment: escaped slashes ("%2f" / "%2F") remain ordinary data bytes
+// within a single segment rather than acting as path separators (RFC 3986 §2.2).
+// Non-canonical request paths (empty, missing leading "/", containing "//", or
+// literal/percent-encoded "." and ".." segments) are redirected automatically with
+// 301 Moved Permanently for GET/HEAD and 307 Temporary Redirect for other methods,
+// preserving any query string. CONNECT requests are not path-canonicalized, and
+// "OPTIONS *" defaults to 200 OK unless an explicit "OPTIONS *" route is registered
+// (RFC 9110 §9.3.7).
 // 405 Method Not Allowed checks registered patterns matching the request path
 // directly (not path+"/").
 //
@@ -52,12 +59,12 @@ import (
 // before serving.
 type ServeMux struct {
 	// NotFound handles requests whose path matches no registered pattern.
-	// When nil, ServeMux writes 404 Not Found with an empty body.
+	// When nil, ServeMux replies with a standard 404 Not Found plain-text error.
 	NotFound Handler
 	// MethodNotAllowed handles requests whose path matches at least one pattern
 	// for another method. ServeMux sets the Allow response header before
-	// invoking MethodNotAllowed. When nil, ServeMux writes 405 Method Not Allowed
-	// with an empty body.
+	// invoking MethodNotAllowed. When nil, ServeMux replies with a standard
+	// 405 Method Not Allowed plain-text error.
 	MethodNotAllowed Handler
 
 	mu     sync.Mutex
@@ -107,23 +114,27 @@ func (m *ServeMux) ServeHTTP(w ResponseWriter, r *Request) {
 	if r.nparams > 0 || len(r.extraParams) > 0 {
 		r.resetPathParams()
 	}
+	rawPath := r.URI.Path
+	method := r.Method
 	tbl := m.table.Load()
 	if tbl == nil {
+		if isAsteriskTarget(r, rawPath) {
+			m.serveAsterisk(w, r, nil, method)
+			return
+		}
 		m.serveNotFound(w, r)
 		return
 	}
 
-	rawPath := r.URI.Path
-	method := r.Method
 	slot := methodSlot(method)
-
 	// L1 fast path: O(1) lookup for exact static paths. Registered static
 	// patterns are strictly canonical (no "//", "/.", or "/.."), so a hit here
-	// is guaranteed canonical and skips isCanonicalPath completely. Because
-	// registration rejects conflicting patterns, a method match on an exact
-	// static path always dominates any dynamic or subtree pattern.
+	// is guaranteed canonical and skips isCanonicalPath completely. When no
+	// static route's unescaped path contains a literal '%' (from "%25"), any
+	// request carrying '%XX' misses tbl.static here and falls through to
+	// serveHTTPPct without slowing unescaped static hits.
 	var staticHit *muxDispatch
-	if tbl.staticLenMask&(uint64(1)<<min(len(rawPath), 63)) != 0 {
+	if !tbl.staticHasPctKey && tbl.staticLenMask&(uint64(1)<<min(len(rawPath), 63)) != 0 {
 		if d := tbl.static[string(rawPath)]; d != nil {
 			staticHit = d
 			if leaf := d.lookup(method, slot); leaf != nil {
@@ -131,8 +142,27 @@ func (m *ServeMux) ServeHTTP(w ResponseWriter, r *Request) {
 				return
 			}
 			if !tbl.hasDynamic {
-				// All routes are static: if this static path has another method,
-				// answer 405 directly without touching the tree.
+				if d.allow != "" {
+					m.serveMethodNotAllowed(w, r, d.allow)
+					return
+				}
+			}
+		}
+	}
+
+	if (r.pathHasPct || !sliceInParsedPath(rawPath, r)) && bytes.IndexByte(rawPath, '%') >= 0 {
+		m.serveHTTPPct(w, r, tbl, rawPath, method, slot)
+		return
+	}
+
+	if tbl.staticHasPctKey && tbl.staticLenMask&(uint64(1)<<min(len(rawPath), 63)) != 0 {
+		if d := tbl.static[string(rawPath)]; d != nil {
+			staticHit = d
+			if leaf := d.lookup(method, slot); leaf != nil {
+				leaf.handler.ServeHTTP(w, r)
+				return
+			}
+			if !tbl.hasDynamic {
 				if d.allow != "" {
 					m.serveMethodNotAllowed(w, r, d.allow)
 					return
@@ -163,16 +193,20 @@ func (m *ServeMux) ServeHTTP(w ResponseWriter, r *Request) {
 		}
 	}
 
+	if isAsteriskTarget(r, rawPath) {
+		m.serveAsterisk(w, r, tbl, method)
+		return
+	}
+
 	// Slow path (miss): check non-canonical path redirect, trailing-slash
 	// redirect, 405 Method Not Allowed, and 404 Not Found.
-	// CONNECT uses authority-form and OPTIONS * uses asterisk-form; neither is
-	// an origin-form path to canonicalize.
-	if staticHit == nil && method != MethodConnect && !(method == MethodOptions && len(rawPath) == 1 && rawPath[0] == '*') {
+	// CONNECT uses authority-form and is not an origin-form path to canonicalize.
+	if staticHit == nil && method != MethodConnect {
 		if !isCanonicalPath(rawPath) {
 			// Pass an owned string(rawPath) so cleanMuxPath never returns a
 			// subslice aliasing the connection's reusable head buffer.
 			clean := cleanMuxPath(string(rawPath))
-			if tbl.hasDynamic && len(clean) > 0 && clean[len(clean)-1] != '/' &&
+			if tbl.hasSubtree && len(clean) > 0 && clean[len(clean)-1] != '/' &&
 				!tbl.hasExactMatch(s2b(clean), method, slot) &&
 				tbl.root.canRedirectSlash(s2b(clean), method, slot) {
 				clean += "/"
@@ -197,12 +231,108 @@ func (m *ServeMux) ServeHTTP(w ResponseWriter, r *Request) {
 	m.serveNotFound(w, r)
 }
 
+// serveHTTPPct handles requests whose path contains percent-encoding ('%').
+// Keeping it out-of-line leaves the non-escaped fast path free of unescaping
+// branches and stack buffers, while still achieving zero heap allocations via
+// stack buffers (for static/literal segments) and Request.unescapeToScratch
+// (for wildcard bindings).
+//
+//go:noinline
+func (m *ServeMux) serveHTTPPct(w ResponseWriter, r *Request, tbl *muxTable, rawPath []byte, method string, slot int) {
+	if method != MethodConnect && !isCanonicalPctPath(rawPath) {
+		clean := cleanMuxPath(replaceEscapedDots(string(rawPath)))
+		cleanPct := strings.IndexByte(clean, '%') >= 0
+		if tbl.hasSubtree && len(clean) > 0 && clean[len(clean)-1] != '/' &&
+			!tbl.hasExactMatchFor(s2b(clean), method, slot, cleanPct) &&
+			tbl.root.canRedirectSlashFor(s2b(clean), method, slot, cleanPct) {
+			clean += "/"
+		}
+		m.serveRedirect(w, r, clean)
+		return
+	}
+
+	// L1 static lookup when rawPath contains no escaped slash (%2f/%2F) and
+	// can possibly decode to a registered static route length. Patterns with
+	// %2f inside a literal segment have isStatic=false and live exclusively in
+	// tbl.root so 1-segment "/a%2fb" never collides with "/a/b".
+	var staticHit *muxDispatch
+	if tbl.staticLenMask != 0 && len(rawPath) > 0 && rawPath[0] == '/' &&
+		(len(rawPath)+2)/3 <= tbl.staticMaxLen && !containsEscapedSlash(rawPath) {
+		var sbuf [128]byte
+		unesc := unescapeToBuf(sbuf[:], rawPath)
+		if tbl.staticLenMask&(uint64(1)<<min(len(unesc), 63)) != 0 {
+			if d := tbl.static[string(unesc)]; d != nil {
+				staticHit = d
+				if leaf := d.lookup(method, slot); leaf != nil {
+					leaf.handler.ServeHTTP(w, r)
+					return
+				}
+				if !tbl.hasDynamic {
+					if d.allow != "" {
+						m.serveMethodNotAllowed(w, r, d.allow)
+						return
+					}
+				}
+			}
+		}
+	}
+
+	if tbl.hasDynamic && len(rawPath) > 0 && rawPath[0] == '/' {
+		savedUnesc := r.unescUsed
+		if leaf, exact := tbl.root.matchRestPct(r, rawPath[1:], method, slot); leaf != nil {
+			if !exact && rawPath[len(rawPath)-1] != '/' && method != MethodConnect {
+				if tbl.root.canRedirectSlashFor(rawPath, method, slot, true) {
+					r.rollbackPathParams(0, 0, savedUnesc)
+					m.serveRedirectSlash(w, r, rawPath)
+					return
+				}
+			}
+			assignMuxParamNames(r, leaf.paramNames)
+			leaf.handler.ServeHTTP(w, r)
+			return
+		}
+	}
+
+	if tbl.hasSubtree && len(rawPath) > 0 && rawPath[len(rawPath)-1] != '/' && method != MethodConnect {
+		if tbl.root.canRedirectSlashFor(rawPath, method, slot, true) {
+			m.serveRedirectSlash(w, r, rawPath)
+			return
+		}
+	}
+
+	if allow := tbl.allowedMethodsFor(rawPath, staticHit, true); allow != "" {
+		m.serveMethodNotAllowed(w, r, allow)
+		return
+	}
+	m.serveNotFound(w, r)
+}
+
+func isAsteriskTarget(r *Request, rawPath []byte) bool {
+	return len(rawPath) == 1 && rawPath[0] == '*' &&
+		(len(r.URI.Raw) == 0 || (len(r.URI.Raw) == 1 && r.URI.Raw[0] == '*'))
+}
+
+func (m *ServeMux) serveAsterisk(w ResponseWriter, r *Request, tbl *muxTable, method string) {
+	if method == MethodOptions {
+		if tbl != nil && tbl.asterisk != nil {
+			tbl.asterisk.handler.ServeHTTP(w, r)
+			return
+		}
+		w.WriteHeader(StatusOK)
+		return
+	}
+	if r.ProtoMajor > 1 || (r.ProtoMajor == 1 && r.ProtoMinor >= 1) {
+		w.Header().Set("Connection", "close")
+	}
+	w.WriteHeader(StatusBadRequest)
+}
+
 func (m *ServeMux) serveNotFound(w ResponseWriter, r *Request) {
 	if m.NotFound != nil {
 		m.NotFound.ServeHTTP(w, r)
 		return
 	}
-	w.WriteHeader(StatusNotFound)
+	errorReply(w, "", "404 page not found\n", StatusNotFound)
 }
 
 func (m *ServeMux) serveMethodNotAllowed(w ResponseWriter, r *Request, allow string) {
@@ -211,7 +341,7 @@ func (m *ServeMux) serveMethodNotAllowed(w ResponseWriter, r *Request, allow str
 		m.MethodNotAllowed.ServeHTTP(w, r)
 		return
 	}
-	w.WriteHeader(StatusMethodNotAllowed)
+	errorReply(w, "", "Method Not Allowed\n", StatusMethodNotAllowed)
 }
 
 func (m *ServeMux) serveRedirect(w ResponseWriter, r *Request, target string) {
@@ -225,11 +355,9 @@ func (m *ServeMux) serveRedirect(w ResponseWriter, r *Request, target string) {
 		sb.WriteString(target)
 		sb.WriteByte('?')
 		sb.Write(r.URI.RawQuery)
-		w.Header().Set("Location", sb.String())
-	} else {
-		w.Header().Set("Location", target)
+		target = sb.String()
 	}
-	w.WriteHeader(status)
+	writeRedirectResponse(w, r, target, status)
 }
 
 func (m *ServeMux) serveRedirectSlash(w ResponseWriter, r *Request, rawPath []byte) {
@@ -249,8 +377,7 @@ func (m *ServeMux) serveRedirectSlash(w ResponseWriter, r *Request, rawPath []by
 		sb.WriteByte('?')
 		sb.Write(r.URI.RawQuery)
 	}
-	w.Header().Set("Location", sb.String())
-	w.WriteHeader(status)
+	writeRedirectResponse(w, r, sb.String(), status)
 }
 
 func assignMuxParamNames(r *Request, names []string) {
@@ -309,6 +436,159 @@ func isDotSegment(seg []byte) bool {
 	return seg[0] == '.' && (len(seg) == 1 || (len(seg) == 2 && seg[1] == '.'))
 }
 
+func isMuxDotSegment(seg []byte, pct bool) bool {
+	if pct {
+		return dotSegmentKind(seg) != 0
+	}
+	return isDotSegment(seg)
+}
+
+func isMuxCanonicalSubpath(rest []byte, pct bool) bool {
+	if pct {
+		return isCanonicalPctSubpath(rest)
+	}
+	return isCanonicalSubpath(rest)
+}
+
+// sliceInParsedPath reports whether rawPath still lies within the path portion
+// of an origin-form wire request-target parsed by parseHead (so Request.pathHasPct
+// applies to it, including after StripPrefix, without trusting Header/Query slices
+// or an overwritten Request.URI; rare absolute-form requests fall back to
+// bytes.IndexByte).
+func sliceInParsedPath(rawPath []byte, r *Request) bool {
+	rawOff := len(r.Method) + 1
+	if len(r.head)-len(r.URI.Raw) <= rawOff || len(r.URI.Scheme) != 0 {
+		return false
+	}
+	tlen := len(r.URI.Raw) - len(r.URI.RawQuery)
+	if len(rawPath) == 0 || len(rawPath) > tlen {
+		return false
+	}
+	rawBase := uintptr(unsafe.Pointer(unsafe.SliceData(r.URI.Raw)))
+	if rawBase-uintptr(unsafe.Pointer(unsafe.SliceData(r.head))) != uintptr(rawOff) {
+		return false
+	}
+	off := uintptr(unsafe.Pointer(unsafe.SliceData(rawPath))) - rawBase
+	return off <= uintptr(tlen-len(rawPath))
+}
+
+func consumeEscapedOrLiteralDot(b []byte) ([]byte, bool) {
+	if len(b) > 0 && b[0] == '.' {
+		return b[1:], true
+	}
+	if len(b) >= 3 && b[0] == '%' && b[1] == '2' && (b[2]|0x20) == 'e' {
+		return b[3:], true
+	}
+	return nil, false
+}
+
+// dotSegmentKind returns 1 if seg percent-unescapes to ".", 2 if "..", else 0.
+func dotSegmentKind(seg []byte) int {
+	r1, ok := consumeEscapedOrLiteralDot(seg)
+	if !ok {
+		return 0
+	}
+	if len(r1) == 0 {
+		return 1
+	}
+	r2, ok := consumeEscapedOrLiteralDot(r1)
+	if ok && len(r2) == 0 {
+		return 2
+	}
+	return 0
+}
+
+func containsEscapedSlash(p []byte) bool {
+	for i := 0; i+2 < len(p); i++ {
+		if p[i] == '%' && p[i+1] == '2' && (p[i+2]|0x20) == 'f' {
+			return true
+		}
+	}
+	return false
+}
+
+func unescapeToBuf(dst, src []byte) []byte {
+	if len(dst) < len(src) {
+		dst = make([]byte, len(src))
+	}
+	n := decodePercent(dst, src)
+	return dst[:n]
+}
+
+func isCanonicalPctPath(p []byte) bool {
+	if len(p) == 0 || p[0] != '/' {
+		return false
+	}
+	return isCanonicalPctSubpath(p[1:])
+}
+
+func isCanonicalPctSubpath(rest []byte) bool {
+	if len(rest) == 0 {
+		return true
+	}
+	for i := 0; ; {
+		if rest[i] == '/' {
+			return false
+		}
+		slash := bytes.IndexByte(rest[i:], '/')
+		var seg []byte
+		if slash < 0 {
+			seg = rest[i:]
+		} else {
+			seg = rest[i : i+slash]
+		}
+		if dotSegmentKind(seg) != 0 {
+			return false
+		}
+		if slash < 0 {
+			return true
+		}
+		i += slash + 1
+		if i == len(rest) {
+			return true
+		}
+	}
+}
+
+// replaceEscapedDots rewrites any complete path segment that percent-decodes
+// to "." or ".." (RFC 3986 §2.3 / §6.2.2.2) into literal "." or "..", while
+// preserving all other segments (including %2F) verbatim for cleanMuxPath.
+func replaceEscapedDots(p string) string {
+	if p == "" {
+		return p
+	}
+	var sb strings.Builder
+	sb.Grow(len(p))
+	i := 0
+	if p[0] == '/' {
+		sb.WriteByte('/')
+		i = 1
+	}
+	for i < len(p) {
+		slash := strings.IndexByte(p[i:], '/')
+		var seg string
+		if slash < 0 {
+			seg = p[i:]
+			i = len(p)
+		} else {
+			seg = p[i : i+slash]
+			i += slash + 1
+		}
+		switch dotSegmentKind(s2b(seg)) {
+		case 1:
+			sb.WriteByte('.')
+		case 2:
+			sb.WriteString("..")
+		default:
+			sb.WriteString(seg)
+		}
+		if slash >= 0 {
+			sb.WriteByte('/')
+		}
+	}
+	return sb.String()
+}
+
 // cleanMuxPath returns the canonical path for p, preserving a trailing slash
 // (matching net/http.ServeMux's cleanPath).
 func cleanMuxPath(p string) string {
@@ -351,6 +631,7 @@ type muxPattern struct {
 	segments   []muxSegment
 	paramNames []string // wildcard names in segment order (for binding)
 	exactEnd   bool     // true when pattern ended with "/{$}"
+	asterisk   bool     // true for "OPTIONS *"
 	isStatic   bool     // true when all segments are literal (or exactEnd static)
 	staticPath string   // exact path key for L1 static table when isStatic
 }
@@ -374,10 +655,20 @@ func parseMuxPattern(raw string) (muxPattern, error) {
 	} else {
 		rest = raw
 	}
+	if rest == "*" {
+		if method != MethodOptions {
+			return muxPattern{}, fmt.Errorf("asterisk pattern %q requires OPTIONS method", raw)
+		}
+		return muxPattern{
+			raw:      raw,
+			method:   MethodOptions,
+			asterisk: true,
+		}, nil
+	}
 	if len(rest) == 0 || rest[0] != '/' {
 		return muxPattern{}, fmt.Errorf("pattern path must start with '/'")
 	}
-	if !validTarget(s2b(rest)) {
+	if !validMuxPatternPath(rest) {
 		return muxPattern{}, fmt.Errorf("invalid characters in path %q", rest)
 	}
 
@@ -389,6 +680,7 @@ func parseMuxPattern(raw string) (muxPattern, error) {
 	seen := make(map[string]struct{})
 	s := rest[1:] // skip leading '/'
 	isStatic := true
+	hasPctLiteral := false
 	for {
 		var seg string
 		var hasMore bool
@@ -453,8 +745,22 @@ func parseMuxPattern(raw string) (muxPattern, error) {
 			pat.paramNames = append(pat.paramNames, inner)
 			isStatic = false
 		} else {
+			rawSeg := seg
+			if strings.IndexByte(seg, '%') >= 0 {
+				hasPctLiteral = true
+				if !validPctTriplets(s2b(seg)) {
+					return muxPattern{}, fmt.Errorf("invalid percent-encoding in segment %q of %q", rawSeg, rest)
+				}
+				buf := make([]byte, len(seg))
+				seg = string(buf[:decodePercent(buf, s2b(seg))])
+				if strings.IndexByte(seg, '/') >= 0 {
+					// Keep 1-segment "%2f" routes in the segment trie so they
+					// never collide with multi-segment paths in tbl.static.
+					isStatic = false
+				}
+			}
 			if seg == "." || seg == ".." {
-				return muxPattern{}, fmt.Errorf("non-canonical path segment %q in %q", seg, rest)
+				return muxPattern{}, fmt.Errorf("non-canonical path segment %q in %q", rawSeg, rest)
 			}
 			pat.segments = append(pat.segments, muxSegment{kind: segLiteral, val: seg})
 		}
@@ -466,14 +772,47 @@ func parseMuxPattern(raw string) (muxPattern, error) {
 
 	if isStatic {
 		pat.isStatic = true
-		if pat.exactEnd {
-			// "/{$}" -> "/", "/dir/{$}" -> "/dir/"
-			pat.staticPath = strings.TrimSuffix(rest, "{$}")
+		if !hasPctLiteral {
+			if pat.exactEnd {
+				// "/{$}" -> "/", "/dir/{$}" -> "/dir/"
+				pat.staticPath = strings.TrimSuffix(rest, "{$}")
+			} else {
+				pat.staticPath = rest
+			}
 		} else {
-			pat.staticPath = rest
+			var sb strings.Builder
+			sb.Grow(len(rest))
+			if len(pat.segments) == 0 {
+				sb.WriteByte('/')
+			} else {
+				for _, seg := range pat.segments {
+					sb.WriteByte('/')
+					sb.WriteString(seg.val)
+				}
+				if pat.exactEnd {
+					sb.WriteByte('/')
+				}
+			}
+			pat.staticPath = sb.String()
 		}
 	}
 	return pat, nil
+}
+
+// validMuxPatternPath reports whether s is a valid ServeMux pattern path:
+// valid UTF-8 with no ASCII control characters, spaces, DEL, or unescaped
+// '?' / '#' (literal '?' or '#' in a path segment must be written "%3F"/"%23").
+func validMuxPatternPath(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f || c == '?' || c == '#' {
+			return false
+		}
+	}
+	return true
 }
 
 func validWildcardName(name string) bool {
@@ -552,6 +891,12 @@ func compareMethods(m1, m2 string) patternRel {
 // and p2. Both patterns are compared segment-by-segment using exact match-set
 // semantics (including trailing-slash subtrees, {name...}, and {$}).
 func comparePaths(p1, p2 *muxPattern) patternRel {
+	if p1.asterisk != p2.asterisk {
+		return relDisjoint
+	}
+	if p1.asterisk {
+		return relEqual
+	}
 	s1 := p1.segments
 	s2 := p2.segments
 	// Normalize exactEnd ("/dir/{$}") by treating its trailing empty literal
@@ -779,20 +1124,24 @@ type muxChild struct {
 type muxNode struct {
 	// Small child sets use a linear slice (faster than a map for <= 8 entries);
 	// larger fan-out nodes also populate childMap for O(1) segment lookup.
-	children []muxChild
-	childMap map[string]*muxNode
-	param    *muxNode     // single-segment wildcard child "{name}"
-	exact    *muxDispatch // exact match at this node (no trailing slash)
-	exactEnd *muxDispatch // exact match at this node WITH trailing slash ("/{$}")
-	multi    *muxDispatch // catch-all "{name...}" or trailing "/" subtree
+	children    []muxChild
+	childMap    map[string]*muxNode
+	childMaxLen int          // max len(seg) across literal children of this node
+	param       *muxNode     // single-segment wildcard child "{name}"
+	exact       *muxDispatch // exact match at this node (no trailing slash)
+	exactEnd    *muxDispatch // exact match at this node WITH trailing slash ("/{$}")
+	multi       *muxDispatch // catch-all "{name...}" or trailing "/" subtree
 }
 
 type muxTable struct {
-	static        map[string]*muxDispatch
-	staticLenMask uint64 // bit min(len(path), 63) set for each static route
-	root          muxNode
-	hasDynamic    bool
-	hasSubtree    bool
+	static          map[string]*muxDispatch
+	staticLenMask   uint64 // bit min(len(path), 63) set for each static route
+	staticMaxLen    int    // max len(staticPath) across static routes
+	asterisk        *muxLeaf
+	root            muxNode
+	hasDynamic      bool
+	hasSubtree      bool
+	staticHasPctKey bool // true when any static route's unescaped path contains '%'
 }
 
 func compileMuxTable(routes []muxRoute) *muxTable {
@@ -805,6 +1154,10 @@ func compileMuxTable(routes []muxRoute) *muxTable {
 			handler:    rt.handler,
 			paramNames: rt.pat.paramNames,
 		}
+		if rt.pat.asterisk {
+			tbl.asterisk = leaf
+			continue
+		}
 		if rt.pat.isStatic {
 			d := tbl.static[rt.pat.staticPath]
 			if d == nil {
@@ -813,6 +1166,12 @@ func compileMuxTable(routes []muxRoute) *muxTable {
 			}
 			d.add(rt.pat.method, leaf)
 			tbl.staticLenMask |= uint64(1) << min(len(rt.pat.staticPath), 63)
+			if len(rt.pat.staticPath) > tbl.staticMaxLen {
+				tbl.staticMaxLen = len(rt.pat.staticPath)
+			}
+			if strings.IndexByte(rt.pat.staticPath, '%') >= 0 {
+				tbl.staticHasPctKey = true
+			}
 			continue
 		}
 		tbl.hasDynamic = true
@@ -876,6 +1235,11 @@ func (n *muxNode) ensureLiteralChild(seg string) *muxNode {
 }
 
 func (n *muxNode) finalize() {
+	for i := range n.children {
+		if len(n.children[i].seg) > n.childMaxLen {
+			n.childMaxLen = len(n.children[i].seg)
+		}
+	}
 	if len(n.children) > 8 {
 		n.childMap = make(map[string]*muxNode, len(n.children))
 		for i := range n.children {
@@ -900,7 +1264,7 @@ func (n *muxNode) finalize() {
 }
 
 func (n *muxNode) findChild(seg []byte) *muxNode {
-	if len(seg) == 0 {
+	if len(seg) == 0 || len(seg) > n.childMaxLen {
 		return nil
 	}
 	if n.childMap != nil {
@@ -916,17 +1280,46 @@ func (n *muxNode) findChild(seg []byte) *muxNode {
 	return nil
 }
 
+// findChildPct looks up a literal child when seg may contain '%'-escapes,
+// skipping allocation and percent-decoding whenever the decoded segment's
+// minimum possible length ((len(seg)+2)/3) already exceeds n.childMaxLen.
+func (n *muxNode) findChildPct(seg []byte, segHasPct bool) *muxNode {
+	if len(n.children) == 0 || len(seg) == 0 {
+		return nil
+	}
+	if !segHasPct {
+		return n.findChild(seg)
+	}
+	if (len(seg)+2)/3 > n.childMaxLen {
+		return nil
+	}
+	var sbuf [128]byte
+	return n.findChild(unescapeToBuf(sbuf[:], seg))
+}
+
 // hasExactMatch reports whether canonical non-trailing-slash path p has an
 // exact match (static or dynamic, not an inexact ancestor catch-all) for
 // (method, slot), without binding parameters.
 func (tbl *muxTable) hasExactMatch(p []byte, method string, slot int) bool {
-	if d := tbl.static[string(p)]; d != nil && d.lookup(method, slot) != nil {
-		return true
-	}
-	return tbl.root.hasExactRest(p[1:], method, slot)
+	return tbl.hasExactMatchFor(p, method, slot, false)
 }
 
-func (n *muxNode) hasExactRest(rest []byte, method string, slot int) bool {
+func (tbl *muxTable) hasExactMatchFor(p []byte, method string, slot int, pct bool) bool {
+	if !pct {
+		if d := tbl.static[string(p)]; d != nil && d.lookup(method, slot) != nil {
+			return true
+		}
+	} else if tbl.staticLenMask != 0 && (len(p)+2)/3 <= tbl.staticMaxLen && !containsEscapedSlash(p) {
+		var sbuf [128]byte
+		unesc := unescapeToBuf(sbuf[:], p)
+		if d := tbl.static[string(unesc)]; d != nil && d.lookup(method, slot) != nil {
+			return true
+		}
+	}
+	return tbl.root.hasExactRestFor(p[1:], method, slot, pct)
+}
+
+func (n *muxNode) hasExactRestFor(rest []byte, method string, slot int, pct bool) bool {
 	slash := bytes.IndexByte(rest, '/')
 	var seg, next []byte
 	hasMore := slash >= 0
@@ -936,18 +1329,24 @@ func (n *muxNode) hasExactRest(rest []byte, method string, slot int) bool {
 	} else {
 		seg = rest
 	}
-	if child := n.findChild(seg); child != nil {
+	var child *muxNode
+	if pct {
+		child = n.findChildPct(seg, bytes.IndexByte(seg, '%') >= 0)
+	} else {
+		child = n.findChild(seg)
+	}
+	if child != nil {
 		if hasMore {
-			if child.hasExactRest(next, method, slot) {
+			if child.hasExactRestFor(next, method, slot, pct) {
 				return true
 			}
 		} else if child.exact != nil && child.exact.lookup(method, slot) != nil {
 			return true
 		}
 	}
-	if n.param != nil && len(seg) > 0 {
+	if n.param != nil && len(seg) > 0 && !isMuxDotSegment(seg, pct) {
 		if hasMore {
-			if n.param.hasExactRest(next, method, slot) {
+			if n.param.hasExactRestFor(next, method, slot, pct) {
 				return true
 			}
 		} else if n.param.exact != nil && n.param.exact.lookup(method, slot) != nil {
@@ -1042,7 +1441,7 @@ func (n *muxNode) matchRest(r *Request, rest []byte, method string, slot int) (*
 					return leaf, true
 				}
 			}
-			r.rollbackPathParams(savedN, savedExtra)
+			r.rollbackPathParams(savedN, savedExtra, 0)
 		}
 
 		// 3. Catch-all "{name...}" or trailing "/" subtree (lowest precedence).
@@ -1063,16 +1462,121 @@ func (n *muxNode) matchRest(r *Request, rest []byte, method string, slot int) (*
 	}
 }
 
+// matchRestPct is matchRest for paths containing '%'-escapes: each literal
+// segment is unescaped onto a stack buffer for trie lookup, and matched
+// wildcard/catch-all parameters are unescaped into Request.unescapeToScratch.
+func (n *muxNode) matchRestPct(r *Request, rest []byte, method string, slot int) (*muxLeaf, bool) {
+	for {
+		if len(rest) == 0 {
+			if n.exactEnd != nil {
+				if leaf := n.exactEnd.lookup(method, slot); leaf != nil {
+					return leaf, true
+				}
+			}
+			if n.multi != nil {
+				if leaf := n.multi.lookup(method, slot); leaf != nil {
+					if len(leaf.paramNames) > r.paramCount() {
+						r.addPathParam("", rest)
+					}
+					return leaf, true
+				}
+			}
+			return nil, false
+		}
+
+		slash := bytes.IndexByte(rest, '/')
+		var seg, next []byte
+		hasMore := slash >= 0
+		if hasMore {
+			seg = rest[:slash]
+			next = rest[slash+1:]
+		} else {
+			seg = rest
+		}
+
+		segHasPct := bytes.IndexByte(seg, '%') >= 0
+
+		if n.param == nil && n.multi == nil {
+			child := n.findChildPct(seg, segHasPct)
+			if child == nil {
+				return nil, false
+			}
+			if !hasMore {
+				if child.exact != nil {
+					if leaf := child.exact.lookup(method, slot); leaf != nil {
+						return leaf, true
+					}
+				}
+				return nil, false
+			}
+			n = child
+			rest = next
+			continue
+		}
+
+		if child := n.findChildPct(seg, segHasPct); child != nil {
+			if hasMore {
+				if leaf, exact := child.matchRestPct(r, next, method, slot); leaf != nil {
+					return leaf, exact
+				}
+			} else if child.exact != nil {
+				if leaf := child.exact.lookup(method, slot); leaf != nil {
+					return leaf, true
+				}
+			}
+		}
+
+		if n.param != nil && len(seg) > 0 && dotSegmentKind(seg) == 0 {
+			savedN := r.nparams
+			savedExtra := len(r.extraParams)
+			savedUnesc := r.unescUsed
+			val := seg
+			if segHasPct {
+				val = r.unescapeToScratch(seg)
+			}
+			r.addPathParam("", val)
+			if hasMore {
+				if leaf, exact := n.param.matchRestPct(r, next, method, slot); leaf != nil {
+					return leaf, exact
+				}
+			} else if n.param.exact != nil {
+				if leaf := n.param.exact.lookup(method, slot); leaf != nil {
+					return leaf, true
+				}
+			}
+			r.rollbackPathParams(savedN, savedExtra, savedUnesc)
+		}
+
+		if n.multi != nil && isCanonicalPctSubpath(rest) {
+			if leaf := n.multi.lookup(method, slot); leaf != nil {
+				if len(leaf.paramNames) > r.paramCount() {
+					val := rest
+					if bytes.IndexByte(rest, '%') >= 0 {
+						val = r.unescapeToScratch(rest)
+					}
+					r.addPathParam("", val)
+				}
+				return leaf, len(n.children) == 0 && n.param == nil
+			}
+		}
+		return nil, false
+	}
+}
+
 // canRedirectSlash reports whether appending '/' to rawPath (which does not end
 // with '/') matches a subtree or catch-all route for method at that exact node.
 func (n *muxNode) canRedirectSlash(rawPath []byte, method string, slot int) bool {
+	return n.canRedirectSlashFor(rawPath, method, slot, false)
+}
+
+func (n *muxNode) canRedirectSlashFor(rawPath []byte, method string, slot int, pct bool) bool {
 	if len(rawPath) == 0 || rawPath[0] != '/' {
 		return false
 	}
-	return n.canRedirectSlashRest(rawPath[1:], method, slot)
+	return n.canRedirectSlashRest(rawPath[1:], method, slot, pct)
 }
 
-func (n *muxNode) canRedirectSlashRest(rest []byte, method string, slot int) bool {
+func (n *muxNode) canRedirectSlashRest(rest []byte, method string, slot int, pct bool) bool {
 	if len(rest) == 0 {
 		return n.multi != nil && n.multi.lookup(method, slot) != nil
 	}
@@ -1084,13 +1588,19 @@ func (n *muxNode) canRedirectSlashRest(rest []byte, method string, slot int) boo
 	} else {
 		seg = rest
 	}
-	if child := n.findChild(seg); child != nil {
-		if child.canRedirectSlashRest(next, method, slot) {
+	var child *muxNode
+	if pct {
+		child = n.findChildPct(seg, bytes.IndexByte(seg, '%') >= 0)
+	} else {
+		child = n.findChild(seg)
+	}
+	if child != nil {
+		if child.canRedirectSlashRest(next, method, slot, pct) {
 			return true
 		}
 	}
-	if n.param != nil && len(seg) > 0 {
-		if n.param.canRedirectSlashRest(next, method, slot) {
+	if n.param != nil && len(seg) > 0 && !isMuxDotSegment(seg, pct) {
+		if n.param.canRedirectSlashRest(next, method, slot, pct) {
 			return true
 		}
 	}
@@ -1100,13 +1610,17 @@ func (n *muxNode) canRedirectSlashRest(rest []byte, method string, slot int) boo
 // allowedMethods collects all methods registered across patterns that match
 // rawPath (for 405 Allow headers).
 func (tbl *muxTable) allowedMethods(rawPath []byte, staticHit *muxDispatch) string {
+	return tbl.allowedMethodsFor(rawPath, staticHit, false)
+}
+
+func (tbl *muxTable) allowedMethodsFor(rawPath []byte, staticHit *muxDispatch, pct bool) string {
 	var buf [8]string
 	methods := buf[:0]
 	if staticHit != nil {
 		methods = staticHit.collectMethods(methods)
 	}
 	if tbl.hasDynamic && len(rawPath) > 0 && rawPath[0] == '/' {
-		methods = tbl.root.collectAllowedRest(rawPath[1:], methods)
+		methods = tbl.root.collectAllowedRest(rawPath[1:], methods, pct)
 	}
 	if len(methods) == 0 {
 		return ""
@@ -1116,7 +1630,7 @@ func (tbl *muxTable) allowedMethods(rawPath []byte, staticHit *muxDispatch) stri
 	return strings.Join(methods, ", ")
 }
 
-func (n *muxNode) collectAllowedRest(rest []byte, dst []string) []string {
+func (n *muxNode) collectAllowedRest(rest []byte, dst []string, pct bool) []string {
 	if len(rest) == 0 {
 		if n.exactEnd != nil {
 			dst = n.exactEnd.collectMethods(dst)
@@ -1135,21 +1649,27 @@ func (n *muxNode) collectAllowedRest(rest []byte, dst []string) []string {
 	} else {
 		seg = rest
 	}
-	if child := n.findChild(seg); child != nil {
+	var child *muxNode
+	if pct {
+		child = n.findChildPct(seg, bytes.IndexByte(seg, '%') >= 0)
+	} else {
+		child = n.findChild(seg)
+	}
+	if child != nil {
 		if hasMore {
-			dst = child.collectAllowedRest(next, dst)
+			dst = child.collectAllowedRest(next, dst, pct)
 		} else if child.exact != nil {
 			dst = child.exact.collectMethods(dst)
 		}
 	}
-	if n.param != nil && len(seg) > 0 {
+	if n.param != nil && len(seg) > 0 && !isMuxDotSegment(seg, pct) {
 		if hasMore {
-			dst = n.param.collectAllowedRest(next, dst)
+			dst = n.param.collectAllowedRest(next, dst, pct)
 		} else if n.param.exact != nil {
 			dst = n.param.exact.collectMethods(dst)
 		}
 	}
-	if n.multi != nil {
+	if n.multi != nil && isMuxCanonicalSubpath(rest, pct) {
 		dst = n.multi.collectMethods(dst)
 	}
 	return dst

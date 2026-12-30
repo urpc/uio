@@ -255,6 +255,9 @@ func TestStripPrefixErrorAndRedirect(t *testing.T) {
 	mux.HandleFunc("GET /unicode", func(w ResponseWriter, r *Request) {
 		Redirect(w, r, "/文件/<tag>", StatusMovedPermanently)
 	})
+	mux.HandleFunc("GET /clean-abs", func(w ResponseWriter, r *Request) {
+		Redirect(w, r, "/a/b%2Fc/../d/?q=1", StatusFound)
+	})
 
 	addr := startServer(t, mux, Options{})
 	client := &http.Client{
@@ -344,6 +347,16 @@ func TestStripPrefixErrorAndRedirect(t *testing.T) {
 	if resp.StatusCode != 301 || !strings.HasPrefix(resp.Header.Get("Location"), "/%E6%96%87%E4%BB%B6/") ||
 		strings.Contains(string(body), "<tag>") {
 		t.Fatalf("unicode redirect = %d loc=%q body=%q", resp.StatusCode, resp.Header.Get("Location"), body)
+	}
+
+	// 7. Leading-slash Redirect cleans dot-segments while preserving %2F and trailing slash.
+	resp, err = client.Get("http://" + addr + "/clean-abs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 302 || resp.Header.Get("Location") != "/a/d/?q=1" {
+		t.Fatalf("clean-abs redirect = %d loc=%q, want 302 /a/d/?q=1", resp.StatusCode, resp.Header.Get("Location"))
 	}
 }
 

@@ -17,6 +17,7 @@
 package uhttp
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"testing"
@@ -103,13 +104,78 @@ func TestEqualFold(t *testing.T) {
 	}
 }
 
+// parseURI splits a request-target into its forms (RFC 9112 §3.2) for unit and
+// fuzz tests that construct synthetic Requests without going through parseHead.
+func parseURI(raw []byte, method string) URI {
+	u := URI{Raw: raw}
+	if len(raw) > 0 && raw[0] == '/' && method != MethodConnect {
+		if q := bytes.IndexByte(raw, '?'); q >= 0 {
+			u.Path, u.RawQuery = raw[:q], raw[q+1:]
+		} else {
+			u.Path = raw
+		}
+		return u
+	}
+	if method == MethodConnect {
+		u.Host = raw
+		return u
+	}
+	if scheme, rest, ok := splitAbsoluteHTTP(raw); ok {
+		u.Scheme = scheme
+		q := bytes.IndexByte(rest, '?')
+		j := bytes.IndexByte(rest, '/')
+		if j >= 0 && (q < 0 || j < q) {
+			u.Host = rest[:j]
+			if q >= 0 {
+				u.Path, u.RawQuery = rest[j:q], rest[q+1:]
+			} else {
+				u.Path = rest[j:]
+			}
+		} else if q >= 0 {
+			u.Host = rest[:q]
+			u.Path = slashPath
+			u.RawQuery = rest[q+1:]
+		} else {
+			u.Host = rest
+			u.Path = slashPath
+		}
+		return u
+	}
+	if len(raw) == 1 && raw[0] == '*' {
+		u.Path = raw
+		return u
+	}
+	if q := bytes.IndexByte(raw, '?'); q >= 0 {
+		u.Path, u.RawQuery = raw[:q], raw[q+1:]
+	} else {
+		u.Path = raw
+	}
+	return u
+}
+
 func TestParseURIForms(t *testing.T) {
+	var emptyHdr Header
+	emptyHdr.Del("Content-Length")
+	if emptyHdr.flags != 0 {
+		t.Fatalf("Del on empty Header dirtied flags: %#x", emptyHdr.flags)
+	}
+	emptyHdr.Set("Content-Length", "5")
+	emptyHdr.Del("X-Missing")
+	if emptyHdr.flags&hdrDeleted != 0 {
+		t.Fatalf("Del of absent key falsely set hdrDeleted: %#x", emptyHdr.flags)
+	}
+	emptyHdr.Del("Content-Length")
+	if emptyHdr.flags != 0 {
+		t.Fatalf("Del emptying Header left non-zero flags: %#x", emptyHdr.flags)
+	}
 	cases := []struct {
 		method, target, path, host, scheme, query string
 	}{
 		{"GET", "/a/b?x=1", "/a/b", "", "", "x=1"},
 		{"GET", "/plain", "/plain", "", "", ""},
 		{"GET", "http://host/a?x=1", "/a", "host", "http", "x=1"},
+		{"GET", "HTTP://host/a?x=1", "/a", "host", "http", "x=1"},
+		{"GET", "HTTPS://host:8443/", "/", "host:8443", "https", ""},
 		{"GET", "https://host:8443/", "/", "host:8443", "https", ""},
 		{"GET", "http://host", "/", "host", "http", ""},
 		{"GET", "http://example.com?a=1/b", "/", "example.com", "http", "a=1/b"},

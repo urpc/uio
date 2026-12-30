@@ -565,3 +565,30 @@ func TestAdaptHandlerResponseTrailers(t *testing.T) {
 		t.Fatalf("Trailer X-Post = %q, want dynamic", got)
 	}
 }
+
+func TestAdaptHandlerStripsHostHeaderAndSupportsFullDuplex(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.EnableFullDuplex(); err != nil {
+			t.Errorf("EnableFullDuplex() = %v, want nil", err)
+		}
+		fmt.Fprintf(w, "host=%s|hdrHost=%s", r.Host, r.Header.Get("Host"))
+	})
+	addr := startServer(t, AdaptHandler(h), Options{})
+	resp, err := http.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	want := "host=" + addr + "|hdrHost="
+	if string(body) != want {
+		t.Fatalf("got %q, want %q", body, want)
+	}
+
+	// Unsupported when underlying ResponseWriter is absent or hijacked.
+	badAdapter := &httpRWAdapter{w: nil, header: make(http.Header)}
+	if err := badAdapter.EnableFullDuplex(); !errors.Is(err, http.ErrNotSupported) {
+		t.Fatalf("EnableFullDuplex(nil) = %v, want http.ErrNotSupported", err)
+	}
+}

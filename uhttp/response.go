@@ -186,6 +186,12 @@ func (w *responseWriter) recordWriteErr(err error) error {
 }
 
 func (w *responseWriter) connClosing() bool {
+	if w.hc != nil && w.hc.closedFlag.Load() {
+		return true
+	}
+	if w.direct != nil {
+		return w.direct.WriteState()&(writecontrol.StateClosing|writecontrol.StateClosed) != 0
+	}
 	if s, ok := writecontrol.StateOf(w.conn); ok {
 		return s&(writecontrol.StateClosing|writecontrol.StateClosed) != 0
 	}
@@ -1409,6 +1415,11 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 	if w.window > 0 && len(p)+autoCLGap+128 > w.window {
 		return false
 	}
+	if status == StatusOK && !w.req.Close && w.req.ProtoMinor == 1 && !w.useOwned {
+		if ok, handled := w.tryBeginAutoCLFastOK(p); handled {
+			return ok
+		}
+	}
 	var hasDate, hasConn, hasConnClose bool
 	for i := range w.header.kv {
 		k := w.header.kv[i].key
@@ -1462,13 +1473,113 @@ func (w *responseWriter) tryBeginAutoCL(p []byte) bool {
 	if w.ownedBuf != nil {
 		w.ensureOwnedCap(need)
 	}
-	var gap [autoCLGap]byte
-	w.buf = append(w.buf, gap[:]...)
+	if cap(w.buf) < need {
+		nb := make([]byte, headEnd+autoCLGap, max(cap(w.buf)*2, need))
+		copy(nb, w.buf)
+		w.buf = nb
+	} else {
+		w.buf = w.buf[:headEnd+autoCLGap]
+	}
 	w.buf = append(w.buf, p...)
 	w.autoHeadEnd = headEnd
 	w.autoCL = true
 	w.wrote = int64(len(p))
 	return true
+}
+
+func (w *responseWriter) tryBeginAutoCLFastOK(p []byte) (ok, handled bool) {
+	var head string
+	if s := coarseState.Load(); s != nil {
+		head = s.okDate
+	} else {
+		head = loadCachedDate().okDate
+	}
+	b := append(w.buf[:0], head...)
+	for i := range w.header.kv {
+		k := w.header.kv[i].key
+		v := w.header.kv[i].value
+		switch k {
+		case "Content-Type":
+			switch v {
+			case "text/plain":
+				b = append(b, "Content-Type: text/plain\r\n"...)
+			case "application/json":
+				b = append(b, "Content-Type: application/json\r\n"...)
+			case "application/octet-stream":
+				b = append(b, "Content-Type: application/octet-stream\r\n"...)
+			case "text/plain; charset=utf-8":
+				b = append(b, "Content-Type: text/plain; charset=utf-8\r\n"...)
+			case "application/json; charset=utf-8":
+				b = append(b, "Content-Type: application/json; charset=utf-8\r\n"...)
+			case "text/html; charset=utf-8":
+				b = append(b, "Content-Type: text/html; charset=utf-8\r\n"...)
+			default:
+				b = appendFastHeaderVal(b, k, v)
+			}
+		case "Content-Encoding":
+			switch v {
+			case "gzip":
+				b = append(b, "Content-Encoding: gzip\r\n"...)
+			case "br":
+				b = append(b, "Content-Encoding: br\r\n"...)
+			default:
+				b = appendFastHeaderVal(b, k, v)
+			}
+		case "Content-Length", "Transfer-Encoding", "Trailer":
+			w.buf = b[:0]
+			return false, true
+		default:
+			var clean bool
+			b, clean = appendFastHeaderOther(b, k, v)
+			if !clean {
+				w.buf = b[:0]
+				return false, false
+			}
+		}
+	}
+	headEnd := len(b)
+	need := headEnd + autoCLGap + len(p)
+	if w.window > 0 && need > w.window {
+		w.buf = b[:0]
+		return false, true
+	}
+	if cap(b) < need {
+		nb := make([]byte, headEnd+autoCLGap, max(cap(b)*2, need))
+		copy(nb, b)
+		b = nb
+	} else {
+		b = b[:headEnd+autoCLGap]
+	}
+	b = append(b, p...)
+	w.status = StatusOK
+	w.wroteHeader = true
+	w.buf = b
+	w.autoHeadEnd = headEnd
+	w.autoCL = true
+	w.wrote = int64(len(p))
+	return true, true
+}
+
+func writeAutoCLHeader(buf []byte, off, n int) int {
+	copy(buf[off:], "Content-Length: ")
+	off += len("Content-Length: ")
+	switch {
+	case n < 10:
+		buf[off] = byte('0' + n)
+		off++
+	case n < 100:
+		buf[off] = byte('0' + n/10)
+		buf[off+1] = byte('0' + n%10)
+		off += 2
+	default:
+		b := strconv.AppendInt(buf[off:off], int64(n), 10)
+		off += len(b)
+	}
+	buf[off] = '\r'
+	buf[off+1] = '\n'
+	buf[off+2] = '\r'
+	buf[off+3] = '\n'
+	return off + 4
 }
 
 // commitAutoChunked transitions an autoCL-buffered response to chunked (HTTP/1.1)
@@ -1970,13 +2081,9 @@ func (w *responseWriter) finish() (retErr error) {
 		} else {
 			bodyStart := w.autoHeadEnd + autoCLGap
 			bodyLen := len(w.buf) - bodyStart
-			var clBuf [32]byte
-			clLine := append(clBuf[:0], "Content-Length: "...)
-			clLine = strconv.AppendInt(clLine, int64(bodyLen), 10)
-			clLine = append(clLine, '\r', '\n', '\r', '\n')
-			copy(w.buf[w.autoHeadEnd:], clLine)
-			copy(w.buf[w.autoHeadEnd+len(clLine):], w.buf[bodyStart:])
-			w.buf = w.buf[:w.autoHeadEnd+len(clLine)+bodyLen]
+			clEnd := writeAutoCLHeader(w.buf, w.autoHeadEnd, bodyLen)
+			copy(w.buf[clEnd:], w.buf[bodyStart:bodyStart+bodyLen])
+			w.buf = w.buf[:clEnd+bodyLen]
 			w.autoCL = false
 			w.hasCL = true
 			w.contentLen = int64(bodyLen)

@@ -249,6 +249,7 @@ type asyncState struct {
 	body            *streamBody // nil unless streaming a body through the window
 	bodyBuf         *uio.Buffer // optional detached pooled inbound buffer backing bodyView
 	key             uint32      // executor shard key
+	inlineBody      bool        // small fixed-length or chunked body already captured in onReadLoop
 	window          int         // outbound backpressure window for responseWriter
 	batchCount      int         // batched pipelined requests in this task (<=1: single request)
 	batchServed     int         // batched requests completed so far in runBatch (for accurate stats on panic)
@@ -310,6 +311,7 @@ func acquireAsyncState(hc *httpConn) *asyncState {
 	a := asyncPool.Get()
 	a.hc = hc
 	a.head = a.head[:0]
+	a.inlineBody = false
 	a.rw.hc = hc
 	a.rw.conn = hc.conn
 	a.rw.req = &a.req
@@ -350,6 +352,7 @@ func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
 		}
 		a.batchCount = 0
 		a.batchServed = 0
+		a.inlineBody = false
 		a.abortedDeferred = false
 		a.pipelineCapped = false
 		a.deferAB = nil
@@ -419,6 +422,7 @@ func (a *asyncState) recycleToPool() {
 	a.bodyView = nil
 	a.body = nil
 	a.ab = asyncBody{}
+	a.inlineBody = false
 	a.abortedDeferred = false
 	a.pipelineCapped = false
 	a.deferAB = nil
@@ -447,6 +451,7 @@ func (a *asyncState) recycleToPool() {
 	a.req.ctx = nil
 	a.req.Header.release()
 	a.req.Trailer.release()
+	a.req.unescUsed = 0
 	a.req.resetPathParams()
 	asyncPool.Put(a)
 }
@@ -732,11 +737,6 @@ func (a *asyncState) abortRun(recovered any) {
 
 //go:noinline
 func (a *asyncState) setupBody(req *Request) *asyncBody {
-	if a.hasSmallBody {
-		a.smallReader.Reset(a.bodyView)
-		req.Body = &a.smallReader
-		return nil
-	}
 	a.ab = asyncBody{src: a.body, remaining: req.ContentLength, consumed: &a.consumed}
 	ab := &a.ab
 	if req.ExpectContinue {
@@ -910,7 +910,10 @@ func (a *asyncState) run() {
 	req := &a.req
 
 	var ab *asyncBody
-	if a.hasSmallBody || req.hasBody() {
+	if a.hasSmallBody {
+		a.smallReader.Reset(a.bodyView)
+		req.Body = &a.smallReader
+	} else if req.hasBody() {
 		ab = a.setupBody(req)
 	} else {
 		req.Body = noBody
@@ -918,8 +921,7 @@ func (a *asyncState) run() {
 	a.deferAB = ab
 	a.rw.resetAsync(a.respBuf, a.window)
 	if a.handler == nil {
-		a.rw.WriteHeader(StatusNotFound)
-		_, _ = a.rw.WriteString("not found\n")
+		errorReply(&a.rw, "", "404 page not found\n", StatusNotFound)
 	} else {
 		a.handler.ServeHTTP(&a.rw, req)
 	}
@@ -1143,8 +1145,7 @@ func (a *asyncState) runBatch(hc *httpConn, finished *bool) {
 			a.rw.batchTrailing = a.head[a.batchEnds[i]:]
 		}
 		if a.handler == nil {
-			a.rw.WriteHeader(StatusNotFound)
-			_, _ = a.rw.WriteString("not found\n")
+			Error(&a.rw, "404 page not found", StatusNotFound)
 		} else {
 			a.handler.ServeHTTP(&a.rw, req)
 		}
@@ -1263,6 +1264,13 @@ func (hc *httpConn) dispatchAsync() error {
 	hc.state = stateAsync
 	hc.stream = nil
 	switch {
+	case a.inlineBody:
+		a.inlineBody = false
+		a.progressAt.Store(0)
+		a.remaining = 0
+		a.finished = true
+		a.hasSmallBody = true
+		a.consumed.Store(true)
 	case req.Chunked:
 		if !req.ExpectContinue {
 			if chunk := hc.conn.PeekChunk(); len(chunk) > 0 {

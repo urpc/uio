@@ -282,6 +282,21 @@ func TestParseHeadMalformed(t *testing.T) {
 		{"invalid-header-key", "GET / HTTP/1.1\r\nX Y: v\r\n\r\n", ErrBadRequest},
 		{"no-colon", "GET / HTTP/1.1\r\nBadHeader\r\n\r\n", ErrBadRequest},
 		{"incomplete-head", "GET / HTTP/1.1\r\nHost: x\r\n", ErrBadRequest},
+		{"bad-pct-hex-path", "POST /api/v1/json/%ZZ HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"truncated-pct-1", "GET /api/% HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"truncated-pct-2", "GET /api/%2 HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"truncated-pct-before-query", "GET /api/%2?a=1 HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"fragment-in-path", "GET /api#frag HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"fragment-in-query", "GET /api?a=1#frag HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"relative-target", "GET foo/bar HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"asterisk-with-query", "OPTIONS *?a=1 HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"connect-origin-path", "CONNECT /tunnel HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"abs-empty-host", "GET http:///path HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"abs-empty-host-query", "GET http://?a=1 HTTP/1.1\r\nHost: x\r\n\r\n", ErrBadRequest},
+		{"abs-userinfo", "GET http://user@example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n", ErrBadRequest},
+		{"abs-bad-pct-path", "GET http://example.com/%ZZ HTTP/1.1\r\nHost: example.com\r\n\r\n", ErrBadRequest},
+		{"abs-bad-pct-host", "GET http://exam%ZZple.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n", ErrBadRequest},
+		{"abs-fragment", "GET http://example.com/a#f HTTP/1.1\r\nHost: example.com\r\n\r\n", ErrBadRequest},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -290,6 +305,16 @@ func TestParseHeadMalformed(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, c.err)
 			}
 		})
+	}
+
+	// Valid absolute-form with uppercase scheme, percent-encoded path, and noisy query.
+	var absReq Request
+	if err := parseHead([]byte("GET HTTP://example.com:8080/a%20b?bad=%ZZ&ok=1! HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"), &absReq, lim); err != nil {
+		t.Fatalf("uppercase absolute-form err = %v", err)
+	}
+	if string(absReq.URI.Scheme) != "http" || string(absReq.URI.Host) != "example.com:8080" ||
+		string(absReq.URI.Path) != "/a%20b" || !absReq.pathHasPct {
+		t.Fatalf("parsed absReq = %+v pathHasPct=%v", absReq.URI, absReq.pathHasPct)
 	}
 }
 

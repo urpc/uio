@@ -41,7 +41,7 @@ func StripPrefix(prefix string, h Handler) Handler {
 	prefixBytes := []byte(prefix)
 	return HandlerFunc(func(w ResponseWriter, r *Request) {
 		if !bytes.HasPrefix(r.URI.Path, prefixBytes) {
-			Error(w, "404 page not found", StatusNotFound)
+			errorReply(w, "", "404 page not found\n", StatusNotFound)
 			return
 		}
 		orig := r.URI.Path
@@ -67,12 +67,20 @@ func StripPrefix(prefix string, h Handler) Handler {
 // HTTP status code (matching net/http.Error). It does not otherwise end the
 // request; the caller should ensure no further writes are done to w.
 func Error(w ResponseWriter, msg string, code int) {
+	errorReply(w, msg, "", code)
+}
+
+func errorReply(w ResponseWriter, msg, line string, code int) {
 	h := w.Header()
 	// Delete any prior Content-Length so it cannot mismatch the error body.
 	h.Del("Content-Length")
 	h.Set("Content-Type", "text/plain; charset=utf-8")
 	h.Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(code)
+	if line != "" {
+		_, _ = w.WriteString(line)
+		return
+	}
 	_, _ = w.WriteString(msg)
 	_, _ = w.WriteString("\n")
 }
@@ -86,34 +94,32 @@ func Error(w ResponseWriter, msg string, code int) {
 // with an escaped link is written; other methods receive headers only.
 func Redirect(w ResponseWriter, r *Request, target string, code int) {
 	if u, err := url.Parse(target); err == nil && u.Scheme == "" && u.Host == "" {
-		if target == "" || target[0] != '/' {
-			// Resolve relative path against request path directory.
-			oldPath := ""
-			if r != nil {
-				oldPath = string(r.URI.Path)
-			}
-			if oldPath == "" {
-				oldPath = "/"
-			}
-			oldDir, _ := path.Split(oldPath)
-			query := ""
-			if i := strings.IndexByte(target, '?'); i >= 0 {
-				query = target[i:]
-				target = target[:i]
-			}
-			if target == "" {
-				target = oldPath + query
-			} else {
-				trailing := strings.HasSuffix(target, "/")
-				target = path.Clean(oldDir + target)
-				if trailing && !strings.HasSuffix(target, "/") {
-					target += "/"
-				}
-				target += query
-			}
+		oldPath := ""
+		if r != nil {
+			oldPath = string(r.URI.Path)
 		}
+		if oldPath == "" {
+			oldPath = "/"
+		}
+		if target == "" || target[0] != '/' {
+			oldDir, _ := path.Split(oldPath)
+			target = oldDir + target
+		}
+		var query string
+		if i := strings.IndexByte(target, '?'); i >= 0 {
+			target, query = target[:i], target[i:]
+		}
+		trailing := strings.HasSuffix(target, "/")
+		target = path.Clean(target)
+		if trailing && !strings.HasSuffix(target, "/") {
+			target += "/"
+		}
+		target += query
 	}
+	writeRedirectResponse(w, r, target, code)
+}
 
+func writeRedirectResponse(w ResponseWriter, r *Request, target string, code int) {
 	escaped := hexEscapeNonASCII(target)
 	h := w.Header()
 	hadCT := h.Get("Content-Type") != ""
@@ -124,12 +130,15 @@ func Redirect(w ResponseWriter, r *Request, target string, code int) {
 	w.WriteHeader(code)
 
 	if !hadCT && r != nil && r.Method == MethodGet {
-		label := http.StatusText(code)
+		label := statusText(code)
 		if label == "" {
 			label = "Redirect"
 		}
-		body := "<a href=\"" + html.EscapeString(target) + "\">" + label + "</a>.\n\n"
-		_, _ = w.WriteString(body)
+		_, _ = w.WriteString(`<a href="`)
+		_, _ = w.WriteString(html.EscapeString(target))
+		_, _ = w.WriteString(`">`)
+		_, _ = w.WriteString(label)
+		_, _ = w.WriteString("</a>.\n\n")
 	}
 }
 

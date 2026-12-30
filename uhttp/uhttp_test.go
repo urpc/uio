@@ -31,6 +31,8 @@ func TestStatusText(t *testing.T) {
 		413: "Content Too Large", 414: "URI Too Long", 417: "Expectation Failed",
 		431: "Request Header Fields Too Large", 500: "Internal Server Error",
 		501: "Not Implemented", 502: "Bad Gateway", 503: "Service Unavailable", 505: "HTTP Version Not Supported",
+		201: "Created", 202: "Accepted", 206: "Partial Content",
+		409: "Conflict", 422: "Unprocessable Entity", 429: "Too Many Requests",
 	}
 	for code, want := range cases {
 		if got := statusText(code); got != want {

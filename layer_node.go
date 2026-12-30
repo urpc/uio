@@ -486,6 +486,10 @@ type layerDirectSender struct {
 	ds writecontrol.DirectSocket
 }
 
+func (d *layerDirectSender) WriteState() writecontrol.StateBits {
+	return d.l.offTurnWriteState()
+}
+
 func (d *layerDirectSender) WriteDirect(p []byte) (int, bool, error) {
 	if len(p) == 0 {
 		return 0, true, nil

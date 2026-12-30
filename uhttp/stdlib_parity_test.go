@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -546,4 +547,92 @@ func TestResponseControllerDeadlinesClearedOnKeepAliveAndSmallFileAutoCL(t *test
 		t.Fatalf("hijacked SetReadDeadline = %v, want http.ErrNotSupported", err)
 	}
 	rw.clearCustomDeadlines()
+}
+
+func TestQueryValueZeroAllocAndInlineBodyCoalesced(t *testing.T) {
+	// 1. QueryValue zero-allocation check for multi-byte unescaped values.
+	var sr Request
+	sr.URI.RawQuery = []byte("a=1345&b=4299&empty=&c=hello_world")
+	var sink string
+	allocs := testing.AllocsPerRun(1000, func() {
+		sink = sr.QueryValue("a")
+		sink = sr.QueryValue("b")
+		sink = sr.QueryValue("c")
+	})
+	if allocs != 0 {
+		t.Fatalf("QueryValue unescaped allocs = %.2f, want 0 (sink=%q)", allocs, sink)
+	}
+	if sr.QueryValue("a") != "1345" || sr.QueryValue("b") != "4299" || sr.QueryValue("empty") != "" || sr.QueryValue("c") != "hello_world" {
+		t.Fatalf("QueryValue unexpected result")
+	}
+
+	// 2. Single-chunk inline fixed-length & chunked POST bodies coexisting with:
+	//    - %-escaped wildcard PathValue (unescapeToScratch in a.head tail must not clobber bodyView),
+	//    - r.RawHead() exact header boundary (excluding body bytes),
+	//    - pipelined GET / POST-CL / POST-chunked in one TCP write,
+	//    - autoCL fast-OK responses across 1-digit, 2-digit, and 3-digit body lengths.
+	mux := NewServeMux()
+	mux.HandleFunc("POST /items/{name}", func(w ResponseWriter, r *Request) {
+		name := r.PathValue("name")
+		q := r.QueryValue("tag")
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			Error(w, err.Error(), StatusBadRequest)
+			return
+		}
+		if !bytes.HasSuffix(r.RawHead(), []byte("\r\n\r\n")) || bytes.Count(r.RawHead(), []byte("\r\n\r\n")) != 1 {
+			t.Errorf("RawHead did not stop at exact header CRLFCRLF: %q", r.RawHead())
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.WriteString(name + "|" + q + "|" + string(body))
+	})
+	mux.HandleFunc("GET /sized/{n}", func(w ResponseWriter, r *Request) {
+		n := 0
+		fmt.Sscanf(r.PathValue("n"), "%d", &n)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.QueryValue("customDate") == "1" {
+			w.Header().Set("date", "Wed, 30 Dec 2026 00:00:00 GMT")
+		}
+		_, _ = w.Write(bytes.Repeat([]byte("x"), n))
+	})
+
+	addr := startServer(t, mux, Options{})
+	c, br := dial(t, addr)
+	defer c.Close()
+
+	// Send 5 pipelined requests (POST-CL + POST-chunked + 1-digit/2-digit/3-digit GET autoCL) in one write.
+	wire := strings.Join([]string{
+		"POST /items/foo%20bar?tag=alpha1 HTTP/1.1\r\nHost: x\r\nContent-Length: 7\r\n\r\npayload",
+		"POST /items/baz%2Fqux?tag=beta22 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nchunk\r\n4\r\n-end\r\n0\r\n\r\n",
+		"GET /sized/5 HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET /sized/42 HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET /sized/300?customDate=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+	}, "")
+	if _, err := io.WriteString(c, wire); err != nil {
+		t.Fatal(err)
+	}
+
+	wants := []struct {
+		method string
+		body   string
+		cl     int64
+	}{
+		{"POST", "foo bar|alpha1|payload", 22},
+		{"POST", "baz/qux|beta22|chunk-end", 24},
+		{"GET", strings.Repeat("x", 5), 5},
+		{"GET", strings.Repeat("x", 42), 42},
+		{"GET", strings.Repeat("x", 300), 300},
+	}
+	for i, w := range wants {
+		resp := readResp(t, br, w.method)
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || string(b) != w.body || resp.ContentLength != w.cl {
+			t.Fatalf("resp %d: status=%d cl=%d body=%q err=%v, want (200, %d, %q)",
+				i, resp.StatusCode, resp.ContentLength, b, err, w.cl, w.body)
+		}
+		if i == 4 && resp.Header.Get("Date") != "Wed, 30 Dec 2026 00:00:00 GMT" {
+			t.Fatalf("resp 4 custom Date = %q", resp.Header.Get("Date"))
+		}
+	}
 }

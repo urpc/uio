@@ -67,7 +67,9 @@ type Request struct {
 	extraParams []pathParam  // overflow when a route binds more than 8 parameters
 	nparams     uint8        // active entries in params (0..8)
 
-	bodyClaim bool // ReceiveFile/SpliceTo/MultipartStream claim the body once (handler goroutine only)
+	bodyClaim  bool   // ReceiveFile/SpliceTo/MultipartStream claim the body once (handler goroutine only)
+	pathHasPct bool   // true when parseRequestLine saw at least one '%'-escape in URI.Path
+	unescUsed  uint16 // bytes claimed in async.head[len(async.head):cap(async.head)] for unescaped PathValues
 }
 
 type pathParam struct {
@@ -90,8 +92,10 @@ func (r *Request) reset(remote netip.AddrPort) {
 	r.head = nil
 	r.ctx = nil
 	r.tlsState = nil
+	r.unescUsed = 0
 	r.resetPathParams()
 	r.bodyClaim = false
+	r.pathHasPct = false
 }
 
 func (r *Request) resetPathParams() {
@@ -108,7 +112,8 @@ func (r *Request) resetPathParams() {
 	}
 }
 
-func (r *Request) rollbackPathParams(savedN uint8, savedExtra int) {
+func (r *Request) rollbackPathParams(savedN uint8, savedExtra int, savedUnesc uint16) {
+	r.unescUsed = savedUnesc
 	if r.nparams != savedN {
 		for i := savedN; i < r.nparams; i++ {
 			r.params[i].name = ""
@@ -135,17 +140,18 @@ func (r *Request) addPathParam(name string, value []byte) {
 	r.extraParams = append(r.extraParams, pathParam{name: name, value: value})
 }
 
-// PathValue returns the value for the named path wildcard bound by ServeMux,
-// or "" if not present. The returned string aliases r.URI.Path and is valid
-// for the duration of the handler call; copy it if retained beyond the call.
+// PathValue returns the value for the named path wildcard bound by ServeMux
+// (percent-unescaped per path segment), or "" if not present. The returned
+// string aliases the connection's request buffer and is valid for the duration
+// of the handler call; copy it if retained beyond the call.
 func (r *Request) PathValue(name string) string {
 	return b2s(r.PathValueBytes(name))
 }
 
 // PathValueBytes returns the value for the named path wildcard bound by
-// ServeMux as a read-only zero-copy byte slice aliasing r.URI.Path, or nil if
-// not present. Do not mutate the returned bytes; copy them if retained beyond
-// the handler call.
+// ServeMux (percent-unescaped per path segment) as a read-only zero-copy byte
+// slice aliasing the connection's request buffer, or nil if not present. Do
+// not mutate the returned bytes; copy them if retained beyond the handler call.
 func (r *Request) PathValueBytes(name string) []byte {
 	for i := uint8(0); i < r.nparams; i++ {
 		if r.params[i].name == name {
@@ -158,6 +164,29 @@ func (r *Request) PathValueBytes(name string) []byte {
 		}
 	}
 	return nil
+}
+
+// unescapeToScratch percent-decodes src into the unused tail capacity of the
+// request's pooled head buffer when space permits (keeping raw request bytes
+// in a.head[:len(a.head)] untouched), falling back to a dedicated slice only
+// for synthetic Requests or when head capacity is full.
+func (r *Request) unescapeToScratch(src []byte) []byte {
+	if a := r.async; a != nil {
+		start := len(a.head) + int(r.unescUsed)
+		if cap(a.head)-start >= len(src) {
+			dst := a.head[start : start+len(src)]
+			n := decodePercent(dst, src)
+			if n <= 0xffff-int(r.unescUsed) {
+				r.unescUsed += uint16(n)
+			} else {
+				r.unescUsed = 0xffff
+			}
+			return dst[:n]
+		}
+	}
+	dst := make([]byte, len(src))
+	n := decodePercent(dst, src)
+	return dst[:n]
 }
 
 // SetPathValue sets name to value so handlers and tests can inspect or
@@ -353,6 +382,8 @@ func (r *Request) WithContext(ctx context.Context) *Request {
 		params:          r.params,
 		nparams:         r.nparams,
 		bodyClaim:       r.bodyClaim,
+		pathHasPct:      r.pathHasPct,
+		unescUsed:       r.unescUsed,
 	}
 	if len(r.extraParams) > 0 {
 		r2.extraParams = append([]pathParam(nil), r.extraParams...)
@@ -407,6 +438,7 @@ func (r *Request) Clone(ctx context.Context) *Request {
 		ctx:             ctx,
 		tlsState:        tlsCopy,
 		nparams:         r.nparams,
+		pathHasPct:      r.pathHasPct,
 	}
 	for i := uint8(0); i < r.nparams; i++ {
 		r2.params[i] = pathParam{
@@ -545,9 +577,15 @@ func (r *Request) Query() url.Values {
 
 // QueryValue returns the first query parameter value for key from
 // r.URI.RawQuery without allocating a url.Values map. Returns "" if absent or
-// malformed.
+// malformed. Returned values may alias the connection's request buffer for the
+// duration of the handler call; copy with strings.Clone if retained beyond it.
 func (r *Request) QueryValue(key string) string {
+	const maxQueryParams = 10000 // matches net/url.ParseQuery defaultMaxParams
 	raw := r.URI.RawQuery
+	if len(raw) >= maxQueryParams && bytes.Count(raw, []byte{'&'})+1 > maxQueryParams {
+		return ""
+	}
+nextPair:
 	for len(raw) > 0 {
 		var pair []byte
 		if i := bytes.IndexByte(raw, '&'); i >= 0 {
@@ -555,39 +593,52 @@ func (r *Request) QueryValue(key string) string {
 		} else {
 			pair, raw = raw, nil
 		}
-		if len(pair) == 0 || bytes.IndexByte(pair, ';') >= 0 {
+		if len(pair) == 0 {
 			continue
 		}
+		eq := -1
+		var kEsc, vEsc bool
+		for j := 0; j < len(pair); j++ {
+			switch pair[j] {
+			case ';':
+				continue nextPair
+			case '=':
+				if eq < 0 {
+					eq = j
+				}
+			case '%', '+':
+				if eq < 0 {
+					kEsc = true
+				} else {
+					vEsc = true
+				}
+			}
+		}
 		var k, v []byte
-		if eq := bytes.IndexByte(pair, '='); eq >= 0 {
+		if eq >= 0 {
 			k, v = pair[:eq], pair[eq+1:]
 		} else {
 			k = pair
 		}
-		var ks string
-		if bytes.IndexAny(k, "%+") >= 0 {
-			var err error
-			ks, err = url.QueryUnescape(string(k))
-			if err != nil {
+		if kEsc {
+			ks, err := url.QueryUnescape(b2s(k))
+			if err != nil || ks != key {
 				continue
 			}
-		} else {
-			ks = b2s(k)
-		}
-		if ks != key {
+		} else if len(k) != len(key) || b2s(k) != key {
 			continue
 		}
 		if len(v) == 0 {
 			return ""
 		}
-		if bytes.IndexAny(v, "%+") >= 0 {
-			vs, err := url.QueryUnescape(string(v))
+		if vEsc {
+			vs, err := url.QueryUnescape(b2s(v))
 			if err != nil {
 				continue
 			}
 			return vs
 		}
-		return string(v)
+		return b2s(v)
 	}
 	return ""
 }

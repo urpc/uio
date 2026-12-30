@@ -95,6 +95,28 @@ func TestDifferentialAgainstNetHTTP(t *testing.T) {
 	stdMux.HandleFunc("/redirect-abs", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/dest/你好?x=1", http.StatusMovedPermanently)
 	})
+	stdMux.HandleFunc("/redirect-clean", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/a/b/../c/?x=1", http.StatusFound)
+	})
+	stdMux.HandleFunc("GET /exact-health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("exact-health"))
+	})
+	stdMux.HandleFunc("GET /sub-health/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("sub-health"))
+	})
+	stdMux.HandleFunc("GET /health/{seg}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("seg=" + r.PathValue("seg")))
+	})
+	stdMux.HandleFunc("GET /pct/a", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("pct-a"))
+	})
+	stdMux.HandleFunc("GET /only-get", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
 	stdMux.Handle("/stripped/", http.StripPrefix("/stripped", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte(r.URL.Path))
@@ -296,6 +318,28 @@ func TestDifferentialAgainstNetHTTP(t *testing.T) {
 		nativeMux.HandleFunc("GET /redirect-abs", func(w ResponseWriter, r *Request) {
 			Redirect(w, r, "/dest/你好?x=1", StatusMovedPermanently)
 		})
+		nativeMux.HandleFunc("GET /redirect-clean", func(w ResponseWriter, r *Request) {
+			Redirect(w, r, "/a/b/../c/?x=1", StatusFound)
+		})
+		nativeMux.HandleFunc("GET /exact-health", func(w ResponseWriter, r *Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.WriteString("exact-health")
+		})
+		nativeMux.HandleFunc("GET /sub-health/", func(w ResponseWriter, r *Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.WriteString("sub-health")
+		})
+		nativeMux.HandleFunc("GET /health/{seg}", func(w ResponseWriter, r *Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.WriteString("seg=" + r.PathValue("seg"))
+		})
+		nativeMux.HandleFunc("GET /pct/a", func(w ResponseWriter, r *Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.WriteString("pct-a")
+		})
+		nativeMux.HandleFunc("GET /only-get", func(w ResponseWriter, r *Request) {
+			_, _ = w.WriteString("ok")
+		})
 		nativeMux.Handle("GET /stripped/{rest...}", StripPrefix("/stripped", HandlerFunc(func(w ResponseWriter, r *Request) {
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = w.Write(r.URI.Path)
@@ -326,7 +370,15 @@ func TestDifferentialAgainstNetHTTP(t *testing.T) {
 			{name: "error", method: "GET", target: "/error"},
 			{name: "redirect-rel", method: "GET", target: "/redirect-rel"},
 			{name: "redirect-abs", method: "GET", target: "/redirect-abs"},
+			{name: "redirect-clean", method: "GET", target: "/redirect-clean"},
 			{name: "strip-prefix", method: "GET", target: "/stripped/items/42"},
+			{name: "pct-slash-exact-404", method: "GET", target: "/exact-health/%2F"},
+			{name: "pct-slash-subtree-200", method: "GET", target: "/sub-health/%2F"},
+			{name: "pct-dotdot-in-seg", method: "GET", target: "/health/foo%2F..%2Fbar"},
+			{name: "pct-static", method: "GET", target: "/pct/%61"},
+			{name: "mux-404-get", method: "GET", target: "/no-such-route"},
+			{name: "mux-404-head", method: "HEAD", target: "/no-such-route"},
+			{name: "mux-405-post", method: "POST", target: "/only-get"},
 			{
 				name:    "cookies",
 				method:  "GET",
@@ -351,7 +403,7 @@ func TestDifferentialAgainstNetHTTP(t *testing.T) {
 			if uResp.StatusCode != stdResp.StatusCode || !bytes.Equal(uBody, stdBody) {
 				t.Fatalf("%s mismatch: status (%d vs %d) body (%q vs %q)", tc.name, uResp.StatusCode, stdResp.StatusCode, uBody, stdBody)
 			}
-			for _, hdr := range []string{"Content-Type", "Location", "X-Content-Type-Options"} {
+			for _, hdr := range []string{"Content-Type", "Location", "X-Content-Type-Options", "Allow"} {
 				ug, sg := uResp.Header.Get(hdr), stdResp.Header.Get(hdr)
 				if hdr == "Location" {
 					// RFC 3986 §2.1 prefers uppercase %XX (used by uhttp); net/http emits lowercase %xx.
@@ -391,6 +443,52 @@ func TestDifferentialAgainstNetHTTP(t *testing.T) {
 			c.Close()
 			if r2.StatusCode != 200 || string(b2) != "hello world" {
 				t.Fatalf("%s req2 after unread drain: status=%d body=%q", srv.name, r2.StatusCode, b2)
+			}
+		}
+	})
+
+	// Raw wire parity against net/http for OPTIONS * and invalid %ZZ path rejection.
+	t.Run("raw-wire-options-asterisk-and-bad-percent", func(t *testing.T) {
+		nativeMux := NewServeMux()
+		nativeMux.HandleFunc("GET /ok", func(w ResponseWriter, _ *Request) { _, _ = w.WriteString("ok") })
+		nativeAddr := startServer(t, nativeMux, Options{})
+
+		for _, rawReq := range []struct {
+			name       string
+			wire       string
+			method     string
+			wantStatus int
+		}{
+			{
+				name:       "options-asterisk",
+				wire:       "OPTIONS * HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+				method:     "OPTIONS",
+				wantStatus: 200,
+			},
+			{
+				name:       "bad-percent-path",
+				wire:       "POST /api/v1/json/%ZZ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+				method:     "POST",
+				wantStatus: 400,
+			},
+		} {
+			for _, srv := range []struct {
+				name string
+				addr string
+			}{{"net/http", stdAddr}, {"uhttp-adapt", uAddr}, {"uhttp-native", nativeAddr}} {
+				c, err := net.DialTimeout("tcp", srv.addr, 2*time.Second)
+				if err != nil {
+					t.Fatalf("%s %s dial: %v", srv.name, rawReq.name, err)
+				}
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				_, _ = io.WriteString(c, rawReq.wire)
+				resp := readResp(t, bufio.NewReader(c), rawReq.method)
+				_, _ = io.ReadAll(resp.Body)
+				resp.Body.Close()
+				c.Close()
+				if resp.StatusCode != rawReq.wantStatus {
+					t.Fatalf("%s %s: status = %d, want %d", srv.name, rawReq.name, resp.StatusCode, rawReq.wantStatus)
+				}
 			}
 		}
 	})
@@ -442,6 +540,7 @@ func FuzzQueryValueMatchesStdlib(f *testing.F) {
 		{"k%3D1=v%262", "k=1"},
 		{"&&&a=1&&a=2", "a"},
 		{";a=1", "a"},
+		{"a=1" + strings.Repeat("&", 10000), "a"},
 	}
 	for _, s := range seeds {
 		f.Add(s.q, s.k)

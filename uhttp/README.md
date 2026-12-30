@@ -166,15 +166,19 @@ srv := uhttp.NewServer(uhttp.Options{Handler: mux})
 - **Patterns**: optional method prefix (`GET` matches `HEAD` unless `HEAD` is
   registered separately), static paths (O(1) flat lookup), single-segment
   wildcards (`{id}`), catch-all wildcards (`{path...}`), subtree prefixes
-  (`/files/`), and exact-end anchors (`/{$}`). Invalid or conflicting patterns
-  panic on registration.
+  (`/files/`), and exact-end anchors (`/{$}`). Pattern segments and incoming
+  paths are percent-unescaped segment by segment (`%2F` stays within its
+  segment per RFC 3986 §2.2). Invalid or conflicting patterns panic on
+  registration.
 - **Zero-copy parameters**: `r.PathValue(name)` and `r.PathValueBytes(name)`
-  alias `r.URI.Path` for the duration of the handler call (copy if retained).
-- **Redirects & fallbacks**: non-canonical paths (`//`, `/.`, `/..`) and missing
-  trailing slashes on subtrees redirect automatically (`301` for `GET`/`HEAD`,
-  `307` for other methods, preserving query strings). Unmatched routes invoke
-  `NotFound` (default `404`) or `MethodNotAllowed` after setting `Allow`
-  (default `405`).
+  return percent-unescaped values aliasing the request's pooled head buffer for
+  the duration of the handler call (copy if retained).
+- **Redirects & fallbacks**: non-canonical paths (`//`, `/.`, `/..`, `%2e`,
+  `%2e%2e`) and missing trailing slashes on subtrees redirect automatically
+  (`301` for `GET`/`HEAD`, `307` for other methods, preserving query strings).
+  `OPTIONS *` defaults to `200 OK` (and may be overridden by registering
+  `"OPTIONS *"`), while unmatched routes invoke `NotFound` (default
+  `404`) or `MethodNotAllowed` after setting `Allow` (default `405`).
 - **Helpers & request accessors**: `StripPrefix`, `Error`, `Redirect`, and
   `SetCookie` mirror `net/http`'s convenience helpers. On
   `Request`, `Query` / `QueryValue`, `Cookies` / `Cookie`, `BasicAuth`, `TLS`,
@@ -203,8 +207,8 @@ log.Fatal(srv.Serve("tcp://:8080"))
 
 The adapter rebuilds a `net/http.Request` (including `r.TLS` and chunked
 `r.Trailer`) and adapts the `ResponseWriter`, supporting `http.Flusher`,
-`http.ResponseController` (`Flush`, `SetReadDeadline`, `SetWriteDeadline` with
-automatic reset across keep-alive), and `io.ReaderFrom` → `SendFile` fast paths
+`http.ResponseController` (`Flush`, `EnableFullDuplex`, `SetReadDeadline`,
+`SetWriteDeadline` with automatic reset across keep-alive), and `io.ReaderFrom` → `SendFile` fast paths
 (`http.FileServer` / `http.ServeContent`). Because it allocates per request
 (header map, URL, string copies), prefer a native `Handler` for hot routes. For
 an absolute-form target the request authority comes from the URI, not the `Host`
@@ -632,8 +636,9 @@ inject a field.
 - **Hijacked / upgraded requests are retired to GC, not recycled — mind head
   buffer pinning.** After `Hijack` / `SwitchProtocols` (including
   `uws.Server.UpgradeUHTTP`), uhttp does not recycle the request's head buffer
-  back to the pool, so strings read from `r.Header.Get(...)` or `r.PathValue(...)`
-  are never overwritten by later HTTP requests. However, because every parsed
+  back to the pool, so strings read from `r.Header.Get(...)`, `r.PathValue(...)`,
+  or `r.QueryValue(...)` are never overwritten by later HTTP requests. However,
+  because every parsed
   header string aliases that single head buffer (typically ~1 KiB), **storing
   even one uncloned header string on a long-lived WebSocket or tunnel session
   pins the entire ~1 KiB head buffer in memory for the connection's lifetime**

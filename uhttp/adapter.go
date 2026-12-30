@@ -49,6 +49,10 @@ func AdaptHandler(h http.Handler) Handler {
 }
 
 func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
+	if r.Method == MethodOptions && isAsteriskTarget(r, r.URI.Path) {
+		w.WriteHeader(StatusOK)
+		return
+	}
 	proto := Version11
 	if r.ProtoMajor == 1 && r.ProtoMinor == 0 {
 		proto = Version10
@@ -72,6 +76,9 @@ func (a *httpAdapter) ServeHTTP(w ResponseWriter, r *Request) {
 		TLS:           r.TLS(),
 	}).WithContext(r.Context())
 	for key, value := range r.Header.All() {
+		if equalFoldLower(key, "host") {
+			continue
+		}
 		hr.Header.Add(string(key), string(value))
 	}
 	if r.Chunked {
@@ -238,6 +245,17 @@ func (a *httpRWAdapter) SetReadDeadline(deadline time.Time) error {
 	}
 	rw.customReadDL = true
 	return rw.conn.SetReadDeadline(deadline)
+}
+
+// EnableFullDuplex implements the interface recognized by
+// http.ResponseController.EnableFullDuplex; uhttp supports concurrent request
+// body reads and response writes natively.
+func (a *httpRWAdapter) EnableFullDuplex() error {
+	rw := responseWriterOf(a.w)
+	if rw == nil || rw.hijacked || rw.conn == nil {
+		return http.ErrNotSupported
+	}
+	return nil
 }
 
 func responseWriterOf(w ResponseWriter) *responseWriter {

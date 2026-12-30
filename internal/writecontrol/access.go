@@ -53,6 +53,7 @@ type TurnReserver interface {
 type DirectSender interface {
 	WriteDirect(p []byte) (n int, direct bool, err error)
 	WritevDirect(vec [][]byte) (n int, direct bool, err error)
+	WriteState() StateBits
 }
 
 // DirectSocket is the socket-level half of DirectSender handed by a single-layer

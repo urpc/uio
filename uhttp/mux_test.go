@@ -61,6 +61,19 @@ func newTestRequest(method, target string) *Request {
 	}
 }
 
+func newBenchRequest(b *testing.B, method, target string) *Request {
+	b.Helper()
+	raw := method + " " + target + " HTTP/1.1\r\nHost: x\r\n\r\n"
+	a := &asyncState{head: make([]byte, len(raw), 1024)}
+	copy(a.head, raw)
+	a.req.async = a
+	if err := parseHead(a.head, &a.req, defaultLimits()); err != nil {
+		b.Fatalf("parseHead(%q %q): %v", method, target, err)
+	}
+	a.req.head = a.head
+	return &a.req
+}
+
 func TestServeMuxStaticAndMethods(t *testing.T) {
 	mux := NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w ResponseWriter, r *Request) {
@@ -96,17 +109,17 @@ func TestServeMuxStaticAndMethods(t *testing.T) {
 	}{
 		{MethodGet, "/", StatusOK, "root", "", ""},
 		{MethodHead, "/", StatusOK, "root", "", ""},
-		{MethodPost, "/", StatusMethodNotAllowed, "", "GET, HEAD", ""},
+		{MethodPost, "/", StatusMethodNotAllowed, "Method Not Allowed\n", "GET, HEAD", ""},
 		{MethodGet, "/items", StatusOK, "get-items", "", ""},
 		{MethodHead, "/items", StatusOK, "get-items", "", ""},
 		{MethodPost, "/items", StatusOK, "post-items", "", ""},
-		{MethodDelete, "/items", StatusMethodNotAllowed, "", "GET, HEAD, POST", ""},
+		{MethodDelete, "/items", StatusMethodNotAllowed, "Method Not Allowed\n", "GET, HEAD, POST", ""},
 		{MethodHead, "/explicit-head", StatusNoContent, "", "", "explicit"},
 		{MethodGet, "/explicit-head", StatusOK, "get-explicit", "", ""},
 		{MethodPatch, "/any", StatusOK, "any:PATCH", "", ""},
 		{"PURGE", "/cache", StatusOK, "purged", "", ""},
-		{MethodGet, "/cache", StatusMethodNotAllowed, "", "PURGE", ""},
-		{MethodGet, "/missing", StatusNotFound, "", "", ""},
+		{MethodGet, "/cache", StatusMethodNotAllowed, "Method Not Allowed\n", "PURGE", ""},
+		{MethodGet, "/missing", StatusNotFound, "404 page not found\n", "", ""},
 	}
 
 	for _, tc := range cases {
@@ -182,7 +195,7 @@ func TestServeMuxDynamicPrecedenceAndBacktracking(t *testing.T) {
 	}{
 		{MethodGet, "/users/me", StatusOK, "static-me", ""},
 		{MethodPost, "/users/me", StatusOK, "post-user:me", ""}, // static GET misses POST, falls back to dynamic POST /users/{id}
-		{MethodDelete, "/users/me", StatusMethodNotAllowed, "", "GET, HEAD, POST"},
+		{MethodDelete, "/users/me", StatusMethodNotAllowed, "Method Not Allowed\n", "GET, HEAD, POST"},
 		{MethodGet, "/users/42", StatusOK, "get-user:42", ""},
 		{MethodGet, "/items/7/detail", StatusOK, "detail:7", ""},
 		{MethodPost, "/items/9/tags", StatusOK, "tags:9", ""},
@@ -191,7 +204,7 @@ func TestServeMuxDynamicPrecedenceAndBacktracking(t *testing.T) {
 		{MethodGet, "/static/", StatusOK, "static-index", ""},
 		{MethodGet, "/static/css/app.css", StatusOK, "static-file:css/app.css", ""},
 		{MethodGet, "/t/acme/", StatusOK, "tenant-root:acme", ""},
-		{MethodGet, "/t/acme", StatusNotFound, "", ""}, // /{$} does not trigger slash redirect
+		{MethodGet, "/t/acme", StatusNotFound, "404 page not found\n", ""}, // /{$} does not trigger slash redirect
 		{MethodGet, "/raw/v1/a/b/c", StatusOK, "v1|a/b/c", ""},
 		{MethodGet, "/raw/v1/", StatusOK, "v1|", ""},
 		{MethodGet, "/p/1/2/3/4/5/6/7/8/9/10", StatusOK, "1-8-9-10", ""},
@@ -236,35 +249,35 @@ func TestServeMuxRedirectsAndCanonicalPaths(t *testing.T) {
 		wantBody   string
 	}{
 		// Non-canonical path cleaning: 301 for GET/HEAD, 307 for others.
-		{MethodGet, "//files/", StatusMovedPermanently, "/files/", ""},
-		{MethodGet, "//files?q=1", StatusMovedPermanently, "/files/?q=1", ""}, // single-hop clean + trailing-slash redirect
+		{MethodGet, "//files/", StatusMovedPermanently, "/files/", "<a href=\"/files/\">Moved Permanently</a>.\n\n"},
+		{MethodGet, "//files?q=1", StatusMovedPermanently, "/files/?q=1", "<a href=\"/files/?q=1\">Moved Permanently</a>.\n\n"}, // single-hop clean + trailing-slash redirect
 		{MethodHead, "/a/../files/?k=1", StatusMovedPermanently, "/files/?k=1", ""},
 		{MethodPost, "/a/./upload/?x=2", StatusTemporaryRedirect, "/a/upload/?x=2", ""},
 		{MethodPut, "/x//y?z=3", StatusTemporaryRedirect, "/x/y?z=3", ""},
-		{MethodGet, "/a/..", StatusMovedPermanently, "/", ""},
-		{MethodGet, "/a/.", StatusMovedPermanently, "/a", ""},
+		{MethodGet, "/a/..", StatusMovedPermanently, "/", "<a href=\"/\">Moved Permanently</a>.\n\n"},
+		{MethodGet, "/a/.", StatusMovedPermanently, "/a", "<a href=\"/a\">Moved Permanently</a>.\n\n"},
 		// Trailing-slash subtree redirect.
-		{MethodGet, "/files", StatusMovedPermanently, "/files/", ""},
-		{MethodGet, "/files?v=1", StatusMovedPermanently, "/files/?v=1", ""},
+		{MethodGet, "/files", StatusMovedPermanently, "/files/", "<a href=\"/files/\">Moved Permanently</a>.\n\n"},
+		{MethodGet, "/files?v=1", StatusMovedPermanently, "/files/?v=1", "<a href=\"/files/?v=1\">Moved Permanently</a>.\n\n"},
 		{MethodPost, "/upload?v=2", StatusTemporaryRedirect, "/upload/?v=2", ""},
 		// Wrong method on subtree prefix does not redirect.
-		{MethodPost, "/files", StatusNotFound, "", ""},
+		{MethodPost, "/files", StatusNotFound, "", "404 page not found\n"},
 		// Exact-end /{$} does not trigger trailing-slash redirect.
-		{MethodGet, "/exact", StatusNotFound, "", ""},
+		{MethodGet, "/exact", StatusNotFound, "", "404 page not found\n"},
 		// Dotfile segments are canonical (no false-positive redirect).
 		{MethodGet, "/.well-known/health", StatusOK, "", "ok"},
 		// Empty and missing-leading-slash paths are canonicalized.
-		{MethodGet, "", StatusMovedPermanently, "/", ""},
-		{MethodGet, "users/42", StatusMovedPermanently, "/users/42", ""},
-		{MethodGet, "files/", StatusMovedPermanently, "/files/", ""},
+		{MethodGet, "", StatusMovedPermanently, "/", "<a href=\"/\">Moved Permanently</a>.\n\n"},
+		{MethodGet, "users/42", StatusMovedPermanently, "/users/42", "<a href=\"/users/42\">Moved Permanently</a>.\n\n"},
+		{MethodGet, "files/", StatusMovedPermanently, "/files/", "<a href=\"/files/\">Moved Permanently</a>.\n\n"},
 		// Non-canonical dot or double-slash segments must never bind wildcards or catch-alls.
-		{MethodGet, "/users/.", StatusMovedPermanently, "/users", ""},
-		{MethodGet, "/users/..", StatusMovedPermanently, "/", ""},
-		{MethodGet, "/files/sub/..", StatusMovedPermanently, "/files/", ""},
-		{MethodGet, "/files//sub", StatusMovedPermanently, "/files/sub", ""},
-		// OPTIONS * and CONNECT are not canonicalized.
-		{MethodOptions, "*", StatusNotFound, "", ""},
-		{MethodConnect, "example.com:443", StatusNotFound, "", ""},
+		{MethodGet, "/users/.", StatusMovedPermanently, "/users", "<a href=\"/users\">Moved Permanently</a>.\n\n"},
+		{MethodGet, "/users/..", StatusMovedPermanently, "/", "<a href=\"/\">Moved Permanently</a>.\n\n"},
+		{MethodGet, "/files/sub/..", StatusMovedPermanently, "/files/", "<a href=\"/files/\">Moved Permanently</a>.\n\n"},
+		{MethodGet, "/files//sub", StatusMovedPermanently, "/files/sub", "<a href=\"/files/sub\">Moved Permanently</a>.\n\n"},
+		// OPTIONS * answers 200 OK (RFC 9110 §9.3.7); CONNECT is not canonicalized.
+		{MethodOptions, "*", StatusOK, "", ""},
+		{MethodConnect, "example.com:443", StatusNotFound, "", "404 page not found\n"},
 	}
 
 	for _, tc := range cases {
@@ -321,6 +334,10 @@ func TestServeMuxInvalidAndConflictingPatternsPanic(t *testing.T) {
 		"GET /a//b",
 		"GET /a/./b",
 		"GET /a/../b",
+		"GET /a/%2e/b",
+		"GET /a/%2E%2e/b",
+		"GET /a/%ZZ/b",
+		"GET /a/%2",
 		"GET /a ",
 		"GET /a /b",
 		"GET /a\r\nb",
@@ -335,6 +352,11 @@ func TestServeMuxInvalidAndConflictingPatternsPanic(t *testing.T) {
 		"GET /a/{bad!name}",
 		"GET /a/{bad name}",
 		"GET /a/{...}",
+		"GET /items?a=1",
+		"GET /items#frag",
+		"GET /\xff",
+		"*",
+		"GET *",
 	}
 	for _, pat := range invalid {
 		t.Run("invalid:"+pat, func(t *testing.T) {
@@ -375,6 +397,9 @@ func TestServeMuxInvalidAndConflictingPatternsPanic(t *testing.T) {
 		{"GET /files/", "GET /files/{rest...}"},
 		{"GET /files/", "/files/sub"},
 		{"GET /{tenant}/{$}", "GET /static/{path...}"},
+		{"GET /pct/%61", "GET /pct/a"},
+		{"GET /dest/你好", "GET /dest/%E4%BD%A0%E5%A5%BD"},
+		{"OPTIONS *", "OPTIONS *"},
 	}
 	for _, pair := range conflicts {
 		t.Run("conflict:"+pair[0]+"_vs_"+pair[1], func(t *testing.T) {
@@ -400,6 +425,9 @@ func TestServeMuxInvalidAndConflictingPatternsPanic(t *testing.T) {
 		{"GET /a/{x}", "GET /a/{$}"},
 		{"GET /a/{$}", "GET /a/{x}"},
 		{"/files/", "GET /files/sub"},
+		{"GET /a%2fb", "GET /a/b"},
+		{"OPTIONS *", "OPTIONS /"},
+		{"OPTIONS *", "/"},
 	}
 	for _, pair := range validPairs {
 		mux := NewServeMux()
@@ -456,9 +484,9 @@ func TestServeMuxEndToEndLiveServer(t *testing.T) {
 		{http.StatusOK, "user=42", "", ""},
 		{http.StatusOK, "pong", "", ""},
 		{http.StatusOK, "update=99:hello", "", ""},
-		{http.StatusMovedPermanently, "", "/users/42?a=1", ""},
-		{http.StatusMovedPermanently, "", "/users", ""},
-		{http.StatusMethodNotAllowed, "", "", "GET, HEAD, POST"},
+		{http.StatusMovedPermanently, "<a href=\"/users/42?a=1\">Moved Permanently</a>.\n\n", "/users/42?a=1", ""},
+		{http.StatusMovedPermanently, "<a href=\"/users\">Moved Permanently</a>.\n\n", "/users", ""},
+		{http.StatusMethodNotAllowed, "Method Not Allowed\n", "", "GET, HEAD, POST"},
 	}
 	for i, want := range wants {
 		resp, err := http.ReadResponse(br, nil)
@@ -588,7 +616,7 @@ func TestServeMuxRedirectPrecedenceAndEdgeCases(t *testing.T) {
 			{MethodGet, "/api/top", StatusOK, "top"},
 			{MethodGet, "/api/v1/health", StatusOK, "health"},
 			{MethodGet, "/api/42", StatusOK, "id:42"},
-			{MethodPost, "/api/", StatusMethodNotAllowed, ""},
+			{MethodPost, "/api/", StatusMethodNotAllowed, "Method Not Allowed\n"},
 		} {
 			rec.reset()
 			mux.ServeHTTP(&rec, newTestRequest(tc.method, tc.target))
@@ -876,9 +904,11 @@ func TestServeMuxZeroAllocHotPath(t *testing.T) {
 		target string
 	}{
 		{"static", MethodGet, "/baseline11"},
+		{"static-pct", MethodGet, "/%62aseline11"},
 		{"param", MethodGet, "/json/40"},
 		{"catchall", MethodGet, "/static/js/bundle.js"},
 		{"notfound", MethodGet, "/missing/route"},
+		{"options-asterisk", MethodOptions, "*"},
 	}
 
 	for _, tc := range cases {
@@ -892,6 +922,369 @@ func TestServeMuxZeroAllocHotPath(t *testing.T) {
 			t.Errorf("%s: allocs = %.2f, want 0", tc.name, allocs)
 		}
 	}
+
+	// Verify percent-escaped wildcard and catch-all bindings (including >128B
+	// catch-all URLs exceeding serveHTTPPct's stack buffer) allocate 0 bytes
+	// when backed by a live request's pooled asyncState.head tail capacity.
+	longCatchAll := "GET /static/" + strings.Repeat("dir%20sub/", 16) + "app%20v2.js HTTP/1.1\r\nHost: x\r\n\r\n"
+	for _, rawLine := range []string{
+		"GET /json/4%30 HTTP/1.1\r\nHost: x\r\n\r\n",
+		"GET /static/dir%2F1/app%20v2.js HTTP/1.1\r\nHost: x\r\n\r\n",
+		longCatchAll,
+	} {
+		a := &asyncState{head: make([]byte, len(rawLine), 1024)}
+		copy(a.head, rawLine)
+		a.req.async = a
+		if err := parseHead(a.head, &a.req, defaultLimits()); err != nil {
+			t.Fatal(err)
+		}
+		a.req.head = a.head
+		var rec muxRecorder
+		allocs := testing.AllocsPerRun(1000, func() {
+			rec.reset()
+			a.req.unescUsed = 0
+			mux.ServeHTTP(&rec, &a.req)
+		})
+		if allocs != 0 {
+			t.Errorf("live head-scratch %q: allocs = %.2f, want 0", rawLine, allocs)
+		}
+		if string(a.req.RawHead()) != rawLine {
+			t.Fatalf("RawHead mutated by tail scratch: got %q, want %q", a.req.RawHead(), rawLine)
+		}
+	}
+}
+
+func TestServeMuxPercentEncodingAndRFC3986Parity(t *testing.T) {
+	mux := NewServeMux()
+	mux.HandleFunc("GET /health", func(w ResponseWriter, _ *Request) {
+		_, _ = w.WriteString("exact-health")
+	})
+	mux.HandleFunc("GET /health/{seg}", func(w ResponseWriter, r *Request) {
+		_, _ = w.WriteString("seg=" + r.PathValue("seg") + "|raw=" + string(r.URI.Path))
+	})
+	mux.HandleFunc("GET /files/{path...}", func(w ResponseWriter, r *Request) {
+		_, _ = w.WriteString("file=" + r.PathValue("path") + "|raw=" + string(r.URI.Path))
+	})
+	mux.HandleFunc("GET /pct/a", func(w ResponseWriter, _ *Request) {
+		_, _ = w.WriteString("pct-a")
+	})
+	mux.HandleFunc("GET /esc-pat/%62/{$}", func(w ResponseWriter, _ *Request) {
+		_, _ = w.WriteString("esc-b")
+	})
+	mux.HandleFunc("GET /brace/%7b", func(w ResponseWriter, _ *Request) {
+		_, _ = w.WriteString("lit-brace")
+	})
+	mux.HandleFunc("GET /100%25", func(w ResponseWriter, _ *Request) {
+		_, _ = w.WriteString("hundred-pct")
+	})
+	// 1-segment "/a%2fb" and 2-segment "/a/b" coexist without colliding.
+	mux.HandleFunc("GET /a%2fb", func(w ResponseWriter, _ *Request) {
+		_, _ = w.WriteString("one-seg-ab")
+	})
+	mux.HandleFunc("GET /a/b", func(w ResponseWriter, _ *Request) {
+		_, _ = w.WriteString("two-seg-ab")
+	})
+	mux.HandleFunc("GET /sub/", func(w ResponseWriter, _ *Request) {
+		_, _ = w.WriteString("sub-tree")
+	})
+
+	addr := startServer(t, mux, Options{})
+
+	sendRaw := func(method, target string) (int, http.Header, string) {
+		t.Helper()
+		c, br := dial(t, addr)
+		defer c.Close()
+		fmt.Fprintf(c, "%s %s HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", method, target)
+		resp := readResp(t, br, method)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Header, string(body)
+	}
+
+	// 1. %2F stays inside its segment (RFC 3986 §2.2 & Go 1.22+): no 301 to /health/,
+	//    no cross-segment ".." cleaning across %2F, and RawHead/URI.Path stay intact.
+	code, _, body := sendRaw("GET", "/health/%2F")
+	if code != 200 || body != "seg=/|raw=/health/%2F" {
+		t.Fatalf("GET /health/%%2F = %d %q", code, body)
+	}
+	code, _, body = sendRaw("GET", "/health/foo%2F..%2Fbar")
+	if code != 200 || body != "seg=foo/../bar|raw=/health/foo%2F..%2Fbar" {
+		t.Fatalf("GET /health/foo%%2F..%%2Fbar = %d %q", code, body)
+	}
+	code, _, body = sendRaw("GET", "/files/dir%2F1/my%20doc.txt")
+	if code != 200 || body != "file=dir/1/my doc.txt|raw=/files/dir%2F1/my%20doc.txt" {
+		t.Fatalf("GET /files/... = %d %q", code, body)
+	}
+
+	// When only exact "GET /only-health" is registered (no subtree/wildcard),
+	// "GET /only-health/%2F" returns 404 (never 301).
+	onlyExact := NewServeMux()
+	onlyExact.HandleFunc("GET /only-health", func(w ResponseWriter, _ *Request) { _, _ = w.WriteString("ok") })
+	var rec muxRecorder
+	onlyExact.ServeHTTP(&rec, newTestRequest(MethodGet, "/only-health/%2F"))
+	if rec.status != StatusNotFound {
+		t.Fatalf("exact-only /only-health/%%2F = %d, want 404", rec.status)
+	}
+
+	// 2. Unreserved %2e / %2E dot-segments redirect cleanly while preserving %2F in surviving segments.
+	code, hdr, _ := sendRaw("GET", "/a%2Fb/%2e%2e/health")
+	if code != 301 || hdr.Get("Location") != "/health" {
+		t.Fatalf("GET /a%%2Fb/%%2e%%2e/health = %d loc=%q, want 301 /health", code, hdr.Get("Location"))
+	}
+	code, hdr, _ = sendRaw("GET", "/files/a%2Fb/%2e/c?k=1")
+	if code != 301 || hdr.Get("Location") != "/files/a%2Fb/c?k=1" {
+		t.Fatalf("GET /files/a%%2Fb/%%2e/c = %d loc=%q, want 301 /files/a%%2Fb/c?k=1", code, hdr.Get("Location"))
+	}
+	code, hdr, _ = sendRaw("GET", "/sub/leaf/.%2E")
+	if code != 301 || hdr.Get("Location") != "/sub/" {
+		t.Fatalf("GET /sub/leaf/.%%2E = %d loc=%q, want single-hop 301 /sub/", code, hdr.Get("Location"))
+	}
+
+	// 3. Percent-escaped static routes & 1-segment %2f vs 2-segment /a/b separation.
+	for _, tc := range []struct {
+		method, target string
+		wantCode       int
+		wantBody       string
+	}{
+		{"GET", "/pct/%61", 200, "pct-a"},
+		{"GET", "/esc-pat/b/", 200, "esc-b"},
+		{"GET", "/brace/%7B", 200, "lit-brace"},
+		{"GET", "/100%25", 200, "hundred-pct"},
+		{"GET", "/a%2Fb", 200, "one-seg-ab"},
+		{"GET", "/a/b", 200, "two-seg-ab"},
+		{"GET", "/%61/%62", 200, "two-seg-ab"},
+		{"POST", "/a%2Fb", 405, "Method Not Allowed\n"},
+		{"OPTIONS", "*", 200, ""},
+	} {
+		c, h, b := sendRaw(tc.method, tc.target)
+		if c != tc.wantCode || b != tc.wantBody {
+			t.Fatalf("%s %s = (%d, %q), want (%d, %q)", tc.method, tc.target, c, b, tc.wantCode, tc.wantBody)
+		}
+		if tc.wantCode == 405 && h.Get("Allow") != "GET, HEAD" {
+			t.Fatalf("%s %s Allow = %q, want GET, HEAD", tc.method, tc.target, h.Get("Allow"))
+		}
+	}
+
+	// 4. Invalid %ZZ in path is rejected at the HTTP parser layer with 400 Bad Request,
+	//    whereas malformed %ZZ in query passes parsing.
+	code, _, _ = sendRaw("POST", "/api/v1/json/%ZZ")
+	if code != 400 {
+		t.Fatalf("POST /api/v1/json/%%ZZ = %d, want 400", code)
+	}
+	code, _, _ = sendRaw("GET", "/pct/a?bad=%ZZ")
+	if code != 200 {
+		t.Fatalf("GET /pct/a?bad=%%ZZ = %d, want 200", code)
+	}
+
+	// 5. Pipelined batch with unescaped PathValues preserves RawHead and zero cross-request overwrite.
+	pc, pbr := dial(t, addr)
+	defer pc.Close()
+	pipe := "GET /health/one%201 HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"GET /health/two%2F2 HTTP/1.1\r\nHost: x\r\n\r\n" +
+		"HEAD /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+	if _, err := io.WriteString(pc, pipe); err != nil {
+		t.Fatal(err)
+	}
+	r1 := readResp(t, pbr, "GET")
+	b1, _ := io.ReadAll(r1.Body)
+	r2 := readResp(t, pbr, "GET")
+	b2, _ := io.ReadAll(r2.Body)
+	r3 := readResp(t, pbr, "HEAD")
+	b3, _ := io.ReadAll(r3.Body)
+	if string(b1) != "seg=one 1|raw=/health/one%201" || string(b2) != "seg=two/2|raw=/health/two%2F2" {
+		t.Fatalf("pipelined unescape = %q / %q", b1, b2)
+	}
+	if r3.StatusCode != 404 || len(b3) != 0 || r3.Header.Get("Content-Type") != "text/plain; charset=utf-8" {
+		t.Fatalf("HEAD 404 = %d body=%q ct=%q", r3.StatusCode, b3, r3.Header.Get("Content-Type"))
+	}
+
+	// 6. Deferred handler (Defer) and Hijack preserve unescaped PathValue stored in a.head tail.
+	deferMux := NewServeMux()
+	hijackGot := make(chan string, 1)
+	deferMux.HandleFunc("GET /defer/{name}", func(w ResponseWriter, r *Request) {
+		d, err := Defer(w)
+		if err != nil {
+			Error(w, err.Error(), StatusInternalError)
+			return
+		}
+		go func() {
+			defer d.Complete()
+			_, _ = w.WriteString(r.PathValue("name") + "|" + string(r.URI.Path))
+		}()
+	})
+	deferMux.HandleFunc("GET /hj/{room}", func(w ResponseWriter, r *Request) {
+		c, err := w.Hijack()
+		if err != nil {
+			hijackGot <- "err:" + err.Error()
+			return
+		}
+		val := fmt.Sprintf("%s|%d", r.PathValue("room"), len(r.RawHead()))
+		_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
+		_ = c.Close()
+		hijackGot <- val
+	})
+	dAddr := startServer(t, deferMux, Options{})
+	resp, err := http.Get("http://" + dAddr + "/defer/hello%2Fworld%201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(dBody) != "hello/world 1|/defer/hello%2Fworld%201" {
+		t.Fatalf("deferred unescaped PathValue = %q", dBody)
+	}
+
+	hc, hbr := dial(t, dAddr)
+	defer hc.Close()
+	rawHJ := "GET /hj/room%2F42 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	_, _ = io.WriteString(hc, rawHJ)
+	hResp := readResp(t, hbr, "GET")
+	_, _ = io.ReadAll(hResp.Body)
+	hResp.Body.Close()
+	if got := <-hijackGot; got != fmt.Sprintf("room/42|%d", len(rawHJ)) {
+		t.Fatalf("hijacked unescaped PathValue = %q", got)
+	}
+
+	// 7. Unicode UTF-8 pattern literals, custom "OPTIONS *", non-OPTIONS "*" 400,
+	//    nested ServeMux scratch preservation, header-rewritten URI.Path unescaping,
+	//    and CONNECT dot-segment 404 (not false 405).
+	t.Run("utf8-patterns-options-asterisk-nested-and-rewritten-path", func(t *testing.T) {
+		inner := NewServeMux()
+		var outerSnap string
+		inner.HandleFunc("GET /items/{item}", func(w ResponseWriter, r *Request) {
+			_, _ = w.WriteString("outer=" + outerSnap + "|inner=" + r.PathValue("item"))
+		})
+
+		outer := NewServeMux()
+		outer.HandleFunc("OPTIONS *", func(w ResponseWriter, _ *Request) {
+			w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+			w.WriteHeader(StatusNoContent)
+		})
+		outer.HandleFunc("GET /dest/你好", func(w ResponseWriter, _ *Request) {
+			_, _ = w.WriteString("utf8-static")
+		})
+		outer.HandleFunc("GET /文档/{id}", func(w ResponseWriter, r *Request) {
+			_, _ = w.WriteString("doc=" + r.PathValue("id"))
+		})
+		outer.HandleFunc("GET /orgs/{org}/{rest...}", func(w ResponseWriter, r *Request) {
+			outerSnap = r.PathValue("org")
+			r.URI.Path = []byte("/" + r.PathValue("rest"))
+			inner.ServeHTTP(w, r)
+		})
+
+		// Empty mux still answers OPTIONS * with 200 OK, and synthetic GET * with 400.
+		emptyMux := NewServeMux()
+		var rec muxRecorder
+		emptyMux.ServeHTTP(&rec, newTestRequest(MethodOptions, "*"))
+		if rec.status != StatusOK {
+			t.Fatalf("empty mux OPTIONS * = %d, want 200", rec.status)
+		}
+		rec.reset()
+		outer.ServeHTTP(&rec, newTestRequest(MethodGet, "*"))
+		if rec.status != StatusBadRequest || rec.header.Get("Connection") != "close" {
+			t.Fatalf("synthetic GET * = %d conn=%q, want 400 close", rec.status, rec.header.Get("Connection"))
+		}
+
+		// CONNECT with non-canonical dot-segments must not falsely report 405 from wildcard/catch-all routes.
+		dotMux := NewServeMux()
+		dotMux.HandleFunc("GET /users/{id}", func(w ResponseWriter, _ *Request) {})
+		dotMux.HandleFunc("GET /files/{rest...}", func(w ResponseWriter, _ *Request) {})
+		for _, target := range []string{"/users/..", "/files/a/.."} {
+			rec.reset()
+			req := &Request{Method: MethodConnect, URI: URI{Raw: []byte(target), Path: []byte(target)}, ProtoMajor: 1, ProtoMinor: 1}
+			dotMux.ServeHTTP(&rec, req)
+			if rec.status != StatusNotFound {
+				t.Fatalf("CONNECT %s = %d (Allow=%q), want 404", target, rec.status, rec.header.Get("Allow"))
+			}
+		}
+
+		// Middleware rewriting URI.Path (or the whole URI struct) to a %-encoded
+		// Header slice inside r.head when the original request-target had
+		// pathHasPct == false must still unescape.
+		wrapped := HandlerFunc(func(w ResponseWriter, r *Request) {
+			if rawURI, ok := r.Header.Lookup("X-Original-URI"); ok && len(rawURI) > 0 {
+				p, q, _ := bytes.Cut(rawURI, []byte("?"))
+				r.URI = URI{Raw: rawURI, Path: p, RawQuery: q}
+			} else if fwd, ok := r.Header.Lookup("X-Forwarded-Path"); ok && len(fwd) > 0 {
+				r.URI.Path = fwd
+			}
+			outer.ServeHTTP(w, r)
+		})
+		uAddr := startServer(t, wrapped, Options{})
+		dialSend := func(wire, method string) (int, http.Header, string) {
+			t.Helper()
+			c, br := dial(t, uAddr)
+			defer c.Close()
+			if _, err := io.WriteString(c, wire); err != nil {
+				t.Fatal(err)
+			}
+			resp := readResp(t, br, method)
+			b, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			return resp.StatusCode, resp.Header, string(b)
+		}
+
+		sc, sh, sb := dialSend("OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "OPTIONS")
+		if sc != StatusNoContent || sh.Get("Allow") != "GET, HEAD, OPTIONS" {
+			t.Fatalf("custom OPTIONS * = %d Allow=%q, want 204", sc, sh.Get("Allow"))
+		}
+		sc, _, sb = dialSend("GET /dest/%E4%BD%A0%E5%A5%BD HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "GET")
+		if sc != StatusOK || sb != "utf8-static" {
+			t.Fatalf("UTF-8 static = %d %q", sc, sb)
+		}
+		sc, _, sb = dialSend("GET /%E6%96%87%E6%A1%A3/readme%201 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "GET")
+		if sc != StatusOK || sb != "doc=readme 1" {
+			t.Fatalf("UTF-8 param = %d %q", sc, sb)
+		}
+		sc, _, sb = dialSend("GET /orgs/acme%20corp/items/widget%209 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "GET")
+		if sc != StatusOK || sb != "outer=acme corp|inner=widget 9" {
+			t.Fatalf("nested ServeMux scratch = %d %q, want outer=acme corp|inner=widget 9", sc, sb)
+		}
+		sc, _, sb = dialSend("GET /gw HTTP/1.1\r\nHost: x\r\nX-Forwarded-Path: /dest/%E4%BD%A0%E5%A5%BD\r\nConnection: close\r\n\r\n", "GET")
+		if sc != StatusOK || sb != "utf8-static" {
+			t.Fatalf("header-rewritten path = %d %q, want 200 utf8-static", sc, sb)
+		}
+		sc, _, sb = dialSend("GET /gw HTTP/1.1\r\nHost: x\r\nX-Original-URI: /dest/%E4%BD%A0%E5%A5%BD?a=1\r\nConnection: close\r\n\r\n", "GET")
+		if sc != StatusOK || sb != "utf8-static" {
+			t.Fatalf("header-rewritten URI = %d %q, want 200 utf8-static", sc, sb)
+		}
+
+		// Zero-alloc nested ServeMux dispatch when both outer and inner wildcards percent-decode.
+		nestedInner := NewServeMux()
+		var gotOuter, gotInner string
+		nestedInner.HandleFunc("GET /items/{item}", func(_ ResponseWriter, r *Request) {
+			gotInner = r.PathValue("item")
+		})
+		nestedOuter := NewServeMux()
+		nestedOuter.HandleFunc("GET /orgs/{org}/{rest...}", func(w ResponseWriter, r *Request) {
+			gotOuter = r.PathValue("org")
+			orig := r.URI.Path
+			// Slice "/items/widget%209" directly inside r.head without allocating.
+			idx := bytes.Index(orig, []byte("/items/"))
+			r.URI.Path = orig[idx:]
+			nestedInner.ServeHTTP(w, r)
+			r.URI.Path = orig
+		})
+		rawNested := "GET /orgs/acme%20corp/items/widget%209 HTTP/1.1\r\nHost: x\r\n\r\n"
+		na := &asyncState{head: make([]byte, len(rawNested), 1024)}
+		copy(na.head, rawNested)
+		na.req.async = na
+		if err := parseHead(na.head, &na.req, defaultLimits()); err != nil {
+			t.Fatal(err)
+		}
+		na.req.head = na.head
+		allocs := testing.AllocsPerRun(1000, func() {
+			rec.reset()
+			na.req.unescUsed = 0
+			nestedOuter.ServeHTTP(&rec, &na.req)
+		})
+		if allocs != 0 {
+			t.Fatalf("nested ServeMux percent-unescape allocs = %.2f, want 0", allocs)
+		}
+		if gotOuter != "acme corp" || gotInner != "widget 9" {
+			t.Fatalf("nested ServeMux bindings = (%q, %q), want (\"acme corp\", \"widget 9\")", gotOuter, gotInner)
+		}
+	})
 }
 
 func BenchmarkServeMuxStatic(b *testing.B) {
@@ -902,7 +1295,7 @@ func BenchmarkServeMuxStatic(b *testing.B) {
 	mux.HandleFunc("GET /json/{count}", func(w ResponseWriter, r *Request) {})
 	mux.HandleFunc("GET /delay/{ms}", func(w ResponseWriter, r *Request) {})
 	var rec muxRecorder
-	req := newTestRequest(MethodGet, "/baseline11")
+	req := newBenchRequest(b, MethodGet, "/baseline11")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -923,7 +1316,7 @@ func BenchmarkServeMuxParam(b *testing.B) {
 		_ = r.PathValueBytes("id")
 	})
 	var rec muxRecorder
-	req := newTestRequest(MethodGet, "/crud/items/12345")
+	req := newBenchRequest(b, MethodGet, "/crud/items/12345")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -995,10 +1388,11 @@ func BenchmarkServeMuxAPI50(b *testing.B) {
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			var rec muxRecorder
-			req := newTestRequest(tc.method, tc.target)
+			req := newBenchRequest(b, tc.method, tc.target)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
+				rec.reset()
 				mux.ServeHTTP(&rec, req)
 			}
 		})
@@ -1046,6 +1440,13 @@ func FuzzServeMux(f *testing.F) {
 		{MethodGet, "http://example.com?a=1/b"},
 		{MethodConnect, "example.com:443"},
 		{"CUSTOM", "/any/hello"},
+		{MethodGet, "/health/%2F"},
+		{MethodGet, "/users/foo%2F..%2Fbar"},
+		{MethodGet, "/a%2Fb/%2e%2e/health"},
+		{MethodGet, "/files/a%2Fb/%2e/c"},
+		{MethodGet, "//%66iles"},
+		{MethodGet, "/%252e/%2e"},
+		{MethodGet, "/any/%ZZ"},
 	}
 	for _, s := range seeds {
 		f.Add(s.method, s.target)
@@ -1086,4 +1487,31 @@ func FuzzServeMux(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestServeMuxLongPercentEncodedMissZeroAlloc(t *testing.T) {
+	mux := NewServeMux()
+	mux.HandleFunc("GET /baseline11", func(w ResponseWriter, _ *Request) { w.WriteHeader(StatusOK) })
+	mux.HandleFunc("GET /delay/{ms}", func(w ResponseWriter, _ *Request) { w.WriteHeader(StatusOK) })
+	mux.HandleFunc("GET /static/{name}", func(w ResponseWriter, _ *Request) { w.WriteHeader(StatusOK) })
+
+	// 2000 percent-encoded tokens ("/%41%41..." = 6001 bytes), matching the
+	// percent-decode-quadratic resilience probe on a router with dynamic routes.
+	longPct := "/" + strings.Repeat("%41", 2000)
+	req := newTestRequest(MethodGet, longPct)
+	var rec muxRecorder
+	rec.header.kv = make([]headerKV, 0, 4)
+
+	allocs := testing.AllocsPerRun(200, func() {
+		rec.status = 0
+		rec.header.reset()
+		rec.body.Reset()
+		mux.ServeHTTP(&rec, req)
+		if rec.status != StatusNotFound {
+			t.Fatalf("status = %d, want 404", rec.status)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("long percent-encoded miss allocated %.1f allocs/op, want 0", allocs)
+	}
 }

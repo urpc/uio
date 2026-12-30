@@ -310,6 +310,10 @@ func (s unixDirectSender) WriteDirect(data []byte) (int, bool, error) {
 	return n, direct, err
 }
 
+func (s unixDirectSender) WriteState() writecontrol.StateBits {
+	return s.fdConn.offTurnWriteState()
+}
+
 // WriteDirectNoReport sends data straight to the socket from outside the
 // connection's turn while deferring OnBytesWritten. When claimed is true, the
 // write claim and loop I/O hold remain held and the caller MUST invoke

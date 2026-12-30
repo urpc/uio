@@ -17,7 +17,6 @@
 package uhttp
 
 import (
-	"bytes"
 	"iter"
 	"strings"
 	"unsafe"
@@ -196,7 +195,10 @@ func (h *Header) Add(key, value string) {
 
 // Del removes all fields for key (case-insensitive).
 func (h *Header) Del(key string) {
-	h.flags |= hdrDeleted
+	n := len(h.kv)
+	if n == 0 {
+		return
+	}
 	out := h.kv[:0]
 	for _, kv := range h.kv {
 		if !equalFoldStr(kv.key, key) {
@@ -204,6 +206,11 @@ func (h *Header) Del(key string) {
 		}
 	}
 	h.kv = out
+	if len(out) == 0 {
+		h.flags = 0
+	} else if len(out) != n {
+		h.flags |= hdrDeleted
+	}
 }
 
 // All returns an iterator over header fields in order, yielding zero-copy
@@ -323,58 +330,20 @@ type URI struct {
 }
 
 var (
-	prefixHTTP  = []byte("http://")
-	prefixHTTPS = []byte("https://")
-	schemeSep   = []byte("://")
+	schemeHTTP  = []byte("http")
+	schemeHTTPS = []byte("https")
 	slashPath   = []byte("/")
 )
 
-// parseURI splits a request-target into its forms (RFC 9112 §3.2). It does not
-// percent-decode; Path/RawQuery alias raw. MethodConnect uses authority-form (Host).
-func parseURI(raw []byte, method string) URI {
-	u := URI{Raw: raw}
-	if len(raw) > 0 && raw[0] == '/' && method != MethodConnect {
-		// Origin-form (the common case): /path?query
-		if q := bytes.IndexByte(raw, '?'); q >= 0 {
-			u.Path, u.RawQuery = raw[:q], raw[q+1:]
-		} else {
-			u.Path = raw
-		}
-		return u
+// splitAbsoluteHTTP splits an absolute-form "http://" or "https://" prefix
+// (case-insensitive per RFC 3986 §3.1), returning the canonical lowercase
+// scheme slice and the remainder after "://".
+func splitAbsoluteHTTP(raw []byte) (scheme, rest []byte, ok bool) {
+	if len(raw) >= 7 && string(raw[4:7]) == "://" && equalFoldLower(raw[:4], "http") {
+		return schemeHTTP, raw[7:], true
 	}
-	switch {
-	case method == MethodConnect:
-		u.Host = raw // authority-form: host:port
-	case bytes.HasPrefix(raw, prefixHTTP) || bytes.HasPrefix(raw, prefixHTTPS):
-		// absolute-form: scheme://host/path?query
-		i := bytes.Index(raw, schemeSep)
-		u.Scheme = raw[:i]
-		rest := raw[i+3:]
-		q := bytes.IndexByte(rest, '?')
-		j := bytes.IndexByte(rest, '/')
-		if j >= 0 && (q < 0 || j < q) {
-			u.Host = rest[:j]
-			if q >= 0 {
-				u.Path, u.RawQuery = rest[j:q], rest[q+1:]
-			} else {
-				u.Path = rest[j:]
-			}
-		} else if q >= 0 {
-			u.Host = rest[:q]
-			u.Path = slashPath
-			u.RawQuery = rest[q+1:]
-		} else {
-			u.Host = rest
-			u.Path = slashPath
-		}
-	case len(raw) == 1 && raw[0] == '*':
-		u.Path = raw // asterisk-form (OPTIONS *)
-	default:
-		if q := bytes.IndexByte(raw, '?'); q >= 0 {
-			u.Path, u.RawQuery = raw[:q], raw[q+1:]
-		} else {
-			u.Path = raw
-		}
+	if len(raw) >= 8 && string(raw[5:8]) == "://" && equalFoldLower(raw[:5], "https") {
+		return schemeHTTPS, raw[8:], true
 	}
-	return u
+	return nil, nil, false
 }

@@ -268,6 +268,7 @@ func (hc *httpConn) acquirePending() *asyncState {
 			hc.cached = nil
 			a.head = a.head[:0]
 			a.smallBody = a.smallBody[:0]
+			a.inlineBody = false
 			hc.pending = a
 		} else {
 			hc.pending = acquireAsyncState(hc)
@@ -449,15 +450,37 @@ func (hc *httpConn) onReadLoop() error {
 					if complete {
 						totalConsumed := consumed
 						hadMoreInChunk := consumed < len(a.head)
-						if hadMoreInChunk && canPipelineBatch(&a.req) && !hc.srv.shuttingDown.Load() {
-							a.batchCount = 1
-							a.batchEnds[0] = uint32(consumed)
-							totalConsumed = hc.collectPipelineFromHead(a, consumed)
+						if hadMoreInChunk {
+							if canPipelineBatch(&a.req) && !hc.srv.shuttingDown.Load() {
+								a.batchCount = 1
+								a.batchEnds[0] = uint32(consumed)
+								totalConsumed = hc.collectPipelineFromHead(a, consumed)
+							} else if !a.req.ExpectContinue && !a.req.Upgrade && a.req.Method != MethodConnect {
+								if a.req.Chunked {
+									if out, bodyConsumed, ok := tryDecodeInlineChunked(a.head[consumed:], a.smallBody, hc.maxBody); ok {
+										a.req.head = a.head[:consumed]
+										a.smallBody = out
+										a.bodyView = out
+										a.inlineBody = true
+										totalConsumed = consumed + bodyConsumed
+										a.head = a.head[:consumed]
+									}
+								} else if cl := a.req.ContentLength; cl > 0 && cl <= hc.maxBody && cl <= streamWindow && int64(len(a.head)-consumed) >= cl {
+									bodyEnd := consumed + int(cl)
+									a.req.head = a.head[:consumed]
+									a.bodyView = a.head[consumed:bodyEnd]
+									a.inlineBody = true
+									totalConsumed = bodyEnd
+									a.head = a.head[:bodyEnd]
+								}
+							}
 						}
-						a.head = a.head[:totalConsumed]
+						if !a.inlineBody {
+							a.head = a.head[:totalConsumed]
+						}
 						_, _ = hc.conn.Discard(totalConsumed)
 						hc.headSince = 0
-						if err := hc.finishStartRequest(hadMoreInChunk); err != nil {
+						if err := hc.finishStartRequest(hadMoreInChunk && !a.inlineBody); err != nil {
 							return nil
 						}
 						continue
@@ -755,8 +778,13 @@ func (hc *httpConn) finishStartRequest(checkConnPipeline bool) error {
 		// Batched request counts are credited by runBatch/abortRun for the
 		// exact number of requests actually executed (not skipped on early close).
 	} else {
-		req.head = a.head // zero-copy raw head for a protocol handoff
+		if req.head == nil {
+			req.head = a.head // zero-copy raw head for a protocol handoff
+		}
 		hc.turnReqs++
+	}
+	if a.inlineBody {
+		return hc.dispatch()
 	}
 
 	// Reject an oversized declared body before acknowledging 100-continue, so a
