@@ -18,13 +18,14 @@ package uhttp
 
 import (
 	"log"
+	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/urpc/uio/internal/shardpool"
-	"github.com/urpc/uio/internal/timewheel"
 )
 
 // Deferred timer state packed into asyncState.timerState:
@@ -46,9 +47,9 @@ const (
 
 const (
 	timerIdle            uint64 = iota // 0: no active timer for this generation
-	timerClaiming                      // 1: AfterFunc is arming the wheel
-	timerExpiredClaiming               // 2: wheel popped entry while AfterFunc was still in timerClaiming
-	timerArmed                         // 3: resting in timewheel
+	timerClaiming                      // 1: AfterFunc is arming the shard
+	timerExpiredClaiming               // 2: shard popped entry while AfterFunc was still in timerClaiming
+	timerArmed                         // 3: resting in timer shard
 	timerReadyInServe                  // 4: expired (or delay<=0) before ServeHTTP returned
 	timerDone                          // 5: request finished/aborted before executor queue
 	timerQueued                        // 6: queued on server executor (>= timerQueued)
@@ -56,25 +57,65 @@ const (
 	timerCanceledQueued                // 8: finished/aborted while queued on executor (>= timerQueued)
 )
 
-// testHookAfterWheelArm, when non-nil in tests, runs inside Deferred.AfterFunc
-// right after arming the wheel and before publishing timerArmed, pinning down
-// early-expiry and concurrent-Complete races deterministically.
-var testHookAfterWheelArm atomic.Pointer[func()]
-
-const (
-	deferTimerShardCount  = 64
-	deferTimerDriverCount = 8
-	deferTimerShardsPerDr = deferTimerShardCount / deferTimerDriverCount
-	deferTimerTick        = 500 * time.Microsecond
-	deferTimerBuckets     = 4096 // ~2.05s O(1) ring per shard; longer delays use overflow heap
+// testHookAfterTimerClaim and testHookAfterWheelArm, when non-nil in tests,
+// run inside Deferred.AfterFunc right after claiming timerClaiming and right
+// after arming the shard respectively, pinning down concurrent Complete races
+// deterministically without relying on scheduler timing.
+var (
+	testHookAfterTimerClaim atomic.Pointer[func()]
+	testHookAfterWheelArm   atomic.Pointer[func()]
 )
 
+const (
+	deferTimerShardBits    = 6
+	deferTimerShardCount   = 1 << deferTimerShardBits // 64 shards; direct key mask preserves shardpool locality
+	deferTimerDriverCount  = 8
+	deferTimerShardsPerDr  = deferTimerShardCount / deferTimerDriverCount
+	deferTimerPollInterval = 500 * time.Microsecond
+	deferTimerTickShift    = 19 // 524,288 ns (~524.3µs) power-of-two bucket width avoids 64-bit integer division
+	deferTimerBucketBits   = 12
+	deferTimerBuckets      = 1 << deferTimerBucketBits // 4096 slots (~2.15s O(1) ring; longer delays use overflow heap)
+	deferTimerBucketMask   = deferTimerBuckets - 1
+
+	deferBucketNone     int32 = 0
+	deferBucketOverflow int32 = -1
+)
+
+// deferTimerEntry is embedded in asyncState, carrying monotonic dueNano and
+// intrusive ring/heap links without per-timer allocation or wall-clock drift.
+type deferTimerEntry struct {
+	next    *asyncState
+	prev    *asyncState
+	dueNano int64
+	bucket  int32 // 0: disarmed, >0: ring slot + 1, -1: overflow min-heap
+	heapIdx int32 // >0: overflow min-heap index + 1
+}
+
+type deferTimerRing struct {
+	slots   [deferTimerBuckets]*asyncState
+	summary [deferTimerBuckets / 64]uint64
+}
+
+// deferTimerShard is a monotonic hashed timing ring driven by a fixed-interval
+// ticker rather than a kernel timerfd. Because the driver polls at a fixed
+// cadence, the shard never needs to recompute or rescan for the exact earliest
+// timestamp on arm/cancel/advance, and hasEntries only transitions on 0 <-> 1
+// occupancy edges so steady-state traffic performs zero atomic stores on it.
+//
+// Invariant: all ticks <= cursor are 100% drained, and ring slots hold entries
+// in (cursor, cursor+deferTimerBuckets-1] with no residue aliasing. Ticks
+// strictly below nowTick are drained unconditionally without per-entry time
+// comparisons; the partial current tick (nowTick) drains entries with
+// dueNano <= nowNano in place so no callback ever fires early.
 type deferTimerShard struct {
-	initOnce   sync.Once
-	wheel      *timewheel.Wheel[*asyncState]
-	driver     *deferTimerDriver
+	mu         sync.Mutex
 	hasEntries atomic.Bool
-	_          [64]byte // isolate shard lock & atomic flag across cache lines
+	driver     *deferTimerDriver
+	ring       *deferTimerRing
+	cursor     int64
+	count      int
+	overflow   []*asyncState
+	_          [64]byte // isolate adjacent shard locks across spatial prefetcher pairs
 }
 
 type deferTimerDriver struct {
@@ -104,29 +145,296 @@ var globalDeferTimers = sync.OnceValue(func() *deferTimerTable {
 	return t
 })
 
-func (sh *deferTimerShard) ensureWheel() *timewheel.Wheel[*asyncState] {
-	sh.initOnce.Do(func() {
-		sh.wheel = timewheel.New[*asyncState](deferTimerTick, deferTimerBuckets, time.Now(), func(when time.Time) {
-			// Invoked under wheel.mu whenever the earliest deadline moves.
-			active := !when.IsZero()
-			sh.hasEntries.Store(active)
-			if active {
-				sh.driver.wake()
-			}
-		})
-	})
-	return sh.wheel
-}
-
-func (sh *deferTimerShard) arm(now time.Time, e *timewheel.Entry[*asyncState], when time.Time) {
-	sh.ensureWheel().ArmFrom(now, e, when, 0)
-}
-
-func (sh *deferTimerShard) cancel(e *timewheel.Entry[*asyncState]) bool {
-	if w := sh.wheel; w != nil {
-		return w.Cancel(e)
+func (sh *deferTimerShard) arm(a *asyncState, nowNano, dueNano int64) {
+	sh.mu.Lock()
+	r := sh.ring
+	if r == nil {
+		r = &deferTimerRing{}
+		sh.ring = r
+		sh.cursor = (nowNano >> deferTimerTickShift) - 1
+	} else if sh.count == 0 {
+		if base := (nowNano >> deferTimerTickShift) - 1; base > sh.cursor {
+			sh.cursor = base
+		}
 	}
-	return false
+	if a.timerEntry.bucket != deferBucketNone {
+		sh.detachLocked(r, a)
+	}
+	a.timerEntry.dueNano = dueNano
+	wasEmpty := sh.count == 0
+	sh.linkLocked(r, a)
+	sh.count++
+	if wasEmpty {
+		sh.hasEntries.Store(true)
+	}
+	sh.mu.Unlock()
+	if wasEmpty || !sh.driver.running.Load() {
+		sh.driver.wake()
+	}
+}
+
+func (sh *deferTimerShard) cancel(a *asyncState) bool {
+	sh.mu.Lock()
+	r := sh.ring
+	if r == nil || a.timerEntry.bucket == deferBucketNone {
+		sh.mu.Unlock()
+		return false
+	}
+	removed := sh.detachLocked(r, a)
+	if removed && sh.count == 0 {
+		sh.hasEntries.Store(false)
+	}
+	sh.mu.Unlock()
+	return removed
+}
+
+func (sh *deferTimerShard) linkLocked(r *deferTimerRing, a *asyncState) {
+	dueTick := a.timerEntry.dueNano >> deferTimerTickShift
+	if dueTick-sh.cursor >= deferTimerBuckets {
+		a.timerEntry.bucket = deferBucketOverflow
+		a.timerEntry.next, a.timerEntry.prev = nil, nil
+		sh.heapPushLocked(a)
+		return
+	}
+	if dueTick <= sh.cursor {
+		dueTick = sh.cursor + 1
+	}
+	slot := int(dueTick & deferTimerBucketMask)
+	a.timerEntry.bucket = int32(slot) + 1
+	if head := r.slots[slot]; head != nil {
+		head.timerEntry.prev = a
+		a.timerEntry.next = head
+	} else {
+		a.timerEntry.next = nil
+		r.summary[slot>>6] |= uint64(1) << (uint(slot) & 63)
+	}
+	a.timerEntry.prev = nil
+	r.slots[slot] = a
+}
+
+func (sh *deferTimerShard) detachLocked(r *deferTimerRing, a *asyncState) bool {
+	b := a.timerEntry.bucket
+	switch b {
+	case deferBucketNone:
+		return false
+	case deferBucketOverflow:
+		if !sh.heapRemoveLocked(a) {
+			a.timerEntry.bucket = deferBucketNone
+			return false
+		}
+		a.timerEntry.bucket = deferBucketNone
+		sh.count--
+		return true
+	default:
+		slot := int(b - 1)
+		prev := a.timerEntry.prev
+		next := a.timerEntry.next
+		if prev != nil {
+			prev.timerEntry.next = next
+		} else {
+			r.slots[slot] = next
+		}
+		if next != nil {
+			next.timerEntry.prev = prev
+		}
+		if r.slots[slot] == nil {
+			r.summary[slot>>6] &^= uint64(1) << (uint(slot) & 63)
+		}
+		a.timerEntry.prev, a.timerEntry.next = nil, nil
+		a.timerEntry.bucket = deferBucketNone
+		sh.count--
+		return true
+	}
+}
+
+func (sh *deferTimerShard) advanceInto(nowNano int64, due []*asyncState) []*asyncState {
+	sh.mu.Lock()
+	r := sh.ring
+	if r == nil || sh.count == 0 {
+		sh.hasEntries.Store(false)
+		sh.mu.Unlock()
+		return due
+	}
+	nowTick := nowNano >> deferTimerTickShift
+	fullTarget := nowTick - 1
+	if span := fullTarget - sh.cursor; span > 0 {
+		if span >= deferTimerBuckets {
+			for word := range r.summary {
+				occupied := r.summary[word]
+				if occupied == 0 {
+					continue
+				}
+				r.summary[word] = 0
+				for occupied != 0 {
+					bit := bits.TrailingZeros64(occupied)
+					occupied &^= uint64(1) << bit
+					due = sh.drainAllSlotLocked(r, word*64+bit, due)
+				}
+			}
+			sh.cursor = fullTarget
+		} else {
+			for sh.cursor < fullTarget {
+				sh.cursor++
+				slot := int(sh.cursor & deferTimerBucketMask)
+				if r.slots[slot] != nil {
+					r.summary[slot>>6] &^= uint64(1) << (uint(slot) & 63)
+					due = sh.drainAllSlotLocked(r, slot, due)
+				}
+			}
+		}
+	}
+	if nowTick > sh.cursor {
+		slot := int(nowTick & deferTimerBucketMask)
+		if head := r.slots[slot]; head != nil {
+			due = sh.drainDueSlotLocked(r, slot, head, nowNano, due)
+		}
+	}
+	for len(sh.overflow) > 0 {
+		top := sh.overflow[0]
+		if top.timerEntry.dueNano > nowNano && (top.timerEntry.dueNano>>deferTimerTickShift)-sh.cursor >= deferTimerBuckets {
+			break
+		}
+		sh.heapPopLocked()
+		top.timerEntry.bucket = deferBucketNone
+		if top.timerEntry.dueNano <= nowNano {
+			sh.count--
+			due = append(due, top)
+		} else {
+			sh.linkLocked(r, top)
+		}
+	}
+	if sh.count == 0 {
+		sh.hasEntries.Store(false)
+	}
+	sh.mu.Unlock()
+	return due
+}
+
+func (sh *deferTimerShard) drainAllSlotLocked(r *deferTimerRing, slot int, due []*asyncState) []*asyncState {
+	a := r.slots[slot]
+	r.slots[slot] = nil
+	for a != nil {
+		next := a.timerEntry.next
+		a.timerEntry.prev, a.timerEntry.next = nil, nil
+		a.timerEntry.bucket = deferBucketNone
+		sh.count--
+		due = append(due, a)
+		a = next
+	}
+	return due
+}
+
+func (sh *deferTimerShard) drainDueSlotLocked(r *deferTimerRing, slot int, head *asyncState, nowNano int64, due []*asyncState) []*asyncState {
+	var keepHead, keepTail *asyncState
+	for a := head; a != nil; {
+		next := a.timerEntry.next
+		if a.timerEntry.dueNano <= nowNano {
+			a.timerEntry.prev, a.timerEntry.next = nil, nil
+			a.timerEntry.bucket = deferBucketNone
+			sh.count--
+			due = append(due, a)
+		} else {
+			a.timerEntry.prev = keepTail
+			a.timerEntry.next = nil
+			if keepTail != nil {
+				keepTail.timerEntry.next = a
+			} else {
+				keepHead = a
+			}
+			keepTail = a
+		}
+		a = next
+	}
+	r.slots[slot] = keepHead
+	if keepHead == nil {
+		r.summary[slot>>6] &^= uint64(1) << (uint(slot) & 63)
+	}
+	return due
+}
+
+func (sh *deferTimerShard) heapPushLocked(a *asyncState) {
+	sh.overflow = append(sh.overflow, a)
+	idx := len(sh.overflow) - 1
+	a.timerEntry.heapIdx = int32(idx) + 1
+	sh.heapUpLocked(idx)
+}
+
+func (sh *deferTimerShard) heapPopLocked() *asyncState {
+	n := len(sh.overflow) - 1
+	top := sh.overflow[0]
+	if n > 0 {
+		last := sh.overflow[n]
+		sh.overflow[0] = last
+		last.timerEntry.heapIdx = 1
+		sh.overflow[n] = nil
+		sh.overflow = sh.overflow[:n]
+		sh.heapDownLocked(0)
+	} else {
+		sh.overflow[0] = nil
+		sh.overflow = sh.overflow[:0]
+	}
+	top.timerEntry.heapIdx = 0
+	return top
+}
+
+func (sh *deferTimerShard) heapRemoveLocked(a *asyncState) bool {
+	idx := int(a.timerEntry.heapIdx) - 1
+	if idx < 0 || idx >= len(sh.overflow) || sh.overflow[idx] != a {
+		a.timerEntry.heapIdx = 0
+		return false
+	}
+	n := len(sh.overflow) - 1
+	if idx != n {
+		last := sh.overflow[n]
+		sh.overflow[idx] = last
+		last.timerEntry.heapIdx = int32(idx) + 1
+		sh.overflow[n] = nil
+		sh.overflow = sh.overflow[:n]
+		if !sh.heapDownLocked(idx) {
+			sh.heapUpLocked(idx)
+		}
+	} else {
+		sh.overflow[n] = nil
+		sh.overflow = sh.overflow[:n]
+	}
+	a.timerEntry.heapIdx = 0
+	return true
+}
+
+func (sh *deferTimerShard) heapUpLocked(i int) {
+	for i > 0 {
+		p := (i - 1) >> 1
+		if sh.overflow[p].timerEntry.dueNano <= sh.overflow[i].timerEntry.dueNano {
+			break
+		}
+		sh.overflow[p], sh.overflow[i] = sh.overflow[i], sh.overflow[p]
+		sh.overflow[p].timerEntry.heapIdx = int32(p) + 1
+		sh.overflow[i].timerEntry.heapIdx = int32(i) + 1
+		i = p
+	}
+}
+
+func (sh *deferTimerShard) heapDownLocked(i int) bool {
+	start := i
+	n := len(sh.overflow)
+	for {
+		l := i<<1 + 1
+		if l >= n {
+			break
+		}
+		smallest := l
+		if r := l + 1; r < n && sh.overflow[r].timerEntry.dueNano < sh.overflow[l].timerEntry.dueNano {
+			smallest = r
+		}
+		if sh.overflow[i].timerEntry.dueNano <= sh.overflow[smallest].timerEntry.dueNano {
+			break
+		}
+		sh.overflow[i], sh.overflow[smallest] = sh.overflow[smallest], sh.overflow[i]
+		sh.overflow[i].timerEntry.heapIdx = int32(i) + 1
+		sh.overflow[smallest].timerEntry.heapIdx = int32(smallest) + 1
+		i = smallest
+	}
+	return i > start
 }
 
 func (d *deferTimerDriver) wake() {
@@ -145,16 +453,16 @@ func (d *deferTimerDriver) anyActive() bool {
 }
 
 func (d *deferTimerDriver) loop() {
-	ticker := time.NewTicker(deferTimerTick)
+	ticker := time.NewTicker(deferTimerPollInterval)
 	defer ticker.Stop()
 
-	var due []*timewheel.Entry[*asyncState]
+	var due []*asyncState
 	var batch []*asyncState
 	idleTicks := 0
 
 	for {
 		<-ticker.C
-		now := time.Now()
+		nowNano := monoNowNano()
 		due = due[:0]
 		anyArmed := false
 		for _, sh := range d.shards {
@@ -162,9 +470,7 @@ func (d *deferTimerDriver) loop() {
 				continue
 			}
 			anyArmed = true
-			if w := sh.wheel; w != nil {
-				due = w.AdvanceInto(now, due)
-			}
+			due = sh.advanceInto(nowNano, due)
 		}
 		if len(due) > 0 {
 			idleTicks = 0
@@ -182,7 +488,7 @@ func (d *deferTimerDriver) loop() {
 			continue
 		}
 		d.running.Store(false)
-		// Dekker re-check: an Arm that stored hasEntries=true right before
+		// Dekker re-check: an arm that stored hasEntries=true right before
 		// running became false saw running==true and started nothing.
 		if !d.anyActive() || !d.running.CompareAndSwap(false, true) {
 			return
@@ -191,37 +497,27 @@ func (d *deferTimerDriver) loop() {
 	}
 }
 
-func (d *deferTimerDriver) dispatchDue(due []*timewheel.Entry[*asyncState], batch []*asyncState) []*asyncState {
-	var curPool *shardpool.Pool[*asyncState]
-	flushBatch := func() {
-		if len(batch) > 0 && curPool != nil {
-			curPool.SubmitBatch(batch)
-			clear(batch)
-			batch = batch[:0]
-		}
-	}
-	for _, e := range due {
-		a := e.Val
-		if a == nil {
-			continue
-		}
+func (d *deferTimerDriver) dispatchDue(due []*asyncState, batch []*asyncState) []*asyncState {
+	var pool *shardpool.Pool[*asyncState]
+	for _, a := range due {
 		// Read timerSrv before onWheelExpire publishes timerQueued (after which a
 		// concurrent Complete may recycle the owning httpConn).
 		srv := a.timerSrv
 		if srv == nil || !a.onWheelExpire() {
 			continue
 		}
-		if p := srv.pool; p != nil {
-			if curPool != nil && curPool != p {
-				flushBatch()
-			}
-			curPool = p
+		if srv.pool != nil {
+			pool = srv.pool
 			batch = append(batch, a)
 		} else {
 			srv.submitDeferredTimerCustom(a)
 		}
 	}
-	flushBatch()
+	if len(batch) > 0 {
+		pool.SubmitBatch(batch)
+		clear(batch)
+		batch = batch[:0]
+	}
 	return batch
 }
 
@@ -263,15 +559,14 @@ func (d Deferred) AfterFunc(delay time.Duration, fn func()) bool {
 			break
 		}
 	}
+	if hp := testHookAfterTimerClaim.Load(); hp != nil {
+		(*hp)()
+	}
 
 	// Re-verify deferState after claiming in case Complete raced from another goroutine.
 	ds = a.deferState.Load()
-	if ds>>deferPhaseBits != d.gen {
-		a.abortClaimingTimer(d.gen, nil)
-		return false
-	}
-	if dp := ds & deferPhaseMask; dp != deferArmed && dp != deferWaiting {
-		a.abortClaimingTimer(d.gen, nil)
+	if ds>>deferPhaseBits != d.gen || (ds&deferPhaseMask != deferArmed && ds&deferPhaseMask != deferWaiting) {
+		a.abortClaimingTimer(d.gen)
 		return false
 	}
 
@@ -299,8 +594,12 @@ func (d Deferred) AfterFunc(delay time.Duration, fn func()) bool {
 
 	sh := &globalDeferTimers().shards[a.key&(deferTimerShardCount-1)]
 	a.timerShard = sh
-	now := time.Now()
-	sh.arm(now, &a.timerEntry, now.Add(delay))
+	nowNano := monoNowNano()
+	dueNano := nowNano + int64(delay)
+	if dueNano < nowNano {
+		dueNano = math.MaxInt64
+	}
+	sh.arm(a, nowNano, dueNano)
 	if hp := testHookAfterWheelArm.Load(); hp != nil {
 		(*hp)()
 	}
@@ -317,10 +616,10 @@ func (d Deferred) AfterFunc(delay time.Duration, fn func()) bool {
 			// Complete/abort ran while sh.arm was in progress (marking a retired).
 			a.timerFn = nil
 			a.timerShard = nil
-			sh.cancel(&a.timerEntry)
+			sh.cancel(a)
 			return false
 		case timerExpiredClaiming:
-			// Wheel already popped the entry while AfterFunc was still claiming;
+			// Shard already popped the entry while AfterFunc was still claiming;
 			// leaveServeForTimer never runs fn from timerExpiredClaiming, so only
 			// this claiming goroutine transitions out of it.
 			if inServe != 0 {
@@ -343,11 +642,8 @@ func (d Deferred) AfterFunc(delay time.Duration, fn func()) bool {
 	}
 }
 
-func (a *asyncState) abortClaimingTimer(gen uint64, sh *deferTimerShard) {
+func (a *asyncState) abortClaimingTimer(gen uint64) {
 	a.timerFn = nil
-	if sh != nil {
-		sh.cancel(&a.timerEntry)
-	}
 	for {
 		ts := a.timerState.Load()
 		if ts>>timerGenShift != gen || ts&timerPhaseMask == timerDone {
@@ -359,7 +655,7 @@ func (a *asyncState) abortClaimingTimer(gen uint64, sh *deferTimerShard) {
 	}
 }
 
-// onWheelExpire transitions an expired wheel entry to either timerReadyInServe
+// onWheelExpire transitions an expired shard entry to either timerReadyInServe
 // (if ServeHTTP is still unwinding) or timerQueued (ready for executor batch).
 func (a *asyncState) onWheelExpire() bool {
 	for {
@@ -411,7 +707,7 @@ func (a *asyncState) leaveServeForTimer(gen uint64) {
 		}
 		if a.timerState.CompareAndSwap(ts, ts&^timerInServeBit) {
 			// Touch nothing on a after clearing timerInServeBit: a concurrent
-			// wheel expiry may now dispatch and complete a immediately.
+			// shard expiry may now dispatch and complete a immediately.
 			return
 		}
 	}
@@ -440,14 +736,14 @@ func (a *asyncState) cancelDeferredTimer(gen uint64) {
 				a.timerFn = nil
 				a.timerShard = nil
 				if ts&timerPhaseMask == timerArmed {
-					if sh == nil || !sh.cancel(&a.timerEntry) {
-						// AdvanceInto already popped timerEntry into due; retire a
-						// to GC so dispatchDue never sees a recycled generation.
+					if sh == nil || !sh.cancel(a) {
+						// advanceInto already popped a into due; retire a to GC
+						// so dispatchDue never sees a recycled generation.
 						a.abortedDeferred = true
 					}
 				} else {
-					// Already popped by AdvanceInto (or delay <= 0); if it came
-					// from the wheel, due may still scan e.Val before dropping it.
+					// Already popped by advanceInto (or delay <= 0); if it came
+					// from a shard, due may still scan it before dropping it.
 					if sh != nil {
 						a.abortedDeferred = true
 					}

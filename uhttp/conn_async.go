@@ -29,7 +29,6 @@ import (
 	"github.com/urpc/uio"
 	"github.com/urpc/uio/internal/plocal"
 	"github.com/urpc/uio/internal/readcontrol"
-	"github.com/urpc/uio/internal/timewheel"
 )
 
 const (
@@ -285,9 +284,9 @@ type asyncState struct {
 	probeKV     []headerKV               // lazy header scratch for pipeline batch probing (zero-alloc)
 	batchEnds   [maxPipelineBatch]uint32 // cumulative byte end offsets in head for batched requests
 	timerFn     func()                   // active Deferred.AfterFunc callback
-	timerShard  *deferTimerShard         // owning wheel shard while armed
+	timerShard  *deferTimerShard         // owning timer shard while armed
 	timerSrv    *Server                  // owning Server snapshotted at Defer(w)
-	timerEntry  timewheel.Entry[*asyncState]
+	timerEntry  deferTimerEntry
 }
 
 var asyncPool plocal.Cache[*asyncState]
@@ -302,7 +301,6 @@ func init() {
 		}
 		a.req.async = a
 		a.rw.req = &a.req
-		a.timerEntry.Val = a
 		return a
 	})
 }

@@ -141,17 +141,6 @@ func New[T any](tick time.Duration, buckets int, now time.Time, arm func(when ti
 // zero time cancels. A positive period makes the entry re-arm itself each
 // time it is due.
 func (w *Wheel[T]) Arm(e *Entry[T], when time.Time, period time.Duration) {
-	w.armAt(time.Time{}, e, when, period)
-}
-
-// ArmFrom behaves like [Wheel.Arm] and, when the wheel is completely empty,
-// fast-forwards its idle cursor to now so short deadlines armed after a long
-// idle period land directly in the ring instead of the overflow heap.
-func (w *Wheel[T]) ArmFrom(now time.Time, e *Entry[T], when time.Time, period time.Duration) {
-	w.armAt(now, e, when, period)
-}
-
-func (w *Wheel[T]) armAt(now time.Time, e *Entry[T], when time.Time, period time.Duration) {
 	if when.IsZero() {
 		// The zero time is the wheel's "nothing armed": an entry carrying it
 		// would read as the disarmed earliest and be stranded.
@@ -162,11 +151,6 @@ func (w *Wheel[T]) armAt(now time.Time, e *Entry[T], when time.Time, period time
 	wasEarliest := e.bucket != notInWheel && !w.earliest.IsZero() && e.When.Equal(w.earliest)
 	if w.detachLocked(e) && wasEarliest {
 		w.earliestCount--
-	}
-	if w.count == 0 && !now.IsZero() {
-		if cur := w.tickOf(now); cur > w.cursor {
-			w.cursor = cur
-		}
 	}
 	e.When, e.Period = when, period
 	w.attachLocked(e)
