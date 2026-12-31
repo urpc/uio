@@ -567,7 +567,7 @@ func TestQueryValueZeroAllocAndInlineBodyCoalesced(t *testing.T) {
 	}
 
 	// 2. Single-chunk inline fixed-length & chunked POST bodies coexisting with:
-	//    - %-escaped wildcard PathValue (unescapeToScratch in a.head tail must not clobber bodyView),
+	//    - %-escaped wildcard PathValue (unescapeToScratch in a.head tail must not clobber smallReader),
 	//    - r.RawHead() exact header boundary (excluding body bytes),
 	//    - pipelined GET / POST-CL / POST-chunked in one TCP write,
 	//    - autoCL fast-OK responses across 1-digit, 2-digit, and 3-digit body lengths.
@@ -634,5 +634,45 @@ func TestQueryValueZeroAllocAndInlineBodyCoalesced(t *testing.T) {
 		if i == 4 && resp.Header.Get("Date") != "Wed, 30 Dec 2026 00:00:00 GMT" {
 			t.Fatalf("resp 4 custom Date = %q", resp.Header.Get("Date"))
 		}
+	}
+}
+
+func TestInlineBodyReaderDrainUnreadInvariants(t *testing.T) {
+	arena := []byte("0123456789TRAILING")
+	var r inlineBodyReader
+	if got := r.DrainUnread(); got != nil {
+		t.Fatalf("zero inlineBodyReader DrainUnread = %q, want nil", got)
+	}
+
+	r.Reset(arena[:10])
+	var pre [3]byte
+	if n, err := io.ReadFull(&r, pre[:]); err != nil || string(pre[:n]) != "012" {
+		t.Fatalf("ReadFull = (%d, %v) %q", n, err, pre[:n])
+	}
+	if err := r.UnreadByte(); err != nil {
+		t.Fatalf("UnreadByte: %v", err)
+	}
+	rem := r.DrainUnread()
+	if string(rem) != "23456789" || cap(rem) != len(rem) {
+		t.Fatalf("DrainUnread = %q (len=%d cap=%d), want \"23456789\" cap=8", rem, len(rem), cap(rem))
+	}
+	_ = append(rem, 'X', 'Y')
+	if string(arena[10:]) != "TRAILING" {
+		t.Fatalf("trailing arena bytes clobbered: %q", arena[10:])
+	}
+	if n, err := r.Read(pre[:]); n != 0 || err != io.EOF {
+		t.Fatalf("Read after DrainUnread = (%d, %v), want (0, EOF)", n, err)
+	}
+	if got := r.DrainUnread(); got != nil {
+		t.Fatalf("second DrainUnread = %q, want nil", got)
+	}
+
+	// Seeking past EOF must also yield nil from DrainUnread.
+	r.Reset(arena[:5])
+	if _, err := r.Seek(100, io.SeekStart); err != nil {
+		t.Fatalf("Seek past end: %v", err)
+	}
+	if got := r.DrainUnread(); got != nil {
+		t.Fatalf("DrainUnread past EOF = %q, want nil", got)
 	}
 }

@@ -32,6 +32,11 @@ const maxIncomingRequestIDLen = 128
 
 type requestIDKey struct{}
 
+// requestIDConfigured latches to true once any RequestID / RequestIDWith
+// middleware is constructed, allowing Logger to skip touching lazy Request.Context()
+// altogether in servers that do not use RequestID.
+var requestIDConfigured atomic.Bool
+
 // RequestIDConfig configures the [RequestIDWith] middleware.
 type RequestIDConfig struct {
 	// Header is the HTTP header read from incoming requests and written to
@@ -54,6 +59,7 @@ func RequestID() Middleware {
 
 // RequestIDWith returns a request-ID middleware configured by cfg.
 func RequestIDWith(cfg RequestIDConfig) Middleware {
+	requestIDConfigured.Store(true)
 	header := cfg.Header
 	if header == "" {
 		header = DefaultRequestIDHeader

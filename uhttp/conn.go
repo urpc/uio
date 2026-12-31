@@ -460,7 +460,7 @@ func (hc *httpConn) onReadLoop() error {
 									if out, bodyConsumed, ok := tryDecodeInlineChunked(a.head[consumed:], a.smallBody, hc.maxBody); ok {
 										a.req.head = a.head[:consumed]
 										a.smallBody = out
-										a.bodyView = out
+										a.smallReader.Reset(out)
 										a.inlineBody = true
 										totalConsumed = consumed + bodyConsumed
 										a.head = a.head[:consumed]
@@ -468,7 +468,7 @@ func (hc *httpConn) onReadLoop() error {
 								} else if cl := a.req.ContentLength; cl > 0 && cl <= hc.maxBody && cl <= streamWindow && int64(len(a.head)-consumed) >= cl {
 									bodyEnd := consumed + int(cl)
 									a.req.head = a.head[:consumed]
-									a.bodyView = a.head[consumed:bodyEnd]
+									a.smallReader.Reset(a.head[consumed:bodyEnd])
 									a.inlineBody = true
 									totalConsumed = bodyEnd
 									a.head = a.head[:bodyEnd]

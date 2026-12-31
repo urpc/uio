@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -82,6 +84,66 @@ func TestHeaderSetGetDel(t *testing.T) {
 	h.reset()
 	if h.Len() != 0 {
 		t.Fatalf("reset Len = %d", h.Len())
+	}
+}
+
+func TestHeaderAllMutationDuringIteration(t *testing.T) {
+	// 1. Deleting every header (including duplicate keys) inside range h.All()
+	//    must neither panic nor skip shifted entries.
+	var h Header
+	h.Add("X-One", "1")
+	h.Add("X-Dup", "a")
+	h.Add("X-Dup", "b")
+	h.Add("X-Two", "2")
+	h.Add("X-Three", "3")
+
+	var deletedOrder []string
+	for k := range h.All() {
+		key := string(k)
+		deletedOrder = append(deletedOrder, key)
+		h.Del(key)
+	}
+	if h.Len() != 0 {
+		t.Fatalf("expected empty Header after deleting all in All(), remaining=%d", h.Len())
+	}
+	if !slices.Equal(deletedOrder, []string{"X-One", "X-Dup", "X-Two", "X-Three"}) {
+		t.Fatalf("unexpected visit order during delete-all: %v", deletedOrder)
+	}
+
+	// 2. Deleting an earlier already-visited field (including multiple duplicate
+	//    entries before the cursor) must shift the cursor left without re-visiting
+	//    the current field or skipping the next field.
+	h.Add("X-Early", "e1")
+	h.Add("X-Early", "e2")
+	h.Add("X-Mid", "m")
+	h.Add("X-Tail", "t")
+
+	var seen []string
+	for k, v := range h.All() {
+		key := string(k)
+		seen = append(seen, key+"="+string(v))
+		if key == "X-Mid" {
+			h.Del("X-Early")
+		}
+	}
+	if !slices.Equal(seen, []string{"X-Early=e1", "X-Early=e2", "X-Mid=m", "X-Tail=t"}) {
+		t.Fatalf("unexpected visit sequence when deleting earlier key: %v", seen)
+	}
+	if h.Len() != 2 || h.Get("X-Mid") != "m" || h.Get("X-Tail") != "t" {
+		t.Fatalf("unexpected surviving headers: len=%d", h.Len())
+	}
+
+	// 3. Updating the current key in place via Set (case change) during All().
+	var seenSet []string
+	for k := range h.All() {
+		key := string(k)
+		seenSet = append(seenSet, key)
+		if key == "X-Mid" {
+			h.Set(strings.ToLower(key), "m2")
+		}
+	}
+	if !slices.Equal(seenSet, []string{"X-Mid", "X-Tail"}) || h.Get("X-Mid") != "m2" {
+		t.Fatalf("unexpected in-place Set during All(): seen=%v val=%q", seenSet, h.Get("X-Mid"))
 	}
 }
 

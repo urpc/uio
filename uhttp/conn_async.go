@@ -246,7 +246,7 @@ type asyncState struct {
 	hc              *httpConn // owning connection for this request
 	handler         Handler
 	body            *streamBody // nil unless streaming a body through the window
-	bodyBuf         *uio.Buffer // optional detached pooled inbound buffer backing bodyView
+	bodyBuf         *uio.Buffer // optional detached pooled inbound buffer backing smallReader
 	key             uint32      // executor shard key
 	inlineBody      bool        // small fixed-length or chunked body already captured in onReadLoop
 	window          int         // outbound backpressure window for responseWriter
@@ -274,10 +274,9 @@ type asyncState struct {
 	dec         *chunkStream // nil unless the body is chunked; decodes framing on the turn
 	remaining   int64        // content-length bytes left to produce
 	progressAt  atomic.Int64 // unix nano body last made progress (or 0 while 100-continue owed)
-	smallBody   []byte       // reusable buffer for complete fixed-length bodies <= streamWindow
-	bodyView    []byte       // active slice handed to smallReader (smallBody or bodyBuf view)
-	smallReader bytes.Reader
-	ab          asyncBody                // embedded streaming body reader (avoids per-request heap alloc)
+	smallBody   []byte // reusable buffer for complete fixed-length bodies <= streamWindow
+	smallReader inlineBodyReader
+	ab          asyncBody // embedded streaming body reader (avoids per-request heap alloc)
 	deferAB     *asyncBody               // active ab saved across deferred ServeHTTP return
 	deferHooks  []func(completed bool)   // wrapper finalize/recycle hooks run on Deferred.Complete
 	batchOut    []byte                   // coalesced response buffer (allocated only when batchCount > 1)
@@ -287,6 +286,33 @@ type asyncState struct {
 	timerShard  *deferTimerShard         // owning timer shard while armed
 	timerSrv    *Server                  // owning Server snapshotted at Defer(w)
 	timerEntry  deferTimerEntry
+}
+
+// inlineBodyReader embeds bytes.Reader over an in-memory request body slice so
+// standard io.Reader, io.WriterTo (io.Copy), io.ReaderAt, and io.Seeker calls
+// work identically to *bytes.Reader while subpackages such as uhttp/ujson can
+// drain the remaining unread slice in O(1) without copying.
+type inlineBodyReader struct {
+	bytes.Reader
+	raw []byte
+}
+
+func (r *inlineBodyReader) Reset(b []byte) {
+	r.raw = b
+	r.Reader.Reset(b)
+}
+
+// DrainUnread returns the remaining unread slice (capacity-capped so callers
+// cannot overwrite trailing scratch capacity in asyncState.head) and advances
+// the reader cursor to EOF.
+func (r *inlineBodyReader) DrainUnread() []byte {
+	rem := r.Reader.Len()
+	if rem <= 0 {
+		return nil
+	}
+	b := r.raw[len(r.raw)-rem : len(r.raw) : len(r.raw)]
+	_, _ = r.Reader.Seek(0, io.SeekEnd)
+	return b
 }
 
 var asyncPool plocal.Cache[*asyncState]
@@ -347,6 +373,10 @@ func (a *asyncState) cacheOrRecycle(hc *httpConn, now int64) {
 		!hc.closedFlag.Load() {
 		if a.rw.buf != nil {
 			a.respBuf = a.rw.buf[:0]
+		}
+		if a.hasSmallBody {
+			a.smallReader.Reset(nil)
+			a.hasSmallBody = false
 		}
 		a.batchCount = 0
 		a.batchServed = 0
@@ -417,7 +447,6 @@ func (a *asyncState) recycleToPool() {
 		a.probeKV = a.probeKV[:0]
 	}
 	a.smallReader.Reset(nil)
-	a.bodyView = nil
 	a.body = nil
 	a.ab = asyncBody{}
 	a.inlineBody = false
@@ -466,7 +495,6 @@ func (a *asyncState) retireForHijack() {
 	}
 	if b := a.bodyBuf; b != nil {
 		a.bodyBuf = nil
-		a.bodyView = nil
 		a.smallReader.Reset(nil)
 		uio.ReleaseBuffer(b)
 	}
@@ -702,7 +730,6 @@ func (a *asyncState) abortRun(recovered any) {
 	a.rw.releaseOwned()
 	if b := a.bodyBuf; b != nil {
 		a.bodyBuf = nil
-		a.bodyView = nil
 		a.smallReader.Reset(nil)
 		uio.ReleaseBuffer(b)
 	}
@@ -909,7 +936,6 @@ func (a *asyncState) run() {
 
 	var ab *asyncBody
 	if a.hasSmallBody {
-		a.smallReader.Reset(a.bodyView)
 		req.Body = &a.smallReader
 	} else if req.hasBody() {
 		ab = a.setupBody(req)
@@ -1025,7 +1051,6 @@ func (a *asyncState) finishRequest(ab *asyncBody, finished *bool) {
 	}
 	if b := a.bodyBuf; b != nil {
 		a.bodyBuf = nil
-		a.bodyView = nil
 		a.smallReader.Reset(nil)
 		uio.ReleaseBuffer(b)
 	}
@@ -1275,7 +1300,7 @@ func (hc *httpConn) dispatchAsync() error {
 				if out, consumed, ok := tryDecodeInlineChunked(chunk, a.smallBody, hc.maxBody); ok {
 					a.progressAt.Store(0)
 					a.smallBody = out
-					a.bodyView = out
+					a.smallReader.Reset(out)
 					_, _ = hc.conn.Discard(consumed)
 					a.remaining = 0
 					a.finished = true
@@ -1329,7 +1354,7 @@ func (hc *httpConn) dispatchAsync() error {
 		a.finished = true // no body, so no window
 	case !req.ExpectContinue && a.remaining <= streamWindow && int64(len(a.smallBody)) == a.remaining:
 		a.progressAt.Store(0)
-		a.bodyView = a.smallBody
+		a.smallReader.Reset(a.smallBody)
 		a.remaining = 0
 		a.finished = true
 		a.hasSmallBody = true
@@ -1343,7 +1368,7 @@ func (hc *httpConn) dispatchAsync() error {
 		if det, ok := hc.conn.(readcontrol.InboundDetacher); ok {
 			if buf, view, detached := det.DetachInbound(need); detached {
 				a.bodyBuf = buf
-				a.bodyView = view
+				a.smallReader.Reset(view)
 				a.remaining = 0
 				a.finished = true
 				a.hasSmallBody = true
@@ -1368,7 +1393,7 @@ func (hc *httpConn) dispatchAsync() error {
 			_, _ = hc.conn.Discard(len(chunk))
 			rem -= len(chunk)
 		}
-		a.bodyView = a.smallBody
+		a.smallReader.Reset(a.smallBody)
 		a.remaining = 0
 		a.finished = true
 		a.hasSmallBody = true

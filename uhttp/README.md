@@ -597,6 +597,15 @@ h := middleware.Chain(
 srv := uhttp.NewServer(uhttp.Options{Handler: h})
 ```
 
+## JSON (`uhttp/ujson`)
+
+The companion package `github.com/urpc/uio/uhttp/ujson` provides symmetric HTTP
+JSON request decoding (`ujson.Read`), transactional response serialization with
+exact `Content-Length` framing (`ujson.Write`), and a pooled pointer-free
+dynamic JSON document tree (`ujson.Doc` / `ujson.Acquire` / `ujson.Release`)
+built solely on the Go standard library with zero external dependencies. See
+[`uhttp/ujson/README.md`](ujson/README.md) for details.
+
 ## Request smuggling defenses
 
 Framing is resolved strictly, and ambiguous input is rejected before the handler

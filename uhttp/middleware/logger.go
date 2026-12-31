@@ -20,11 +20,11 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
-	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/urpc/uio"
+	"github.com/urpc/uio/internal/plocal"
 	"github.com/urpc/uio/uhttp"
 )
 
@@ -81,7 +81,7 @@ func LoggerWith(cfg LoggerConfig) Middleware {
 				next.ServeHTTP(w, r)
 				return
 			}
-			lw := logWriterPool.Get().(*logResponseWriter)
+			lw := logWriterPool.Get()
 			lw.rw = w
 			lw.req = r
 			lw.out = out
@@ -125,8 +125,10 @@ func defaultLogOutput(e LogEntry) {
 	)
 }
 
-var logWriterPool = sync.Pool{
-	New: func() any { return &logResponseWriter{} },
+var logWriterPool plocal.Cache[*logResponseWriter]
+
+func init() {
+	logWriterPool.Init(func() *logResponseWriter { return &logResponseWriter{} })
 }
 
 type logResponseWriter struct {
@@ -148,12 +150,16 @@ func (w *logResponseWriter) finishAndRecycle(completed bool) {
 		if status == 0 && !w.hijacked {
 			status = uhttp.StatusOK
 		}
+		var reqID string
+		if requestIDConfigured.Load() {
+			reqID = GetRequestID(w.req.Context())
+		}
 		entry = LogEntry{
 			Method:       w.req.Method,
 			Path:         bytesToString(w.req.URI.Path),
 			RawQuery:     bytesToString(w.req.URI.RawQuery),
 			RemoteAddr:   w.req.RemoteAddr,
-			RequestID:    GetRequestID(w.req.Context()),
+			RequestID:    reqID,
 			Status:       status,
 			BytesWritten: w.written,
 			Duration:     time.Since(w.start),

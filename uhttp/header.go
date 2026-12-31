@@ -213,13 +213,33 @@ func (h *Header) Del(key string) {
 	}
 }
 
+func sameStr(a, b string) bool {
+	return len(a) == len(b) && unsafe.StringData(a) == unsafe.StringData(b)
+}
+
 // All returns an iterator over header fields in order, yielding zero-copy
-// key/value []byte views.
+// key/value []byte views. Mutating h during iteration via [Header.Del],
+// [Header.Set], or [Header.Add] is safe and neither panics nor skips fields
+// shifted by deleting the current or earlier keys.
 func (h *Header) All() iter.Seq2[[]byte, []byte] {
 	return func(yield func(key, value []byte) bool) {
-		for i := range h.kv {
-			if !yield(s2b(h.kv[i].key), s2b(h.kv[i].value)) {
+		for i := 0; i < len(h.kv); {
+			kv := h.kv[i]
+			if !yield(s2b(kv.key), s2b(kv.value)) {
 				return
+			}
+			if i < len(h.kv) && (sameStr(h.kv[i].key, kv.key) || equalFoldStr(h.kv[i].key, kv.key)) {
+				i++
+				continue
+			}
+			// h.kv was compacted during yield: if kv shifted left because an
+			// earlier field was deleted, resume right after kv's new slot;
+			// otherwise kv itself was deleted and slot i holds the next field.
+			for j := min(i, len(h.kv)) - 1; j >= 0; j-- {
+				if sameStr(h.kv[j].key, kv.key) && sameStr(h.kv[j].value, kv.value) {
+					i = j + 1
+					break
+				}
 			}
 		}
 	}
