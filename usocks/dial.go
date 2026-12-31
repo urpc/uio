@@ -19,9 +19,11 @@ package usocks
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"time"
 )
@@ -51,13 +53,23 @@ func DialSOCKS5(ctx context.Context, upstreamAddr, target string, auth *SOCKS5Au
 	var d net.Dialer
 	nc, err := d.DialContext(ctx, "tcp", upstreamAddr)
 	if err != nil {
-		return nil, err
+		return nil, normalizeCtxDialErr(ctx, err)
 	}
 	if err := socks5ClientHandshake(ctx, nc, target, auth); err != nil {
 		_ = nc.Close()
 		return nil, err
 	}
 	return nc, nil
+}
+
+func normalizeCtxDialErr(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return ctxErr
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline && errors.Is(err, os.ErrDeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return err
 }
 
 // defaultClientHandshakeTimeout bounds the upstream handshake when ctx carries
@@ -67,8 +79,8 @@ const defaultClientHandshakeTimeout = 10 * time.Second
 // socks5ClientHandshake negotiates a CONNECT to target over nc, bounded by ctx.
 func socks5ClientHandshake(ctx context.Context, nc net.Conn, target string, auth *SOCKS5Auth) error {
 	// Bound the handshake by the ctx deadline, or a default when ctx has none.
-	deadline, ok := ctx.Deadline()
-	if !ok {
+	deadline, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
 		deadline = time.Now().Add(defaultClientHandshakeTimeout)
 	}
 	_ = nc.SetDeadline(deadline)
@@ -78,7 +90,19 @@ func socks5ClientHandshake(ctx context.Context, nc net.Conn, target string, auth
 	// live tunnel is never returned closed.
 	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
 	if err := socks5ClientExchange(nc, target, auth); err != nil {
-		stop()
+		if !stop() {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if hasDeadline && errors.Is(err, os.ErrDeadlineExceeded) {
+			// netpoll enforces nc's deadline against wall-clock nanotime() and
+			// can unblock I/O before timerCtx's background timer sets ctx.Err().
+			return context.DeadlineExceeded
+		}
 		return err
 	}
 	if !stop() {

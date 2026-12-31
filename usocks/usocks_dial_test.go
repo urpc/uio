@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -142,5 +143,85 @@ func TestDialSOCKS5AuthFailure(t *testing.T) {
 	_, err := DialSOCKS5(ctx, upstream, "127.0.0.1:9", &SOCKS5Auth{Username: "u", Password: "wrong"})
 	if err == nil {
 		t.Fatal("DialSOCKS5 succeeded though upstream auth failed")
+	}
+}
+
+// laggingDeadlineCtx exposes an earlier Deadline() than its Done()/Err() channel,
+// deterministically reproducing the GOMAXPROCS=1 race where netpoll's socket
+// deadline fires os.ErrDeadlineExceeded before timerCtx's timer updates ctx.Err().
+type laggingDeadlineCtx struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+}
+
+func (c *laggingDeadlineCtx) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *laggingDeadlineCtx) Done() <-chan struct{}       { return c.done }
+func (c *laggingDeadlineCtx) Err() error                  { return nil }
+
+func startSilentTCPPeer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var held []net.Conn
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range held {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+	return ln.Addr().String()
+}
+
+// DialSOCKS5 consistently reports context.DeadlineExceeded when the upstream
+// handshake exceeds ctx's deadline (even when netpoll's socket deadline fires
+// before timerCtx flips ctx.Err()), and a chained Server translates that
+// timeout into SOCKS5 RepTTLExpired rather than RepGeneralFailure.
+func TestDialSOCKS5DeadlineExceededAndChainedTTLExpired(t *testing.T) {
+	silentUpstream := startSilentTCPPeer(t)
+
+	// 1. Standard context.WithTimeout expiration during upstream handshake.
+	tctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if _, err := DialSOCKS5(tctx, silentUpstream, "127.0.0.1:80", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WithTimeout DialSOCKS5 error = %v, want context.DeadlineExceeded", err)
+	}
+
+	// 2. Deterministic netpoll-before-timerCtx race reproduction.
+	lagCtx := &laggingDeadlineCtx{
+		Context:  context.Background(),
+		deadline: time.Now().Add(30 * time.Millisecond),
+		done:     make(chan struct{}),
+	}
+	if _, err := DialSOCKS5(lagCtx, silentUpstream, "127.0.0.1:80", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("laggingDeadlineCtx DialSOCKS5 error = %v, want context.DeadlineExceeded", err)
+	}
+
+	// 3. Proxy-chained Server maps upstream DialSOCKS5 timeout to RepTTLExpired.
+	front := startSocksOpts(t, Options{
+		DialTimeout: 50 * time.Millisecond,
+		Dial: func(ctx context.Context, target string) (net.Conn, error) {
+			return DialSOCKS5(ctx, silentUpstream, target, nil)
+		},
+	})
+	_, rep := socksRequest(t, front, "127.0.0.1", 80, AtypIPv4, CmdConnect)
+	if rep != RepTTLExpired {
+		t.Fatalf("chained CONNECT timeout reply = 0x%02x, want RepTTLExpired (0x%02x)", rep, RepTTLExpired)
 	}
 }

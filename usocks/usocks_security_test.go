@@ -314,8 +314,8 @@ func TestDialSOCKS5ContextCancel(t *testing.T) {
 	}()
 	start := time.Now()
 	_, err = DialSOCKS5(ctx, ln.Addr().String(), "127.0.0.1:80", nil)
-	if err == nil {
-		t.Fatal("expected an error from the cancelled context")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("ctx cancellation not honored (took %v)", time.Since(start))
