@@ -27,6 +27,8 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1365,6 +1367,537 @@ func FuzzDocRoundTrip(f *testing.F) {
 		}
 		if !bytes.Equal(out, out2) {
 			t.Fatalf("non-idempotent Doc round-trip:\nout1=%s\nout2=%s", out, out2)
+		}
+	})
+}
+
+type captureResponseWriter struct {
+	hdr    uhttp.Header
+	status int
+	buf    bytes.Buffer
+}
+
+func (w *captureResponseWriter) reset() {
+	for k := range w.hdr.All() {
+		w.hdr.Del(string(k))
+	}
+	w.status = 0
+	w.buf.Reset()
+}
+
+func (w *captureResponseWriter) Header() *uhttp.Header                        { return &w.hdr }
+func (w *captureResponseWriter) WriteHeader(code int)                         { w.status = code }
+func (w *captureResponseWriter) Status() int                                  { return w.status }
+func (w *captureResponseWriter) Write(p []byte) (int, error)                  { return w.buf.Write(p) }
+func (w *captureResponseWriter) WriteString(s string) (int, error)            { return w.buf.WriteString(s) }
+func (w *captureResponseWriter) Flush() error                                 { return nil }
+func (w *captureResponseWriter) SendFile(*os.File, int64, int64) (int64, error) { return 0, nil }
+func (w *captureResponseWriter) WriteShared(*uio.SharedBuffer) (int, error)   { return 0, nil }
+func (w *captureResponseWriter) Hijack() (uio.Conn, error)                    { return nil, nil }
+func (w *captureResponseWriter) SwitchProtocols(string) (uio.Conn, error)     { return nil, nil }
+
+type emptySubStruct struct{}
+
+type middleEmptyStruct struct {
+	E emptySubStruct `json:"e"`
+}
+
+type ratingSubStruct struct {
+	Score int `json:"score"`
+	Count int `json:"count"`
+}
+
+type allKindsStruct struct {
+	unexported int
+	Ignored    string          `json:"-"`
+	DefaultKey string
+	BTrue      bool            `json:"b_true"`
+	BFalse     bool            `json:"b_false"`
+	I          int             `json:"i"`
+	I8         int8            `json:"i8"`
+	I16        int16           `json:"i16"`
+	I32        int32           `json:"i32"`
+	I64        int64           `json:"i64"`
+	U          uint            `json:"u"`
+	U8         uint8           `json:"u8"`
+	U16        uint16          `json:"u16"`
+	U32        uint32          `json:"u32"`
+	U64        uint64          `json:"u64"`
+	Uptr       uintptr         `json:"uptr"`
+	F32        float32         `json:"f32"`
+	F64        float64         `json:"f64"`
+	EmptyStr   string          `json:"empty_str"`
+	SpecialStr string          `json:"$special.tag/name_1-2@3"`
+	EmptyMid   middleEmptyStruct `json:"empty_mid"`
+	EmptyLeaf  emptySubStruct  `json:"empty_leaf"`
+	Rating     ratingSubStruct `json:"rating"`
+	StrSlice   []string        `json:"str_slice"`
+	IntSlice   []int           `json:"int_slice"`
+	I64Slice   []int64         `json:"i64_slice"`
+	U16Slice   []uint16        `json:"u16_slice"`
+	SubSlice   []ratingSubStruct `json:"sub_slice"`
+	PtrNil     *int            `json:"ptr_nil"`
+	PtrVal     *int32          `json:"ptr_val"`
+	PtrStruct  *ratingSubStruct `json:"ptr_struct"`
+}
+
+type cyclicPtrNode struct {
+	ID   int            `json:"id"`
+	Next *cyclicPtrNode `json:"next"`
+}
+
+type customTextVal string
+
+func (c customTextVal) MarshalText() ([]byte, error) { return []byte("custom:" + string(c)), nil }
+
+type ptrOnlyMarshaler struct {
+	V int `json:"v"`
+}
+
+func (p *ptrOnlyMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(`{"ptr_custom":true}`), nil
+}
+
+type recursiveTree []recursiveTree
+type selfPtr *selfPtr
+type namedNodePtr *namedCycleNode
+type namedCycleNode struct {
+	V    int          `json:"v"`
+	Next namedNodePtr `json:"next"`
+}
+type envTreeNodeA struct {
+	ID   int           `json:"id"`
+	Next *envTreeNodeA `json:"next"`
+}
+type respEnvelopeA struct {
+	Code int           `json:"code"`
+	Data *envTreeNodeA `json:"data"`
+}
+type sliceTreeNodeB struct {
+	ID   int             `json:"id"`
+	Next *sliceTreeNodeB `json:"next"`
+}
+type mutualNodeList []mutualListNode
+type mutualListNode struct {
+	ID       int            `json:"id"`
+	Children mutualNodeList `json:"children"`
+}
+type flatCycleValA struct {
+	B *flatCycleValB `json:"b"`
+}
+type flatCycleValB struct {
+	A flatCycleValA `json:"a"`
+}
+type myNamedByte byte
+type depthChainNode struct {
+	Strs []string        `json:"s"`
+	U16s []uint16        `json:"u"`
+	Next *depthChainNode `json:"n"`
+}
+
+type fallbackEmbeddedBase struct {
+	Base int `json:"base"`
+}
+
+type fallbackCases struct {
+	withOmit       struct{ A int `json:"a,omitempty"` }
+	withUnicodeTag struct{ A int `json:"中文键"` }
+	withBytes      struct{ B []byte `json:"b"` }
+	withText       struct{ T customTextVal `json:"t"` }
+	withEmbed      struct{ fallbackEmbeddedBase; X int `json:"x"` }
+	withNumber     struct{ N json.Number `json:"n"` }
+}
+
+func TestCompiledStructAndSliceEncoderParityAndBoundaries(t *testing.T) {
+	var cw captureResponseWriter
+
+	// 1. Nil interface, typed nil struct pointer, non-struct pointer fallback,
+	//    empty struct, only-empty nested struct.
+	five := 5
+	for _, tc := range []struct {
+		v    any
+		want string
+	}{
+		{nil, "null"},
+		{(*allKindsStruct)(nil), "null"},
+		{&five, "5"},
+		{42, "42"},
+		{&emptySubStruct{}, "{}"},
+		{&middleEmptyStruct{}, `{"e":{}}`},
+	} {
+		cw.reset()
+		if err := ujson.Write(&cw, uhttp.StatusOK, tc.v); err != nil {
+			t.Fatalf("Write(%T) error: %v", tc.v, err)
+		}
+		if cw.buf.String() != tc.want {
+			t.Fatalf("Write(%T) = %s, want %s", tc.v, cw.buf.String(), tc.want)
+		}
+	}
+
+	// 2. Full primitive/nested-struct/slice/pointer matrix compared against
+	//    ujson's stdlib fallback path (wrapping in a map forces stdlib encoder
+	//    so v1/v2 nil-slice, UTF-8, U+2028/U+2029, and float rules are checked!).
+	pv := int32(-32100)
+	samples := []*allKindsStruct{
+		{
+			unexported: 99,
+			Ignored:    "skip",
+			DefaultKey: "hello <world> & \"friends\"\\\b\f\n\r\t\x01\u2028\u2029\ufffd🚀",
+			BTrue:      true,
+			BFalse:     false,
+			I:          -42,
+			I8:         math.MinInt8,
+			I16:        math.MinInt16,
+			I32:        math.MaxInt32,
+			I64:        math.MinInt64,
+			U:          42,
+			U8:         math.MaxUint8,
+			U16:        math.MaxUint16,
+			U32:        math.MaxUint32,
+			U64:        math.MaxUint64,
+			Uptr:       12345678,
+			F32:        1e-7, // exercises e-07 -> e-7 cleanup on float32
+			F64:        3.25e-9,
+			EmptyStr:   "",
+			SpecialStr: "ok",
+			Rating:     ratingSubStruct{Score: 48, Count: 127},
+			StrSlice:   []string{"a", "", "b\"c"},
+			IntSlice:   []int{1, -2, 3},
+			I64Slice:   []int64{9007199254740991, -9007199254740991},
+			U16Slice:   []uint16{10, 20},
+			SubSlice:   []ratingSubStruct{{Score: 1, Count: 2}, {Score: 3, Count: 4}},
+			PtrNil:     nil,
+			PtrVal:     &pv,
+			PtrStruct:  &ratingSubStruct{Score: 9, Count: 10},
+		},
+		// Zero/nil slices vs non-nil empty slices and large exponent floats.
+		{
+			F32:      1e22,
+			F64:      1e21,
+			StrSlice: nil,
+			IntSlice: nil,
+			I64Slice: nil,
+			U16Slice: nil,
+			SubSlice: nil,
+		},
+		{
+			F32:      0,
+			F64:      0.5,
+			StrSlice: []string{},
+			IntSlice: []int{},
+			I64Slice: []int64{},
+			U16Slice: []uint16{},
+			SubSlice: []ratingSubStruct{},
+		},
+	}
+
+	for idx, s := range samples {
+		cw.reset()
+		if err := ujson.Write(&cw, uhttp.StatusOK, s); err != nil {
+			t.Fatalf("sample %d fast struct Write failed: %v", idx, err)
+		}
+		gotStruct := cw.buf.String()
+
+		// Wrap in a 1-entry map to force the active stdlib encoder (v1 or v2)
+		// for byte-exact parity comparison.
+		cw.reset()
+		if err := ujson.Write(&cw, uhttp.StatusOK, map[string]allKindsStruct{"v": *s}); err != nil {
+			t.Fatalf("sample %d stdlib wrap Write failed: %v", idx, err)
+		}
+		wantWrapped := cw.buf.String()
+		const prefix = `{"v":`
+		if !strings.HasPrefix(wantWrapped, prefix) || !strings.HasSuffix(wantWrapped, "}") {
+			t.Fatalf("unexpected wrapped output: %s", wantWrapped)
+		}
+		wantStruct := wantWrapped[len(prefix) : len(wantWrapped)-1]
+		if gotStruct != wantStruct {
+			t.Fatalf("sample %d parity mismatch:\ngot =%s\nwant=%s", idx, gotStruct, wantStruct)
+		}
+	}
+
+	// 3. Top-level slice variations across every primitive & nested slice opKind,
+	//    verified byte-for-byte against stdlib map wrapper in the active mode.
+	var nilRatings []ratingSubStruct
+	u8v := uint8(200)
+	for _, sl := range []any{
+		nilRatings,
+		[]ratingSubStruct{},
+		[]ratingSubStruct{{Score: 5, Count: 6}},
+		[]bool{true, false},
+		[]int{1, -2},
+		[]int8{-8, 7},
+		[]int16{-16, 15},
+		[]int32{-32, 31},
+		[]int64{-64, 63},
+		[]uint{1, 2},
+		[]*uint8{nil, &u8v},
+		[]uint16{10, 20},
+		[]uint32{30, 40},
+		[]uint64{50, 60},
+		[]uintptr{70, 80},
+		[]float32{0, 1.5, 1e-7, 1e22},
+		[]float64{0, math.Copysign(0, -1), 1.5, 1e-8, 1e22},
+		[]string{"x", "y", "\u2028"},
+		[][]string{nil, {}, {"a", "b"}},
+		[][]int{nil, {}, {1, 2}},
+		[][]int64{nil, {}, {3, 4}},
+		[][]uint16{nil, {}, {5, 6}},
+		[]map[string]int{{"k": 1}},
+		[]byte("base64-bytes"),
+	} {
+		cw.reset()
+		if err := ujson.Write(&cw, uhttp.StatusOK, sl); err != nil {
+			t.Fatalf("Write(%T) failed: %v", sl, err)
+		}
+		gotSlice := cw.buf.String()
+		var stdCW captureResponseWriter
+		if err := ujson.Write(&stdCW, uhttp.StatusOK, map[string]any{"v": sl}); err != nil {
+			t.Fatalf("stdlib Write(%T) failed: %v", sl, err)
+		}
+		stdOut := stdCW.buf.String()
+		wantSlice := stdOut[len(`{"v":`) : len(stdOut)-1]
+		if gotSlice != wantSlice {
+			t.Fatalf("slice Write(%T) mismatch:\ngot =%s\nwant=%s", sl, gotSlice, wantSlice)
+		}
+	}
+
+	// 3b. Invalid UTF-8 string parity between fast struct/slice encoder and active stdlib mode.
+	badUTF8Obj := &allKindsStruct{DefaultKey: "prefix\xffsuffix", StrSlice: []string{"ok", "bad\xfe"}}
+	var cwBadFast, cwBadStd captureResponseWriter
+	errBadFast := ujson.Write(&cwBadFast, uhttp.StatusOK, badUTF8Obj)
+	errBadStd := ujson.Write(&cwBadStd, uhttp.StatusOK, map[string]any{"v": *badUTF8Obj})
+	if (errBadFast == nil) != (errBadStd == nil) {
+		t.Fatalf("invalid UTF-8 error parity mismatch: fast=%v std=%v", errBadFast, errBadStd)
+	}
+	if errBadFast == nil {
+		stdOut := cwBadStd.buf.String()
+		if cwBadFast.buf.String() != stdOut[len(`{"v":`):len(stdOut)-1] {
+			t.Fatalf("invalid UTF-8 output mismatch:\nfast=%s\nstd =%s", cwBadFast.buf.String(), stdOut)
+		}
+	}
+	var cwBadSliceFast, cwBadSliceStd captureResponseWriter
+	errSliceFast := ujson.Write(&cwBadSliceFast, uhttp.StatusOK, []string{"ok", "bad\xff"})
+	errSliceStd := ujson.Write(&cwBadSliceStd, uhttp.StatusOK, map[string]any{"v": []string{"ok", "bad\xff"}})
+	if (errSliceFast == nil) != (errSliceStd == nil) {
+		t.Fatalf("invalid UTF-8 slice error parity mismatch: fast=%v std=%v", errSliceFast, errSliceStd)
+	}
+
+	// 4. Transactional error safety on NaN / Inf floats (both inside struct and inside slice)
+	//    and cyclic pointer graphs (must return ErrTooDeep without mutating w).
+	for _, badFloat := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		cw.reset()
+		badS := &allKindsStruct{F64: badFloat}
+		if err := ujson.Write(&cw, uhttp.StatusOK, badS); err == nil || cw.status != 0 || cw.hdr.Len() != 0 {
+			t.Fatalf("expected transactional error on struct float %v, got err=%v status=%d", badFloat, err, cw.status)
+		}
+		cw.reset()
+		if err := ujson.Write(&cw, uhttp.StatusOK, []float64{1.0, badFloat}); err == nil || cw.status != 0 {
+			t.Fatalf("expected transactional error on slice float %v, got err=%v status=%d", badFloat, err, cw.status)
+		}
+		cw.reset()
+		if err := ujson.Write(&cw, uhttp.StatusOK, []allKindsStruct{{F64: badFloat}}); err == nil || cw.status != 0 {
+			t.Fatalf("expected transactional error on struct-slice float %v, got err=%v status=%d", badFloat, err, cw.status)
+		}
+	}
+	cw.reset()
+	badF32 := &allKindsStruct{F32: float32(math.NaN())}
+	if err := ujson.Write(&cw, uhttp.StatusOK, badF32); err == nil || cw.status != 0 {
+		t.Fatalf("expected transactional error on float32 NaN, got err=%v", err)
+	}
+
+	cyc := &cyclicPtrNode{ID: 1}
+	cyc.Next = cyc
+	cw.reset()
+	if err := ujson.Write(&cw, uhttp.StatusOK, cyc); !errors.Is(err, ujson.ErrTooDeep) || cw.status != 0 {
+		t.Fatalf("cyclic pointer Write: err=%v status=%d, want ErrTooDeep & uncommitted", err, cw.status)
+	}
+
+	// 5. Fallback cases (omitempty, non-ASCII tag, duplicate tag, []byte field,
+	//    TextMarshaler field, anonymous embedded struct, json.Number, time.Duration,
+	//    unexported-only struct, tagged unexported field) and concurrent compilation.
+	var fb fallbackCases
+	fb.withOmit.A = 1
+	fb.withUnicodeTag.A = 2
+	fb.withBytes.B = []byte("hi")
+	fb.withText.T = "ok"
+	fb.withEmbed.Base, fb.withEmbed.X = 5, 6
+	fb.withNumber.N = json.Number("12345")
+	for _, v := range []any{&fb.withOmit, &fb.withUnicodeTag, &fb.withBytes, &fb.withText, &fb.withEmbed, &fb.withNumber} {
+		cw.reset()
+		if err := ujson.Write(&cw, uhttp.StatusOK, v); err != nil || !json.Valid(cw.buf.Bytes()) {
+			t.Fatalf("fallback Write(%T) err=%v out=%s", v, err, cw.buf.String())
+		}
+	}
+	type durStruct struct {
+		D time.Duration `json:"d"`
+	}
+	// Construct duplicate-tag and tagged-unexported structs dynamically so
+	// `go vet` structtag passes cleanly while exercising runtime reflection.
+	dupTagVal := reflect.New(reflect.StructOf([]reflect.StructField{
+		{Name: "A", Type: reflect.TypeFor[int](), Tag: reflect.StructTag(`json:"x"`)},
+		{Name: "B", Type: reflect.TypeFor[int](), Tag: reflect.StructTag(`json:"x"`)},
+	})).Interface()
+	unexpTaggedVal := reflect.New(reflect.StructOf([]reflect.StructField{
+		{Name: "a", PkgPath: "github.com/urpc/uio/uhttp/ujson_test", Type: reflect.TypeFor[int](), Tag: reflect.StructTag(`json:"a"`)},
+	})).Interface()
+	for _, edge := range []any{dupTagVal, &durStruct{D: time.Second}, errors.New("opaque"), unexpTaggedVal} {
+		var c1, c2 captureResponseWriter
+		e1 := ujson.Write(&c1, uhttp.StatusOK, edge)
+		e2 := ujson.Write(&c2, uhttp.StatusOK, map[string]any{"v": edge})
+		if (e1 == nil) != (e2 == nil) {
+			t.Fatalf("edge %T parity mismatch: fast=%v std=%v", edge, e1, e2)
+		}
+	}
+
+	// 6. Recursive named slices (Tree []Tree), named pointer cycles, container-less
+	//    recursive pointers (type P *P), zero-size struct slices + prealloc cap,
+	//    trailing empty struct field, pointer-receiver marshaler on value subfield/slice,
+	//    named []MyByte, *[]string, **int, and exact depth 10,000 vs 10,001 boundaries.
+	type trailingEmptyStruct struct {
+		A int            `json:"a"`
+		E emptySubStruct `json:"e"`
+	}
+	type ptrSliceAndDoublePtr struct {
+		PS1 *[]string `json:"ps1"`
+		PS2 *[]string `json:"ps2"`
+		PP  **int     `json:"pp"`
+	}
+	type valWithPtrMarshalerHolder struct {
+		Sub ptrOnlyMarshaler   `json:"sub"`
+		Arr []ptrOnlyMarshaler `json:"arr"`
+	}
+	type selfPtrHolder struct {
+		P selfPtr `json:"p"`
+	}
+	var nilStrSlice []string
+	xVal := 99
+	xPtr := &xVal
+	for _, adv := range []any{
+		recursiveTree(nil),
+		recursiveTree{},
+		recursiveTree{recursiveTree{}, nil},
+		&struct {
+			T recursiveTree `json:"t"`
+		}{T: recursiveTree{recursiveTree{}}},
+		&namedCycleNode{V: 1, Next: &namedCycleNode{V: 2}},
+		&respEnvelopeA{Code: 0, Data: &envTreeNodeA{ID: 1, Next: &envTreeNodeA{ID: 2}}},
+		[]*sliceTreeNodeB{{ID: 1, Next: &sliceTreeNodeB{ID: 2}}},
+		mutualNodeList{{ID: 1, Children: mutualNodeList{{ID: 2}}}},
+		[]*flatCycleValB{{A: flatCycleValA{B: &flatCycleValB{}}}},
+		&selfPtrHolder{P: nil},
+		[]selfPtr{nil},
+		([]emptySubStruct)(nil),
+		[]emptySubStruct{},
+		make([]emptySubStruct, 3),
+		&trailingEmptyStruct{A: 7},
+		&ptrSliceAndDoublePtr{PS1: nil, PS2: &nilStrSlice, PP: &xPtr},
+		&valWithPtrMarshalerHolder{Sub: ptrOnlyMarshaler{V: 1}, Arr: []ptrOnlyMarshaler{{V: 2}}},
+		[]myNamedByte{1, 2, 3},
+	} {
+		var cFast, cStd captureResponseWriter
+		if err := ujson.Write(&cFast, uhttp.StatusOK, adv); err != nil {
+			t.Fatalf("adv fast Write(%T) err: %v", adv, err)
+		}
+		if err := ujson.Write(&cStd, uhttp.StatusOK, map[string]any{"v": adv}); err != nil {
+			t.Fatalf("adv stdlib Write(%T) err: %v", adv, err)
+		}
+		stdOut := cStd.buf.String()
+		want := stdOut[len(`{"v":`) : len(stdOut)-1]
+		if cFast.buf.String() != want {
+			t.Fatalf("adv Write(%T) parity mismatch:\ngot =%s\nwant=%s", adv, cFast.buf.String(), want)
+		}
+	}
+
+	// Cyclic recursive slice must return ErrTooDeep without stack overflow.
+	cycTree := make(recursiveTree, 1)
+	cycTree[0] = cycTree
+	cw.reset()
+	if err := ujson.Write(&cw, uhttp.StatusOK, cycTree); !errors.Is(err, ujson.ErrTooDeep) || cw.status != 0 {
+		t.Fatalf("cyclic recursiveTree Write: err=%v status=%d, want ErrTooDeep", err, cw.status)
+	}
+
+	// Zero-size struct slice exceeding 1 MiB prealloc cap exercises overflow-safe cap clamp.
+	cw.reset()
+	if err := ujson.Write(&cw, uhttp.StatusOK, make([]emptySubStruct, 600000)); err != nil || cw.buf.Len() != 1+600000*3 {
+		t.Fatalf("600k []emptySubStruct Write: err=%v len=%d", err, cw.buf.Len())
+	}
+
+	// Exact depth 10,000 acyclic struct chain: nil slices succeed; non-nil slice or depth 10,001 fails with ErrTooDeep.
+	head := &depthChainNode{}
+	cur := head
+	for range 9999 {
+		cur.Next = &depthChainNode{}
+		cur = cur.Next
+	}
+	cw.reset()
+	if err := ujson.Write(&cw, uhttp.StatusOK, head); err != nil {
+		t.Fatalf("exact depth 10,000 with nil slices failed: %v", err)
+	}
+	cur.Strs = []string{}
+	cw.reset()
+	if err := ujson.Write(&cw, uhttp.StatusOK, head); !errors.Is(err, ujson.ErrTooDeep) {
+		t.Fatalf("depth 10,000 + non-nil []string{} = %v, want ErrTooDeep", err)
+	}
+	cur.Strs = nil
+	cur.Next = &depthChainNode{}
+	cw.reset()
+	if err := ujson.Write(&cw, uhttp.StatusOK, head); !errors.Is(err, ujson.ErrTooDeep) {
+		t.Fatalf("depth 10,001 struct = %v, want ErrTooDeep", err)
+	}
+
+	type concurrentOnceStruct struct {
+		A int      `json:"a"`
+		B string   `json:"b"`
+		C []string `json:"c"`
+	}
+	var wg sync.WaitGroup
+	for g := range 24 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var localCW captureResponseWriter
+			v := &concurrentOnceStruct{A: id, B: " race ", C: []string{"x", "y"}}
+			if err := ujson.Write(&localCW, uhttp.StatusOK, v); err != nil {
+				t.Errorf("concurrent Write err: %v", err)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func FuzzStructWriteMatchesStdlib(f *testing.F) {
+	f.Add(int64(42), uint32(7), float64(3.25e-7), float32(1.5), true, "hello", "tag1", "tag2")
+	f.Add(int64(math.MinInt64), uint32(math.MaxUint32), float64(1e21), float32(1e-7), false, "\"\\\n\t\x00<>&\u2028\u2029🚀", "", "b")
+	f.Add(int64(0), uint32(0), math.Copysign(0, -1), float32(0), true, "bad\xffutf8", "\xfe", "ok")
+	f.Fuzz(func(t *testing.T, i64 int64, u32 uint32, f64 float64, f32 float32, b bool, s, t1, t2 string) {
+		type fuzzDTO struct {
+			I64 int64           `json:"i64"`
+			U32 uint32          `json:"u32"`
+			F64 float64         `json:"f64"`
+			F32 float32         `json:"f32"`
+			B   bool            `json:"b"`
+			S   string          `json:"s"`
+			Sub ratingSubStruct `json:"sub"`
+			Arr []string        `json:"arr"`
+		}
+		dto := fuzzDTO{
+			I64: i64, U32: u32, F64: f64, F32: f32, B: b, S: s,
+			Sub: ratingSubStruct{Score: int(u32), Count: int(i64 & 0xffff)},
+			Arr: []string{t1, t2},
+		}
+		var cwFast, cwStd captureResponseWriter
+		errFast := ujson.Write(&cwFast, uhttp.StatusOK, &dto)
+		errStd := ujson.Write(&cwStd, uhttp.StatusOK, map[string]fuzzDTO{"d": dto})
+		if (errFast == nil) != (errStd == nil) {
+			t.Fatalf("error mismatch: fast=%v std=%v (dto=%+v)", errFast, errStd, dto)
+		}
+		if errFast != nil {
+			return
+		}
+		stdOut := cwStd.buf.String()
+		want := stdOut[len(`{"d":`) : len(stdOut)-1]
+		if cwFast.buf.String() != want {
+			t.Fatalf("output mismatch:\nfast=%s\nwant=%s", cwFast.buf.String(), want)
 		}
 	})
 }

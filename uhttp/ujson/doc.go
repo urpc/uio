@@ -22,6 +22,7 @@ import (
 	"errors"
 	"iter"
 	"math"
+	"math/bits"
 	"unsafe"
 
 	"github.com/urpc/uio/internal/plocal"
@@ -412,13 +413,38 @@ func (e *docEnc) appendNode(dst []byte, id NodeID, depth int) ([]byte, error) {
 			return dst, ErrTooDeep
 		}
 		dst = append(dst, '[')
+		nodes := e.nodes
+		slab := e.slab
 		elems := e.elems[n.off : n.off+n.len]
 		var err error
 		for i, childID := range elems {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			dst, err = e.appendNode(dst, childID, nextDepth)
+			if uint64(childID) >= uint64(len(nodes)) {
+				return dst, errInvalidNode
+			}
+			cn := nodes[childID]
+			switch cn.kind {
+			case KindNumber:
+				dst = append(dst, slab[cn.off:cn.off+cn.len]...)
+			case KindString:
+				if cn.bval != 0 {
+					dst = append(dst, slab[cn.off-1:cn.off+cn.len+1]...)
+					continue
+				}
+				dst, err = e.appendNode(dst, childID, nextDepth)
+			case KindBool:
+				if cn.bval != 0 {
+					dst = append(dst, "true"...)
+				} else {
+					dst = append(dst, "false"...)
+				}
+			case KindNull:
+				dst = append(dst, "null"...)
+			default:
+				dst, err = e.appendNode(dst, childID, nextDepth)
+			}
 			if err != nil {
 				return dst, err
 			}
@@ -430,6 +456,7 @@ func (e *docEnc) appendNode(dst []byte, id NodeID, depth int) ([]byte, error) {
 			return dst, ErrTooDeep
 		}
 		dst = append(dst, '{')
+		nodes := e.nodes
 		slab := e.slab
 		mems := e.members[n.off : n.off+n.len]
 		var err error
@@ -447,7 +474,31 @@ func (e *docEnc) appendNode(dst []byte, id NodeID, depth int) ([]byte, error) {
 				dst = appendQuotedJSONString(dst, slab[m.keyOff:m.keyOff+kLen])
 				dst = append(dst, ':')
 			}
-			dst, err = e.appendNode(dst, m.val, nextDepth)
+			childID := m.val
+			if uint64(childID) >= uint64(len(nodes)) {
+				return dst, errInvalidNode
+			}
+			cn := nodes[childID]
+			switch cn.kind {
+			case KindNumber:
+				dst = append(dst, slab[cn.off:cn.off+cn.len]...)
+			case KindString:
+				if cn.bval != 0 {
+					dst = append(dst, slab[cn.off-1:cn.off+cn.len+1]...)
+					continue
+				}
+				dst, err = e.appendNode(dst, childID, nextDepth)
+			case KindBool:
+				if cn.bval != 0 {
+					dst = append(dst, "true"...)
+				} else {
+					dst = append(dst, "false"...)
+				}
+			case KindNull:
+				dst = append(dst, "null"...)
+			default:
+				dst, err = e.appendNode(dst, childID, nextDepth)
+			}
 			if err != nil {
 				return dst, err
 			}
@@ -463,8 +514,8 @@ const hexDigits = "0123456789abcdef"
 
 // appendQuotedJSONString writes a valid UTF-8 byte slice as a RFC 8259 JSON
 // string onto dst without escaping `<`, `>`, `&` unnecessarily, escaping only
-// `"`, `\`, and control bytes < 0x20. Uses 8-byte SWAR to fast-forward over
-// clean printable ASCII spans before copying.
+// `"`, `\`, and control bytes < 0x20. Uses 8-byte SWAR + TZCNT to jump directly
+// past clean printable ASCII spans before copying.
 func appendQuotedJSONString(dst, s []byte) []byte {
 	dst = append(dst, '"')
 	start := 0
@@ -473,7 +524,9 @@ func appendQuotedJSONString(dst, s []byte) []byte {
 			w := binary.LittleEndian.Uint64(s[i:])
 			x := w ^ 0x2222222222222222 // '"'
 			y := w ^ 0x5c5c5c5c5c5c5c5c // '\\'
-			if (w|(w-0x2020202020202020)|(x-0x0101010101010101)|(y-0x0101010101010101))&0x8080808080808080 != 0 {
+			mask := (w | (w - 0x2020202020202020) | (x - 0x0101010101010101) | (y - 0x0101010101010101)) & 0x8080808080808080
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) >> 3
 				break
 			}
 			i += 8

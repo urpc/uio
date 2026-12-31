@@ -47,9 +47,9 @@ var (
 	// ErrInvalidStatus reports an HTTP status code outside [200, 999] passed to
 	// Write (1xx informational codes must not carry a JSON representation).
 	ErrInvalidStatus = errors.New("ujson: invalid HTTP status code for JSON response")
-	// ErrTooDeep reports a JSON payload whose container nesting depth exceeds
-	// the Go standard library's 10,000-level limit, or a cyclic NodeID graph
-	// encountered while serializing a [Doc].
+	// ErrTooDeep reports a JSON payload or Go value whose container nesting
+	// depth exceeds the Go standard library's 10,000-level limit, or a cyclic
+	// graph encountered during [Write].
 	ErrTooDeep = errors.New("ujson: maximum nesting depth exceeded")
 )
 
@@ -179,7 +179,7 @@ func Read(r *uhttp.Request, v any) error {
 	return uerr
 }
 
-func mapDecodeErr(err error) error {
+func mapCodecErr(err error) error {
 	if err != nil && !errors.Is(err, ErrTooDeep) && strings.Contains(err.Error(), "exceeded max depth") {
 		return ErrTooDeep
 	}

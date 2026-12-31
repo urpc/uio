@@ -1,4 +1,4 @@
-//go:build go1.27 && !ujson_force_v1
+//go:build go1.27 && goexperiment.jsonv2 && !ujson_force_v1
 
 /*
  * Copyright 2024 the urpc project
@@ -22,7 +22,27 @@ import (
 	"bytes"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"reflect"
+	"unicode/utf8"
 )
+
+var v2MarshalerToType = reflect.TypeFor[jsonv2.MarshalerTo]()
+
+func hasCodecMarshaler(t reflect.Type) bool {
+	return t.Implements(v2MarshalerToType)
+}
+
+func appendNilSliceJSON(dst []byte) []byte {
+	return append(dst, '[', ']')
+}
+
+func stepStructNonASCII(dst []byte, s string, start, i int) ([]byte, int, int, error) {
+	r, width := utf8.DecodeRuneInString(s[i:])
+	if r == utf8.RuneError && width == 1 {
+		return dst, 0, 0, errInvalidUTF8
+	}
+	return dst, start, i + width, nil
+}
 
 func unmarshalBytes(raw []byte, v any) error {
 	if doc, ok := v.(*Doc); ok {
@@ -31,7 +51,7 @@ func unmarshalBytes(raw []byte, v any) error {
 		}
 		return doc.unmarshalRawBytes(raw)
 	}
-	return mapDecodeErr(jsonv2.Unmarshal(raw, v, jsontext.AllowDuplicateNames(true)))
+	return mapCodecErr(jsonv2.Unmarshal(raw, v, jsontext.AllowDuplicateNames(true)))
 }
 
 func marshalToBuffer(buf *bytes.Buffer, v any) error {
@@ -41,7 +61,10 @@ func marshalToBuffer(buf *bytes.Buffer, v any) error {
 	case Doc:
 		return writeDocToBuffer(buf, &doc)
 	}
-	return jsonv2.MarshalWrite(buf, v, jsontext.AllowDuplicateNames(true))
+	if handled, err := tryFastMarshalToBuffer(buf, v); handled {
+		return err
+	}
+	return mapCodecErr(jsonv2.MarshalWrite(buf, v, jsontext.AllowDuplicateNames(true)))
 }
 
 // UnmarshalJSONFrom implements encoding/json/v2.UnmarshalerFrom so a *Doc
@@ -51,7 +74,7 @@ func (d *Doc) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	val, err := dec.ReadValue()
 	if err != nil {
 		d.Reset()
-		return mapDecodeErr(err)
+		return mapCodecErr(err)
 	}
 	return d.unmarshalRawBytes(val)
 }

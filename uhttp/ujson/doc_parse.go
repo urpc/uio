@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -334,15 +335,17 @@ func scanNumberEnd(raw []byte, start int) (int, bool) {
 }
 
 // advanceCleanPrintableASCII skips 8-byte spans of printable ASCII bytes
-// (`0x20 <= b <= 0x7f`, `b != '"'`, `b != '\\'`) in a single 64-bit word test.
+// (`0x20 <= b <= 0x7f`, `b != '"'`, `b != '\\'`) in a single 64-bit word test,
+// using TZCNT to jump directly to the first non-clean byte within the word.
 func advanceCleanPrintableASCII(raw []byte, i int) int {
 	n := len(raw)
 	for i+8 <= n {
 		w := binary.LittleEndian.Uint64(raw[i:])
 		x := w ^ 0x2222222222222222
 		y := w ^ 0x5c5c5c5c5c5c5c5c
-		if (w|(w-0x2020202020202020)|(x-0x0101010101010101)|(y-0x0101010101010101))&0x8080808080808080 != 0 {
-			break
+		mask := (w | (w - 0x2020202020202020) | (x - 0x0101010101010101) | (y - 0x0101010101010101)) & 0x8080808080808080
+		if mask != 0 {
+			return i + (bits.TrailingZeros64(mask) >> 3)
 		}
 		i += 8
 	}
@@ -364,7 +367,25 @@ func (d *Doc) scanString(raw []byte, quoteStart int) (uint32, uint32, uint8, int
 	n := len(raw)
 	i := quoteStart + 1
 	for {
-		i = advanceCleanPrintableASCII(raw, i)
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(raw[i:])
+			x := w ^ 0x2222222222222222
+			y := w ^ 0x5c5c5c5c5c5c5c5c
+			mask := (w | (w - 0x2020202020202020) | (x - 0x0101010101010101) | (y - 0x0101010101010101)) & 0x8080808080808080
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) >> 3
+				goto checkStrByte
+			}
+			i += 8
+		}
+		for i < n {
+			c := raw[i]
+			if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
+				break
+			}
+			i++
+		}
+	checkStrByte:
 		if i >= n {
 			return 0, 0, 0, 0, io.ErrUnexpectedEOF
 		}
@@ -404,7 +425,25 @@ func (d *Doc) scanObjectKeyAndColon(raw []byte, quoteStart int) (uint32, uint32,
 	n := len(raw)
 	i := quoteStart + 1
 	for {
-		i = advanceCleanPrintableASCII(raw, i)
+		for i+8 <= n {
+			w := binary.LittleEndian.Uint64(raw[i:])
+			x := w ^ 0x2222222222222222
+			y := w ^ 0x5c5c5c5c5c5c5c5c
+			mask := (w | (w - 0x2020202020202020) | (x - 0x0101010101010101) | (y - 0x0101010101010101)) & 0x8080808080808080
+			if mask != 0 {
+				i += bits.TrailingZeros64(mask) >> 3
+				goto checkKeyByte
+			}
+			i += 8
+		}
+		for i < n {
+			c := raw[i]
+			if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
+				break
+			}
+			i++
+		}
+	checkKeyByte:
 		if i >= n {
 			return 0, 0, 0, io.ErrUnexpectedEOF
 		}

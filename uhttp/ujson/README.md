@@ -106,11 +106,15 @@ func transformDynamic(w uhttp.ResponseWriter, r *uhttp.Request) {
   own byte slab during `Read` (never aliasing `uhttp`'s request buffer). Strings
   and slices returned by `Doc` methods remain valid until `Doc.Reset()` or
   `ujson.Release(doc)`.
-- **Go 1.27+ vs Go 1.26 standard library semantics**: On Go 1.27+, struct/map
-  marshaling and unmarshaling use `encoding/json/v2` (with duplicate object
+- **Go 1.27+ vs Go 1.26 standard library semantics**: On Go 1.27+, typed
+  decoding and fallback encoding use `encoding/json/v2` (with duplicate object
   names permitted per RFC 8259); on Go 1.26, typed values fall back to
-  `encoding/json` (`SetEscapeHTML(false)`). `*Doc` / `Doc` runs the same
-  zero-allocation single-pass RFC 8259 scanner and slab serializer across both
-  Go versions (and implements `json.Unmarshaler` / `json.Marshaler` as well as
-  Go 1.27's `jsonv2.UnmarshalerFrom` / `jsonv2.MarshalerTo` when embedded inside
-  structs).
+  `encoding/json` (`SetEscapeHTML(false)`). `ujson.Write` accelerates common
+  pointer-to-struct and slice responses via a cached reflection-compiled direct
+  encoder that preserves the active standard library's exact string, float, and
+  nil-slice rules while delegating maps, custom marshalers, embedded structs,
+  and conditional tag options to the standard library. `*Doc` / `Doc` runs the
+  same zero-allocation single-pass RFC 8259 scanner and slab serializer across
+  both Go versions (and implements `json.Unmarshaler` / `json.Marshaler` as well
+  as Go 1.27's `jsonv2.UnmarshalerFrom` / `jsonv2.MarshalerTo` when embedded
+  inside structs).
